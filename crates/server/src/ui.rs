@@ -390,12 +390,16 @@ fn build_status_json(ctx: &UiContext<'_>) -> String {
 
     let _ = write!(
         out,
-        ",\"wan\":{{\"enabled\":{},\"queuedRecords\":{},\"queuedBytes\":{},\"shippedBatchesTotal\":{},\"errorsTotal\":{},\"targetAckLag\":[",
+        ",\"wan\":{{\"enabled\":{},\"queuedRecords\":{},\"queuedBytes\":{},\"shippedBatchesTotal\":{},\"errorsTotal\":{},\"bytesRaw\":{},\"bytesCompressed\":{},\"wan_bytes_raw\":{},\"wan_bytes_compressed\":{},\"targetAckLag\":[",
         ctx.wan_enabled,
         wan.queued_records,
         wan.queued_bytes,
         wan.shipped_batches_total,
-        wan.errors_total
+        wan.errors_total,
+        wan.bytes_raw,
+        wan.bytes_compressed,
+        wan.bytes_raw,
+        wan.bytes_compressed
     );
     for (idx, (target, lag)) in wan.target_ack_lag.iter().enumerate() {
         if idx > 0 {
@@ -598,6 +602,7 @@ fn statement_rbac_target(stmt: &Statement) -> (SqlOpKind, Vec<String>) {
             }
             (SqlOpKind::CreateJob, tables)
         }
+        Statement::DropJob { .. } => (SqlOpKind::DropJob, Vec::new()),
     }
 }
 

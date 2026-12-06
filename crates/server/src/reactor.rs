@@ -202,6 +202,32 @@ pub trait AuthOffload {
     fn drain_completions(&mut self, on_done: &mut dyn FnMut(u64, Vec<u8>));
 }
 
+/// Outcome of attempting to offload an HTTP request off the reactor thread.
+pub enum HttpOffloadResult {
+    /// Handle synchronously on the reactor thread.
+    PassThrough,
+    /// Submitted to a background worker; pause connection until `drain_completions`.
+    Submitted,
+    /// Immediate HTTP status/content-type/body reply without pausing.
+    Immediate(u16, &'static str, String),
+}
+
+/// Optional per-reactor hook for offloading slow/blocking HTTP requests (such as
+/// `POST /wan/sync`) off the `io_uring` thread.
+pub trait HttpOffload {
+    fn offload_http(
+        &mut self,
+        conn_id: u64,
+        method: &str,
+        path: &str,
+        auth_header: Option<&str>,
+        body: &[u8],
+        wake: &Arc<EventFd>,
+    ) -> HttpOffloadResult;
+
+    fn drain_completions(&mut self, on_done: &mut dyn FnMut(u64, u16, &'static str, String));
+}
+
 pub type HttpBodyHandler = dyn Fn(&str, &str, Option<&str>, &[u8]) -> (u16, &'static str, String);
 
 /// Configuration for [`run_ex`]. Construct via [`ReactorConfig::new`] so
@@ -217,6 +243,7 @@ pub struct ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick> {
     pub tls: Option<TlsAcceptor>,
     pub broker: Option<Arc<EventBroker>>,
     pub auth_offload: Option<Box<dyn AuthOffload>>,
+    pub http_offload: Option<Box<dyn HttpOffload>>,
     pub shutdown_flag: Option<Arc<AtomicBool>>,
     pub inflight_deferred: Option<Arc<AtomicUsize>>,
     pub shutdown_drain_ms: u64,
@@ -255,6 +282,7 @@ where
             tls: None,
             broker: None,
             auth_offload: None,
+            http_offload: None,
             shutdown_flag: None,
             inflight_deferred: None,
             shutdown_drain_ms: 5000,
@@ -275,6 +303,11 @@ where
 
     pub fn with_auth_offload(mut self, auth_offload: Option<Box<dyn AuthOffload>>) -> Self {
         self.auth_offload = auth_offload;
+        self
+    }
+
+    pub fn with_http_offload(mut self, http_offload: Option<Box<dyn HttpOffload>>) -> Self {
+        self.http_offload = http_offload;
         self
     }
 
@@ -327,6 +360,7 @@ struct Conn {
     mode: Mode,
     http_scan_pos: usize,
     auth_inflight: bool,
+    http_inflight: bool,
     frag: Reassembler,
     tls: ConnTls,
     /// The mTLS client's leaf certificate (DER), captured at handshake completion;
@@ -352,6 +386,7 @@ impl Conn {
             mode: Mode::Unknown,
             http_scan_pos: 0,
             auth_inflight: false,
+            http_inflight: false,
             frag: Reassembler::new(),
             tls,
             peer_cert: None,
@@ -448,6 +483,7 @@ struct DispatchHooks<'a, FDisp, FHttp, FMc, FResp, FDrain> {
     tls: &'a Option<TlsAcceptor>,
     wake_efd: &'a Arc<EventFd>,
     auth_offload: &'a mut Option<Box<dyn AuthOffload>>,
+    http_offload: &'a mut Option<Box<dyn HttpOffload>>,
 }
 
 struct WakeupGuard<'a> {
@@ -749,6 +785,7 @@ where
                             tls: &cfg.tls,
                             wake_efd: &wake_efd,
                             auth_offload: &mut cfg.auth_offload,
+                            http_offload: &mut cfg.http_offload,
                         };
                         process_acc(&mut conns, id, &mut pending, &mut hooks);
                     }
@@ -787,6 +824,7 @@ where
                         tls: &cfg.tls,
                         wake_efd: &wake_efd,
                         auth_offload: &mut cfg.auth_offload,
+                        http_offload: &mut cfg.http_offload,
                     };
                     on_recv(&mut conns, id, res, &mut pending, &mut hooks);
                     maybe_reap(
@@ -840,9 +878,51 @@ where
                                     tls: &cfg.tls,
                                     wake_efd: &wake_efd,
                                     auth_offload: &mut cfg.auth_offload,
+                                    http_offload: &mut cfg.http_offload,
                                 };
                                 process_acc(&mut conns, id, &mut pending, &mut hooks);
                             }
+                        }
+                    }
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        cfg.metrics.as_deref(),
+                        id,
+                    );
+                }
+            }
+        }
+
+        // Drain any completed off-reactor HTTP outcomes immediately.
+        if cfg.http_offload.is_some() {
+            let mut completed = Vec::new();
+            if let Some(offload) = cfg.http_offload.as_mut() {
+                offload.drain_completions(&mut |conn_id, status, ctype, body| {
+                    completed.push((conn_id, status, ctype, body));
+                });
+            }
+            for (conn_id, status, ctype, body) in completed {
+                if let Some(&id) = conn_slots.get(&conn_id) {
+                    let failed = if let Some(Some(c)) = conns.get_mut(id) {
+                        if !c.closing {
+                            c.http_inflight = false;
+                            write_http_response(c.reply_buf(), status, ctype, &body);
+                            c.close_after_flush = true;
+                            Some(!c.seal_plain_out() || c.out_exceeded())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(exceeded) = failed {
+                        if exceeded {
+                            start_close(&mut conns, id, &mut pending);
+                        } else {
+                            maybe_arm_send(&mut conns, id, &mut pending);
                         }
                     }
                     maybe_reap(
@@ -908,6 +988,7 @@ where
                     let idle = conns.get(id).and_then(|c| c.as_ref()).is_some_and(|c| {
                         !c.closing
                             && !c.auth_inflight
+                            && !c.http_inflight
                             && c.out.is_empty()
                             && c.sendbuf.is_empty()
                             && c.inflight_send == 0
@@ -1135,7 +1216,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
             };
             c.mode = mode;
         }
-        if c.auth_inflight {
+        if c.auth_inflight || c.http_inflight {
             arm_recv(conns, id, pending);
             return;
         }
@@ -1187,6 +1268,38 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                             return;
                         }
                         let req_body = &c.acc[pos + 4..total_len];
+                        if let Some(offload) = hooks.http_offload.as_mut() {
+                            match offload.offload_http(
+                                c.conn_id,
+                                &req_hdr.method,
+                                &req_hdr.path,
+                                req_hdr.auth.as_deref(),
+                                req_body,
+                                hooks.wake_efd,
+                            ) {
+                                HttpOffloadResult::PassThrough => {}
+                                HttpOffloadResult::Submitted => {
+                                    c.acc.clear();
+                                    c.http_scan_pos = 0;
+                                    shrink_if_needed(&mut c.acc);
+                                    c.http_inflight = true;
+                                    return;
+                                }
+                                HttpOffloadResult::Immediate(status, ctype, body) => {
+                                    write_http_response(c.reply_buf(), status, ctype, &body);
+                                    c.acc.clear();
+                                    c.http_scan_pos = 0;
+                                    shrink_if_needed(&mut c.acc);
+                                    c.close_after_flush = true;
+                                    if !c.seal_plain_out() || c.out_exceeded() {
+                                        start_close(conns, id, pending);
+                                    } else {
+                                        maybe_arm_send(conns, id, pending);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
                         let (status, ctype, body) = if let Some(hb) = hooks.http_body {
                             (hb)(
                                 &req_hdr.method,

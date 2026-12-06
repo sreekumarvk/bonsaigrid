@@ -27,8 +27,26 @@ pub struct WanRecord {
     pub value: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WanEnvelope {
+    pub rec: WanRecord,
+    pub hits: u32,
+}
+
+impl From<WanRecord> for WanEnvelope {
+    fn from(rec: WanRecord) -> Self {
+        Self { rec, hits: 1 }
+    }
+}
+
 pub enum Decoded {
     Record { rec: WanRecord, consumed: usize },
+    NeedMore,
+    Torn,
+}
+
+pub enum DecodedEnvelope {
+    Envelope { env: WanEnvelope, consumed: usize },
     NeedMore,
     Torn,
 }
@@ -52,21 +70,38 @@ fn get_blob(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
 }
 
 pub fn encode_into(out: &mut Vec<u8>, rec: &WanRecord) {
-    let mut body = Vec::with_capacity(30 + rec.map.len() + rec.key.len() + rec.value.len());
-    match rec.op {
-        WanOp::Put => body.push(1),
-        WanOp::Remove => body.push(2),
-        WanOp::Aux(kind) => {
+    encode_record_inner(out, rec, None);
+}
+
+pub fn encode_envelope_into(out: &mut Vec<u8>, env: &WanEnvelope) {
+    let hits = if env.rec.op == WanOp::Put {
+        Some(env.hits)
+    } else {
+        None
+    };
+    encode_record_inner(out, &env.rec, hits);
+}
+
+fn encode_record_inner(out: &mut Vec<u8>, rec: &WanRecord, hits_opt: Option<u32>) {
+    let mut body = Vec::with_capacity(34 + rec.map.len() + rec.key.len() + rec.value.len());
+    match (rec.op, hits_opt) {
+        (WanOp::Put, Some(_)) => body.push(5),
+        (WanOp::Put, None) => body.push(1),
+        (WanOp::Remove, _) => body.push(2),
+        (WanOp::Aux(kind), _) => {
             body.push(3);
             body.push(kind);
         }
-        WanOp::MapClear => body.push(4),
+        (WanOp::MapClear, _) => body.push(4),
     }
     body.extend_from_slice(&rec.stamp.to_le_bytes());
     body.extend_from_slice(&rec.ttl_ms.to_le_bytes());
     put_blob(&mut body, rec.map.as_bytes());
     put_blob(&mut body, &rec.key);
     put_blob(&mut body, &rec.value);
+    if let Some(hits) = hits_opt {
+        body.extend_from_slice(&hits.to_le_bytes());
+    }
     let total_len = body
         .len()
         .checked_add(4)
@@ -88,63 +123,89 @@ pub fn encode(rec: &WanRecord) -> Vec<u8> {
 }
 
 pub fn decode(bytes: &[u8]) -> Decoded {
+    match decode_envelope(bytes) {
+        DecodedEnvelope::Envelope { env, consumed } => Decoded::Record {
+            rec: env.rec,
+            consumed,
+        },
+        DecodedEnvelope::NeedMore => Decoded::NeedMore,
+        DecodedEnvelope::Torn => Decoded::Torn,
+    }
+}
+
+pub fn decode_envelope(bytes: &[u8]) -> DecodedEnvelope {
     if bytes.len() < 8 {
-        return Decoded::NeedMore;
+        return DecodedEnvelope::NeedMore;
     }
     let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let crc = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     if !(4 + 17..=MAX_WAN_RECORD_BYTES).contains(&len) {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     }
     let Some(end) = 4usize.checked_add(len) else {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     };
     if bytes.len() < end {
-        return Decoded::NeedMore;
+        return DecodedEnvelope::NeedMore;
     }
     let body = &bytes[8..end];
     if crc32fast::hash(body) != crc {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     }
     // op byte, then (aux only) a kind byte; `base` is where the fixed header starts.
-    let (op, base) = match body.first() {
-        Some(1) => (WanOp::Put, 1),
-        Some(2) => (WanOp::Remove, 1),
+    let (op, base, has_hits) = match body.first() {
+        Some(1) => (WanOp::Put, 1, false),
+        Some(2) => (WanOp::Remove, 1, false),
         Some(3) => match body.get(1) {
-            Some(&kind) => (WanOp::Aux(kind), 2),
-            None => return Decoded::Torn,
+            Some(&kind) => (WanOp::Aux(kind), 2, false),
+            None => return DecodedEnvelope::Torn,
         },
-        Some(4) => (WanOp::MapClear, 1),
-        _ => return Decoded::Torn,
+        Some(4) => (WanOp::MapClear, 1, false),
+        Some(5) => (WanOp::Put, 1, true),
+        _ => return DecodedEnvelope::Torn,
     };
     if body.len() < base + 16 {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     }
     let stamp = u64::from_le_bytes(body[base..base + 8].try_into().unwrap());
     let ttl_ms = u64::from_le_bytes(body[base + 8..base + 16].try_into().unwrap());
     let Some((map, o1)) = get_blob(body, base + 16) else {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     };
     let Some((key, o2)) = get_blob(body, o1) else {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     };
     let Some((value, o3)) = get_blob(body, o2) else {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     };
-    if o3 != body.len() {
-        return Decoded::Torn;
-    }
+    let hits = if has_hits {
+        let Some(h_end) = o3.checked_add(4) else {
+            return DecodedEnvelope::Torn;
+        };
+        if h_end != body.len() {
+            return DecodedEnvelope::Torn;
+        }
+        u32::from_le_bytes(body[o3..h_end].try_into().unwrap())
+    } else {
+        if o3 != body.len() {
+            return DecodedEnvelope::Torn;
+        }
+        1
+    };
     let Ok(map) = std::str::from_utf8(map) else {
-        return Decoded::Torn;
+        return DecodedEnvelope::Torn;
     };
-    Decoded::Record {
-        rec: WanRecord {
-            op,
-            stamp,
-            ttl_ms,
-            map: map.to_string(),
-            key: key.to_vec(),
-            value: value.to_vec(),
+    DecodedEnvelope::Envelope {
+        env: WanEnvelope {
+            rec: WanRecord {
+                op,
+                stamp,
+                ttl_ms,
+                map: map.to_string(),
+                key: key.to_vec(),
+                value: value.to_vec(),
+            },
+            hits,
         },
         consumed: end,
     }
@@ -232,5 +293,37 @@ mod tests {
         huge.extend_from_slice(&u32::MAX.to_le_bytes());
         huge.extend_from_slice(&0u32.to_le_bytes());
         assert!(matches!(decode(&huge), Decoded::Torn));
+    }
+
+    #[test]
+    fn envelope_op5_roundtrips_hits_and_decodes_as_put() {
+        let env = WanEnvelope {
+            rec: WanRecord {
+                op: WanOp::Put,
+                stamp: 77,
+                ttl_ms: 500,
+                map: "m".into(),
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            },
+            hits: 42,
+        };
+        let mut bytes = Vec::new();
+        encode_envelope_into(&mut bytes, &env);
+        assert_eq!(bytes[8], 5);
+        match decode_envelope(&bytes) {
+            DecodedEnvelope::Envelope { env: got, consumed } => {
+                assert_eq!(got, env);
+                assert_eq!(consumed, bytes.len());
+            }
+            _ => panic!("expected envelope"),
+        }
+        match decode(&bytes) {
+            Decoded::Record { rec, consumed } => {
+                assert_eq!(rec, env.rec);
+                assert_eq!(consumed, bytes.len());
+            }
+            _ => panic!("expected record from decode()"),
+        }
     }
 }

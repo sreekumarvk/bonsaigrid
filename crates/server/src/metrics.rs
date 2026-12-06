@@ -216,6 +216,8 @@ pub struct WanSnapshot {
     pub queued_bytes: u64,
     pub shipped_batches_total: u64,
     pub errors_total: u64,
+    pub bytes_raw: u64,
+    pub bytes_compressed: u64,
     pub target_ack_lag: Vec<(String, u64)>,
 }
 
@@ -241,6 +243,8 @@ pub struct Metrics {
     wan_queued_bytes: AtomicU64,
     wan_shipped_batches_total: AtomicU64,
     wan_errors_total: AtomicU64,
+    wan_bytes_raw: AtomicU64,
+    wan_bytes_compressed: AtomicU64,
     wan_target_lag: Mutex<Vec<(String, u64)>>,
 }
 
@@ -272,6 +276,8 @@ impl Metrics {
             wan_queued_bytes: AtomicU64::new(0),
             wan_shipped_batches_total: AtomicU64::new(0),
             wan_errors_total: AtomicU64::new(0),
+            wan_bytes_raw: AtomicU64::new(0),
+            wan_bytes_compressed: AtomicU64::new(0),
             wan_target_lag: Mutex::new(Vec::new()),
         }
     }
@@ -422,6 +428,12 @@ impl Metrics {
         self.wan_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_wan_bytes(&self, raw: u64, compressed: u64) {
+        self.wan_bytes_raw.fetch_add(raw, Ordering::Relaxed);
+        self.wan_bytes_compressed
+            .fetch_add(compressed, Ordering::Relaxed);
+    }
+
     pub fn wan_snapshot(&self) -> WanSnapshot {
         let target_ack_lag = self
             .wan_target_lag
@@ -433,6 +445,8 @@ impl Metrics {
             queued_bytes: self.wan_queued_bytes.load(Ordering::Relaxed),
             shipped_batches_total: self.wan_shipped_batches_total.load(Ordering::Relaxed),
             errors_total: self.wan_errors_total.load(Ordering::Relaxed),
+            bytes_raw: self.wan_bytes_raw.load(Ordering::Relaxed),
+            bytes_compressed: self.wan_bytes_compressed.load(Ordering::Relaxed),
             target_ack_lag,
         }
     }
@@ -684,8 +698,14 @@ impl Metrics {
             out,
             "# HELP bonsaigrid_wan_errors_total Total WAN replication errors.\n\
              # TYPE bonsaigrid_wan_errors_total counter\n\
-             bonsaigrid_wan_errors_total {}",
-            wan.errors_total
+             bonsaigrid_wan_errors_total {}\n\
+             # HELP bonsaigrid_wan_bytes_raw Total uncompressed WAN payload bytes shipped.\n\
+             # TYPE bonsaigrid_wan_bytes_raw counter\n\
+             bonsaigrid_wan_bytes_raw {}\n\
+             # HELP bonsaigrid_wan_bytes_compressed Total compressed wire WAN bytes shipped.\n\
+             # TYPE bonsaigrid_wan_bytes_compressed counter\n\
+             bonsaigrid_wan_bytes_compressed {}",
+            wan.errors_total, wan.bytes_raw, wan.bytes_compressed
         );
 
         out
@@ -797,6 +817,7 @@ mod tests {
         m.update_wan(15, 2048, vec![("dr-1:7801".into(), 3)]);
         m.inc_wan_shipped_batches();
         m.inc_wan_errors();
+        m.record_wan_bytes(4096, 1024);
 
         let text = m.prometheus(3);
 
@@ -836,6 +857,8 @@ mod tests {
             "bonsaigrid_wan_shipped_batches_total 1\n",
             "bonsaigrid_wan_ack_lag_records{target=\"dr-1:7801\"} 3\n",
             "bonsaigrid_wan_errors_total 1\n",
+            "bonsaigrid_wan_bytes_raw 4096\n",
+            "bonsaigrid_wan_bytes_compressed 1024\n",
         ] {
             assert!(
                 text.contains(expected),
@@ -862,6 +885,8 @@ mod tests {
         assert_eq!(ws.queued_records, 15);
         assert_eq!(ws.shipped_batches_total, 1);
         assert_eq!(ws.errors_total, 1);
+        assert_eq!(ws.bytes_raw, 4096);
+        assert_eq!(ws.bytes_compressed, 1024);
         assert_eq!(ws.target_ack_lag, vec![("dr-1:7801".into(), 3)]);
     }
 

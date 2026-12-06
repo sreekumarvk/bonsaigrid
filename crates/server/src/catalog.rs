@@ -18,3 +18,7 @@ pub fn put_mapping(m: Mapping) {
 pub fn get_mapping(name: &str) -> Option<Mapping> {
     mappings().lock().unwrap().get(name).cloned()
 }
+
+pub fn remove_mapping(name: &str) -> Option<Mapping> {
+    mappings().lock().unwrap().remove(name)
+}

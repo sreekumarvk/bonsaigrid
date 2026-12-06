@@ -13,6 +13,13 @@ pub(crate) struct MergeSpec {
     pub(crate) latest_update: bool,
 }
 
+pub(crate) struct WanPutSpec {
+    pub(crate) ttl_ms: u64,
+    pub(crate) stamp: u64,
+    pub(crate) hits: u32,
+    pub(crate) policy: crate::WanMergePolicy,
+}
+
 type TombstoneKey = (u32, Vec<u8>);
 
 pub(crate) struct Inner {
@@ -533,6 +540,19 @@ impl Inner {
         stamp: u64,
         schemas: &serialization::schema::SchemaService,
     ) -> Option<Vec<u8>> {
+        self.put_with_hits(map, key, val, (ttl_ms, stamp, None), schemas)
+            .0
+    }
+
+    pub(crate) fn put_with_hits(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        val: &[u8],
+        meta: (u64, u64, Option<u32>),
+        schemas: &serialization::schema::SchemaService,
+    ) -> (Option<Vec<u8>>, u32) {
+        let (ttl_ms, stamp, hits_override) = meta;
         let map_id = self.intern(map);
         let h = hash(map_id, key);
         let now = now_ms();
@@ -559,6 +579,7 @@ impl Inner {
                 let idx_attrs = self.index_attr_count(map);
                 let entry_bytes =
                     new_slot_bytes + std::mem::size_of::<Entry>() + (key.len() + 32) * idx_attrs;
+                let hits = hits_override.unwrap_or(1);
                 self.table[slot] = Entry {
                     hash: h,
                     map_id,
@@ -568,7 +589,7 @@ impl Inner {
                     expire_at,
                     stamp,
                     last_access_ms: now,
-                    hits: 1,
+                    hits,
                 };
                 self.len += 1;
                 self.counts[map_id as usize] += 1;
@@ -584,7 +605,7 @@ impl Inner {
                     }
                 }
 
-                return None;
+                return (None, hits);
             }
             if e.hash == TOMBSTONE {
                 if first_free.is_none() {
@@ -607,6 +628,13 @@ impl Inner {
                 let handle = self.slab.put_two(key, val);
                 let new_slot_bytes = self.slab.slot_bytes(handle, key.len() + val.len());
                 self.bytes = self.bytes - old_slot_bytes + new_slot_bytes;
+                let hits = hits_override.unwrap_or_else(|| {
+                    if expired {
+                        1
+                    } else {
+                        e.hits.saturating_add(1)
+                    }
+                });
                 self.table[i] = Entry {
                     hash: h,
                     map_id,
@@ -616,12 +644,12 @@ impl Inner {
                     expire_at,
                     stamp,
                     last_access_ms: now,
-                    hits: if expired { 1 } else { e.hits.saturating_add(1) },
+                    hits,
                 };
 
                 self.update_indexes(map, key, raw_old.as_deref(), Some(val), schemas);
 
-                return if expired { None } else { raw_old };
+                return (if expired { None } else { raw_old }, hits);
             }
             i = (i + 1) & self.mask;
         }
@@ -772,7 +800,7 @@ impl Inner {
         schemas: &serialization::schema::SchemaService,
     ) -> (bool, Option<Vec<u8>>) {
         let map_id = self.intern(map);
-        if let Some(i) = self.find(map, key, schemas) {
+        if let Some(i) = self.find_slot_inner(map, key, schemas, false) {
             let e = self.table[i];
             if check_lww_stamp && stamp <= e.stamp {
                 return (false, None);
@@ -800,6 +828,190 @@ impl Inner {
         }
         self.record_tombstone(map_id, key, stamp);
         (true, None)
+    }
+
+    pub(crate) fn remove_wan_with_policy(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        stamp: u64,
+        policy: crate::WanMergePolicy,
+        schemas: &serialization::schema::SchemaService,
+    ) -> (bool, Option<Vec<u8>>) {
+        match policy {
+            crate::WanMergePolicy::Discard => (false, None),
+            crate::WanMergePolicy::PassThrough => {
+                self.remove_merge(map, key, stamp, false, schemas)
+            }
+            crate::WanMergePolicy::LatestUpdate | crate::WanMergePolicy::HigherHits => {
+                self.remove_merge(map, key, stamp, true, schemas)
+            }
+            crate::WanMergePolicy::PutIfAbsent => {
+                let map_id = self.intern(map);
+                if self.find_slot_inner(map, key, schemas, false).is_some() {
+                    return (false, None);
+                }
+                let tomb = self.tombstone_stamp(map_id, key);
+                if tomb > 0 && stamp <= tomb {
+                    return (false, None);
+                }
+                self.record_tombstone(map_id, key, stamp);
+                (true, None)
+            }
+        }
+    }
+
+    pub(crate) fn put_wan_with_policy(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        val: &[u8],
+        spec: WanPutSpec,
+        schemas: &serialization::schema::SchemaService,
+    ) -> (bool, Option<Vec<u8>>) {
+        let WanPutSpec {
+            ttl_ms,
+            stamp,
+            hits: remote_hits,
+            policy,
+        } = spec;
+        match policy {
+            crate::WanMergePolicy::Discard => (false, None),
+            crate::WanMergePolicy::PassThrough => {
+                let (old, _) =
+                    self.put_with_hits(map, key, val, (ttl_ms, stamp, Some(remote_hits)), schemas);
+                (true, old)
+            }
+            crate::WanMergePolicy::LatestUpdate => {
+                let map_id = self.intern(map);
+                match self.find_slot_inner(map, key, schemas, false) {
+                    None => {
+                        let tomb = self.tombstone_stamp(map_id, key);
+                        if tomb > 0 && stamp <= tomb {
+                            return (false, None);
+                        }
+                        let (old, _) = self.put_with_hits(
+                            map,
+                            key,
+                            val,
+                            (ttl_ms, stamp, Some(remote_hits)),
+                            schemas,
+                        );
+                        (true, old)
+                    }
+                    Some(i) => {
+                        if stamp > self.table[i].stamp {
+                            let (old, _) = self.put_with_hits(
+                                map,
+                                key,
+                                val,
+                                (ttl_ms, stamp, Some(remote_hits)),
+                                schemas,
+                            );
+                            (true, old)
+                        } else {
+                            (false, None)
+                        }
+                    }
+                }
+            }
+            crate::WanMergePolicy::HigherHits => {
+                let map_id = self.intern(map);
+                match self.find_slot_inner(map, key, schemas, false) {
+                    None => {
+                        let tomb = self.tombstone_stamp(map_id, key);
+                        if tomb > 0 && stamp <= tomb {
+                            return (false, None);
+                        }
+                        let (old, _) = self.put_with_hits(
+                            map,
+                            key,
+                            val,
+                            (ttl_ms, stamp, Some(remote_hits)),
+                            schemas,
+                        );
+                        (true, old)
+                    }
+                    Some(i) => {
+                        let cur = self.table[i];
+                        if remote_hits > cur.hits || (remote_hits == cur.hits && stamp > cur.stamp)
+                        {
+                            let (old, _) = self.put_with_hits(
+                                map,
+                                key,
+                                val,
+                                (ttl_ms, stamp, Some(remote_hits)),
+                                schemas,
+                            );
+                            (true, old)
+                        } else {
+                            (false, None)
+                        }
+                    }
+                }
+            }
+            crate::WanMergePolicy::PutIfAbsent => {
+                let map_id = self.intern(map);
+                match self.find_slot_inner(map, key, schemas, false) {
+                    None => {
+                        let tomb = self.tombstone_stamp(map_id, key);
+                        if tomb > 0 && stamp <= tomb {
+                            return (false, None);
+                        }
+                        let (old, _) = self.put_with_hits(
+                            map,
+                            key,
+                            val,
+                            (ttl_ms, stamp, Some(remote_hits)),
+                            schemas,
+                        );
+                        (true, old)
+                    }
+                    Some(_) => (false, None),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_ttl_if_present(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        ttl_ms: u64,
+        schemas: &serialization::schema::SchemaService,
+    ) -> bool {
+        let Some(i) = self.find_slot_inner(map, key, schemas, false) else {
+            return false;
+        };
+        let now = now_ms();
+        self.table[i].expire_at = if ttl_ms > 0 {
+            now.saturating_add(ttl_ms)
+        } else {
+            0
+        };
+        self.table[i].last_access_ms = now;
+        true
+    }
+
+    pub(crate) fn insert_if_absent_not_tombstoned(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        val: &[u8],
+        ttl_ms: u64,
+        stamp: u64,
+        schemas: &serialization::schema::SchemaService,
+    ) -> bool {
+        if let Some(&map_id) = self.map_ids.get(map) {
+            if self.find_slot_inner(map, key, schemas, false).is_some() {
+                return false;
+            }
+            if self.tombstone_stamp(map_id, key) > 0 {
+                return false;
+            }
+        }
+        self.put(map, key, val, ttl_ms, stamp, schemas);
+        true
     }
 
     /// Merge an inbound `(key, value, ttl_ms, stamp)`: checks live entry stamps
@@ -874,6 +1086,30 @@ impl Inner {
         }
     }
 
+    /// All live entries across every map as `(map, key, value, ttl_ms, stamp, hits)`.
+    pub(crate) fn collect_all_with_ttl_and_hits(&self, out: &mut Vec<crate::EntryWithTtlAndHits>) {
+        let now = now_ms();
+        for e in self.table.iter() {
+            if e.occupied() && !self.is_expired(e.map_id, e, now) {
+                let total = e.key_len as usize + e.val_len as usize;
+                let bytes = self.slab.get(e.handle, total);
+                let ttl_ms = if e.expire_at > 0 {
+                    e.expire_at.saturating_sub(now).max(1)
+                } else {
+                    0
+                };
+                out.push((
+                    self.map_names[e.map_id as usize].clone(),
+                    bytes[..e.key_len as usize].to_vec(),
+                    bytes[e.key_len as usize..].to_vec(),
+                    ttl_ms,
+                    e.stamp,
+                    e.hits,
+                ));
+            }
+        }
+    }
+
     pub(crate) fn replace(
         &mut self,
         map: &str,
@@ -881,7 +1117,7 @@ impl Inner {
         val: &[u8],
         stamp: u64,
         schemas: &serialization::schema::SchemaService,
-    ) -> Option<(Vec<u8>, u64)> {
+    ) -> Option<(Vec<u8>, u64, u32)> {
         let i = self.find(map, key, schemas)?;
         let e = self.table[i];
         let old = self.val_bytes(&e);
@@ -903,16 +1139,17 @@ impl Inner {
         let handle = self.slab.put_two(key, val);
         let new_slot_bytes = self.slab.slot_bytes(handle, key.len() + val.len());
         self.bytes = self.bytes - old_slot_bytes + new_slot_bytes;
+        let new_hits = e.hits.saturating_add(1);
         self.table[i] = Entry {
             handle,
             key_len,
             val_len,
             stamp,
             last_access_ms: now,
-            hits: e.hits.saturating_add(1),
+            hits: new_hits,
             ..e
         };
-        Some((old, ttl_ms))
+        Some((old, ttl_ms, new_hits))
     }
 
     pub(crate) fn size(&self, map: &str) -> usize {

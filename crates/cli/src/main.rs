@@ -4,7 +4,8 @@ mod repl;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use client::{
     build_tls_config, fetch_health, fetch_metrics, generate_password_json, split_host_port,
-    BonsaiClient, CliError, ClientConfigSpec, EXIT_OK, EXIT_SERVER,
+    wan_add, wan_pause, wan_remove, wan_resume, wan_status, wan_sync, BonsaiClient, CliError,
+    ClientConfigSpec, EXIT_OK, EXIT_SERVER,
 };
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -83,6 +84,13 @@ fn build_cli() -> Command {
                 .action(ArgAction::SetTrue)
                 .global(true)
                 .help("Read password from stdin"),
+        )
+        .arg(
+            Arg::new("admin-token")
+                .long("admin-token")
+                .value_name("TOKEN")
+                .global(true)
+                .help("HTTP admin Bearer token [env: BONSAI_ADMIN_TOKEN]"),
         )
         .arg(
             Arg::new("tls")
@@ -180,6 +188,65 @@ fn build_cli() -> Command {
         .subcommand(Command::new("members").about("List cluster members via CP2"))
         .subcommand(Command::new("metrics").about("Fetch Prometheus /metrics"))
         .subcommand(Command::new("status").about("Combined health and member summary"))
+        .subcommand(
+            Command::new("wan")
+                .about("Inspect and manage WAN replication topology and sync")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(Command::new("status").about("Show WAN replication runtime status"))
+                .subcommand(
+                    Command::new("add")
+                        .about("Add a WAN replication target dynamically")
+                        .arg(Arg::new("target").value_name("HOST:PORT").required(true))
+                        .arg(
+                            Arg::new("sync")
+                                .long("sync")
+                                .action(ArgAction::SetTrue)
+                                .help("Trigger initial full-state bootstrap sync to the new target"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("remove")
+                        .about("Remove a WAN replication target dynamically")
+                        .arg(Arg::new("target").value_name("HOST:PORT").required(true)),
+                )
+                .subcommand(
+                    Command::new("pause")
+                        .about("Pause WAN replication for one or all targets")
+                        .arg(
+                            Arg::new("target")
+                                .long("target")
+                                .value_name("HOST:PORT")
+                                .help("Specific target host:port (pauses all targets if omitted)"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("resume")
+                        .about("Resume WAN replication for one or all targets")
+                        .arg(
+                            Arg::new("target")
+                                .long("target")
+                                .value_name("HOST:PORT")
+                                .help("Specific target host:port (resumes all targets if omitted)"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("sync")
+                        .about("Trigger full-state WAN bootstrap sync")
+                        .arg(
+                            Arg::new("target")
+                                .long("target")
+                                .value_name("HOST:PORT")
+                                .help("Specific target host:port (syncs all active targets if omitted)"),
+                        )
+                        .arg(
+                            Arg::new("map")
+                                .long("map")
+                                .value_name("NAME")
+                                .help("Sync only the named map (syncs all maps and aux structures if omitted)"),
+                        ),
+                ),
+        )
         .subcommand(
             Command::new("hash-password")
                 .about("Generate PBKDF2-HMAC-SHA256 credential JSON for BONSAI_SECURITY_CONFIG")
@@ -282,12 +349,18 @@ fn resolve_client_spec(matches: &ArgMatches) -> Result<(ClientConfigSpec, bool),
         None => 5000,
     };
 
+    let admin_token = matches
+        .get_one::<String>("admin-token")
+        .cloned()
+        .or_else(|| env_non_empty("BONSAI_ADMIN_TOKEN"));
+
     let json = matches.get_flag("json");
     let spec = ClientConfigSpec {
         addr,
         cluster,
         user,
         password,
+        admin_token,
         tls,
         tls_ca,
         tls_cert,
@@ -456,7 +529,69 @@ fn run() -> Result<i32, CliError> {
             repl::run_repl(&mut client, &spec, json_mode)?;
             Ok(EXIT_OK)
         }
+        "wan" => run_wan(&spec, sub_matches, json_mode),
         other => Err(CliError::usage(format!("unknown subcommand {other:?}"))),
+    }
+}
+
+fn run_wan(
+    spec: &ClientConfigSpec,
+    wan_matches: &ArgMatches,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    let Some((action, sub)) = wan_matches.subcommand() else {
+        return Err(CliError::usage("wan subcommand required"));
+    };
+    match action {
+        "status" => {
+            let val = wan_status(spec)?;
+            repl::print_wan_status(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        "add" => {
+            let target = sub.get_one::<String>("target").unwrap();
+            split_host_port(target)?;
+            let sync = sub.get_flag("sync");
+            let val = wan_add(spec, target, sync)?;
+            repl::print_wan_action(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        "remove" => {
+            let target = sub.get_one::<String>("target").unwrap();
+            split_host_port(target)?;
+            let val = wan_remove(spec, target)?;
+            repl::print_wan_action(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        "pause" => {
+            let target = sub.get_one::<String>("target").map(String::as_str);
+            if let Some(t) = target {
+                split_host_port(t)?;
+            }
+            let val = wan_pause(spec, target)?;
+            repl::print_wan_action(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        "resume" => {
+            let target = sub.get_one::<String>("target").map(String::as_str);
+            if let Some(t) = target {
+                split_host_port(t)?;
+            }
+            let val = wan_resume(spec, target)?;
+            repl::print_wan_action(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        "sync" => {
+            let target = sub.get_one::<String>("target").map(String::as_str);
+            if let Some(t) = target {
+                split_host_port(t)?;
+            }
+            let map = sub.get_one::<String>("map").map(String::as_str);
+            let val = wan_sync(spec, target, map)?;
+            repl::print_wan_action(&val, json_mode);
+            Ok(EXIT_OK)
+        }
+        other => Err(CliError::usage(format!("unknown wan subcommand {other:?}"))),
     }
 }
 

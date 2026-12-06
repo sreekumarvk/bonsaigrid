@@ -136,6 +136,8 @@ pub const OP_QUEUE_IS_EMPTY: i32 = 201728;
 // Topic (service 4)
 pub const OP_TOPIC_PUBLISH: i32 = 262400;
 pub const OP_TOPIC_ADD_MESSAGE_LISTENER: i32 = 262656;
+pub const OP_TOPIC_REMOVE_MESSAGE_LISTENER: i32 = 262912;
+pub const OP_TOPIC_PUBLISH_ALL: i32 = 263168;
 
 // List (service 5)
 pub const OP_LIST_SIZE: i32 = 327936;
@@ -199,18 +201,48 @@ pub const OP_REPLICATED_MAP_CONTAINS_KEY: i32 = 852992;
 pub const OP_REPLICATED_MAP_CONTAINS_VALUE: i32 = 853248;
 pub const OP_REPLICATED_MAP_GET: i32 = 853504;
 pub const OP_REPLICATED_MAP_REMOVE: i32 = 853760;
+pub const OP_REPLICATED_MAP_PUT_ALL: i32 = 854016;
 pub const OP_REPLICATED_MAP_CLEAR: i32 = 854272;
+pub const OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE: i32 = 854528;
+pub const OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE: i32 = 854784;
+pub const OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY: i32 = 855040;
+pub const OP_REPLICATED_MAP_ADD_ENTRY_LISTENER: i32 = 855296;
+pub const OP_REPLICATED_MAP_REMOVE_ENTRY_LISTENER: i32 = 855552;
 pub const OP_REPLICATED_MAP_KEY_SET: i32 = 855808;
 pub const OP_REPLICATED_MAP_VALUES: i32 = 856064;
 pub const OP_REPLICATED_MAP_ENTRY_SET: i32 = 856320;
+pub const OP_REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER: i32 = 856576;
 
 // TransactionalMap (service 14)
 pub const OP_TXN_MAP_PUT: i32 = 919040;
 
 // Cache (service 19)
+pub const OP_CACHE_ADD_ENTRY_LISTENER: i32 = 1245440;
+pub const OP_CACHE_CLEAR: i32 = 1245696;
+pub const OP_CACHE_REMOVE_ALL_KEYS: i32 = 1245952;
+pub const OP_CACHE_REMOVE_ALL: i32 = 1246208;
+pub const OP_CACHE_CONTAINS_KEY: i32 = 1246464;
+pub const OP_CACHE_CREATE_CONFIG: i32 = 1246720;
+pub const OP_CACHE_DESTROY: i32 = 1246976;
+pub const OP_CACHE_GET_ALL: i32 = 1247488;
+pub const OP_CACHE_GET_AND_REMOVE: i32 = 1247744;
+pub const OP_CACHE_GET_AND_REPLACE: i32 = 1248000;
+pub const OP_CACHE_GET_CONFIG: i32 = 1248256;
 pub const OP_CACHE_GET: i32 = 1248512;
+pub const OP_CACHE_ITERATE: i32 = 1248768;
+pub const OP_CACHE_LISTENER_REGISTRATION: i32 = 1249024;
+pub const OP_CACHE_PUT_IF_ABSENT: i32 = 1249792;
 pub const OP_CACHE_PUT: i32 = 1250048;
+pub const OP_CACHE_REMOVE_ENTRY_LISTENER: i32 = 1250304;
+pub const OP_CACHE_REMOVE_INVALIDATION_LISTENER: i32 = 1250560;
 pub const OP_CACHE_REMOVE: i32 = 1250816;
+pub const OP_CACHE_REPLACE: i32 = 1251072;
+pub const OP_CACHE_SIZE: i32 = 1251328;
+pub const OP_CACHE_PUT_ALL: i32 = 1252096;
+pub const OP_CACHE_ITERATE_ENTRIES: i32 = 1252352;
+pub const OP_CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER: i32 = 1252608;
+pub const OP_CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA: i32 = 1252864;
+pub const OP_CACHE_SET_EXPIRY_POLICY: i32 = 1253632;
 
 // XATransaction (service 20) & Transaction (service 21)
 pub const OP_XA_TXN_CREATE: i32 = 1312000;
@@ -223,8 +255,11 @@ pub const OP_RINGBUFFER_SIZE: i32 = 1507584;
 pub const OP_RINGBUFFER_TAIL_SEQUENCE: i32 = 1507840;
 pub const OP_RINGBUFFER_HEAD_SEQUENCE: i32 = 1508096;
 pub const OP_RINGBUFFER_CAPACITY: i32 = 1508352;
+pub const OP_RINGBUFFER_REMAINING_CAPACITY: i32 = 1508608;
 pub const OP_RINGBUFFER_ADD: i32 = 1508864;
 pub const OP_RINGBUFFER_READ_ONE: i32 = 1509120;
+pub const OP_RINGBUFFER_ADD_ALL: i32 = 1509376;
+pub const OP_RINGBUFFER_READ_MANY: i32 = 1509632;
 
 // CardinalityEstimator / HLL (service 25)
 pub const OP_HLL_ADD: i32 = 1638656;
@@ -419,6 +454,7 @@ pub enum SqlOpKind {
     Insert,
     CreateMapping,
     CreateJob,
+    DropJob,
 }
 
 /// Authorize a parsed SQL statement: requires both `ResourceType::Sql` and
@@ -429,6 +465,7 @@ pub fn check_sql_access(principal: &Principal, op: SqlOpKind, tables: &[String])
         SqlOpKind::Insert => (Action::Put, Action::Put),
         SqlOpKind::CreateMapping => (Action::Create, Action::Create),
         SqlOpKind::CreateJob => (Action::Create, Action::Put),
+        SqlOpKind::DropJob => (Action::Destroy, Action::Destroy),
     };
     if !principal.authorize(ResourceType::Sql, "", sql_action) {
         return false;
@@ -496,8 +533,8 @@ fn queue_action(msg_type: i32) -> Action {
 
 fn topic_action(msg_type: i32) -> Action {
     match msg_type {
-        OP_TOPIC_PUBLISH => Action::Put,
-        OP_TOPIC_ADD_MESSAGE_LISTENER => Action::Listen,
+        OP_TOPIC_PUBLISH | OP_TOPIC_PUBLISH_ALL => Action::Put,
+        OP_TOPIC_ADD_MESSAGE_LISTENER | OP_TOPIC_REMOVE_MESSAGE_LISTENER => Action::Listen,
         _ => Action::Put,
     }
 }
@@ -585,8 +622,14 @@ fn replicated_map_action(msg_type: i32) -> Action {
         | OP_REPLICATED_MAP_KEY_SET
         | OP_REPLICATED_MAP_VALUES
         | OP_REPLICATED_MAP_ENTRY_SET => Action::Read,
-        OP_REPLICATED_MAP_PUT => Action::Put,
+        OP_REPLICATED_MAP_PUT | OP_REPLICATED_MAP_PUT_ALL => Action::Put,
         OP_REPLICATED_MAP_REMOVE | OP_REPLICATED_MAP_CLEAR => Action::Remove,
+        OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE
+        | OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE
+        | OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY
+        | OP_REPLICATED_MAP_ADD_ENTRY_LISTENER
+        | OP_REPLICATED_MAP_REMOVE_ENTRY_LISTENER
+        | OP_REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER => Action::Listen,
         _ => Action::Put,
     }
 }
@@ -600,9 +643,32 @@ fn txn_map_action(msg_type: i32) -> Action {
 
 fn cache_action(msg_type: i32) -> Action {
     match msg_type {
-        OP_CACHE_GET => Action::Read,
-        OP_CACHE_PUT => Action::Put,
-        OP_CACHE_REMOVE => Action::Remove,
+        OP_CACHE_CONTAINS_KEY
+        | OP_CACHE_GET_ALL
+        | OP_CACHE_GET_CONFIG
+        | OP_CACHE_GET
+        | OP_CACHE_ITERATE
+        | OP_CACHE_SIZE
+        | OP_CACHE_ITERATE_ENTRIES
+        | OP_CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA => Action::Read,
+        OP_CACHE_PUT
+        | OP_CACHE_PUT_IF_ABSENT
+        | OP_CACHE_PUT_ALL
+        | OP_CACHE_GET_AND_REPLACE
+        | OP_CACHE_REPLACE
+        | OP_CACHE_SET_EXPIRY_POLICY => Action::Put,
+        OP_CACHE_REMOVE
+        | OP_CACHE_CLEAR
+        | OP_CACHE_REMOVE_ALL_KEYS
+        | OP_CACHE_REMOVE_ALL
+        | OP_CACHE_GET_AND_REMOVE => Action::Remove,
+        OP_CACHE_CREATE_CONFIG => Action::Create,
+        OP_CACHE_DESTROY => Action::Destroy,
+        OP_CACHE_ADD_ENTRY_LISTENER
+        | OP_CACHE_LISTENER_REGISTRATION
+        | OP_CACHE_REMOVE_ENTRY_LISTENER
+        | OP_CACHE_REMOVE_INVALIDATION_LISTENER
+        | OP_CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER => Action::Listen,
         _ => Action::Put,
     }
 }
@@ -622,8 +688,10 @@ fn ringbuffer_action(msg_type: i32) -> Action {
         | OP_RINGBUFFER_TAIL_SEQUENCE
         | OP_RINGBUFFER_HEAD_SEQUENCE
         | OP_RINGBUFFER_CAPACITY
-        | OP_RINGBUFFER_READ_ONE => Action::Read,
-        OP_RINGBUFFER_ADD => Action::Put,
+        | OP_RINGBUFFER_REMAINING_CAPACITY
+        | OP_RINGBUFFER_READ_ONE
+        | OP_RINGBUFFER_READ_MANY => Action::Read,
+        OP_RINGBUFFER_ADD | OP_RINGBUFFER_ADD_ALL => Action::Put,
         _ => Action::Put,
     }
 }
@@ -1134,6 +1202,8 @@ mod tests {
             OP_QUEUE_IS_EMPTY,
             OP_TOPIC_PUBLISH,
             OP_TOPIC_ADD_MESSAGE_LISTENER,
+            OP_TOPIC_REMOVE_MESSAGE_LISTENER,
+            OP_TOPIC_PUBLISH_ALL,
             OP_LIST_SIZE,
             OP_LIST_CONTAINS,
             OP_LIST_ADD,
@@ -1179,14 +1249,44 @@ mod tests {
             OP_REPLICATED_MAP_CONTAINS_VALUE,
             OP_REPLICATED_MAP_GET,
             OP_REPLICATED_MAP_REMOVE,
+            OP_REPLICATED_MAP_PUT_ALL,
             OP_REPLICATED_MAP_CLEAR,
+            OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE,
+            OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE,
+            OP_REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY,
+            OP_REPLICATED_MAP_ADD_ENTRY_LISTENER,
+            OP_REPLICATED_MAP_REMOVE_ENTRY_LISTENER,
             OP_REPLICATED_MAP_KEY_SET,
             OP_REPLICATED_MAP_VALUES,
             OP_REPLICATED_MAP_ENTRY_SET,
+            OP_REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER,
             OP_TXN_MAP_PUT,
+            OP_CACHE_ADD_ENTRY_LISTENER,
+            OP_CACHE_CLEAR,
+            OP_CACHE_REMOVE_ALL_KEYS,
+            OP_CACHE_REMOVE_ALL,
+            OP_CACHE_CONTAINS_KEY,
+            OP_CACHE_CREATE_CONFIG,
+            OP_CACHE_DESTROY,
+            OP_CACHE_GET_ALL,
+            OP_CACHE_GET_AND_REMOVE,
+            OP_CACHE_GET_AND_REPLACE,
+            OP_CACHE_GET_CONFIG,
             OP_CACHE_GET,
+            OP_CACHE_ITERATE,
+            OP_CACHE_LISTENER_REGISTRATION,
+            OP_CACHE_PUT_IF_ABSENT,
             OP_CACHE_PUT,
+            OP_CACHE_REMOVE_ENTRY_LISTENER,
+            OP_CACHE_REMOVE_INVALIDATION_LISTENER,
             OP_CACHE_REMOVE,
+            OP_CACHE_REPLACE,
+            OP_CACHE_SIZE,
+            OP_CACHE_PUT_ALL,
+            OP_CACHE_ITERATE_ENTRIES,
+            OP_CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER,
+            OP_CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA,
+            OP_CACHE_SET_EXPIRY_POLICY,
             OP_XA_TXN_CREATE,
             OP_TXN_COMMIT,
             OP_TXN_CREATE,
@@ -1195,8 +1295,11 @@ mod tests {
             OP_RINGBUFFER_TAIL_SEQUENCE,
             OP_RINGBUFFER_HEAD_SEQUENCE,
             OP_RINGBUFFER_CAPACITY,
+            OP_RINGBUFFER_REMAINING_CAPACITY,
             OP_RINGBUFFER_ADD,
             OP_RINGBUFFER_READ_ONE,
+            OP_RINGBUFFER_ADD_ALL,
+            OP_RINGBUFFER_READ_MANY,
             OP_HLL_ADD,
             OP_HLL_ESTIMATE,
             OP_FLAKE_ID_NEW_ID_BATCH,

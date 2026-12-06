@@ -134,10 +134,13 @@ auth_threads = 4
 # user = "bonsai"
 # pass = "change-me"
 
-# Optional Bearer token protecting HTTP POST /cluster/promote and /ui* routes.
+# Optional Bearer token protecting HTTP POST /cluster/promote, /wan/*, and /ui* routes.
 # admin_token = "change-me-admin-token"
 
 [wan]
+# Enable inbound WAN listener and runtime topology control even when targets = [].
+enabled = false
+
 # Inbound WAN replication listener port (1..=65535).
 port = 7801
 
@@ -165,3 +168,32 @@ tls_mode = "disabled"
 
 # Optional shared authentication token for WAN connections.
 # token = "change-me-wan-token"
+
+# Inbound WAN conflict-merge policy:
+# "latest_update" (default, HLC), "higher_hits", "pass_through", "put_if_absent", or "discard".
+merge_policy = "latest_update"
+
+# Perform initial full-state bootstrap sync to configured targets at startup.
+initial_sync = false
+
+# Enable framed LZ77+RLE batch compression and compact delta encoding on the WAN wire.
+compression = true
+delta_encoding = true
+
+# Optional statically wired per-map MapStore / MapLoader backends (`[map_stores.<name>]`).
+# Uncomment and adjust for durable JSONL filesystem or PostgreSQL backing without external plugins.
+#
+# [map_stores.orders]
+# enabled = true
+# kind = "filesystem"                 # "filesystem" (aliases: "jsonl", "fs") or "postgres" (alias: "jdbc")
+# path = "./data/mapstores"           # .jsonl file or directory (<dir>/<map>.jsonl) for filesystem
+# # conn_str = "host=127.0.0.1 user=postgres dbname=bonsai" # required for postgres
+# # table = "orders"                  # optional for postgres (defaults to sanitized map name)
+# # key_column = "k"                  # optional for postgres (default "k")
+# # value_column = "v"                # optional for postgres (default "v")
+# write_mode = "write-behind"         # "write-through" (delay=0) or "write-behind" (delay>=1)
+# write_delay_ms = 500                # flush interval in ms (0 for write-through, >= 1 for write-behind)
+# write_batch_size = 64               # max entries flushed per batch (>= 1)
+# write_coalescing = true             # coalesce repeated writes to the same key in write-behind
+# load_on_miss = true                 # invoke MapLoader::load on in-memory cache miss
+# initial_load_mode = "eager"         # "eager" (startup loadAll) or "lazy"

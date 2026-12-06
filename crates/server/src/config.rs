@@ -4,18 +4,20 @@
 //! Precedence (highest to lowest):
 //!   CLI flags > Environment variables > TOML config file > Built-in defaults.
 
+use crate::map_store::{InitialLoadMode, MapStoreConfig, MapStoreKind, WriteMode};
 use crate::membership::{default_quorum, MemberInfo};
 use crate::migration::MergePolicy;
-use crate::wan_thread::{Backpressure, WanConfig, DEFAULT_WAN_PORT};
+use crate::wan_thread::{Backpressure, WanConfig, WanOptions, DEFAULT_WAN_PORT};
 use clap::{parser::ValueSource, Arg, ArgAction, Command};
 use persistence::Durability;
 use security::tls::{self, MemberTls, TlsAcceptor, TlsMode};
 use security::SecurityContext;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use store::WanMergePolicy;
 
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CLIENT_PORT: u16 = 5701;
@@ -433,6 +435,7 @@ impl Default for SecuritySection {
 
 #[derive(Debug, Clone)]
 pub struct WanSection {
+    pub enabled: bool,
     pub port: u16,
     pub targets: Vec<String>,
     pub dir: PathBuf,
@@ -445,11 +448,16 @@ pub struct WanSection {
     pub tls_key: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
     pub token: Option<String>,
+    pub merge_policy: WanMergePolicy,
+    pub initial_sync: bool,
+    pub compression: bool,
+    pub delta_encoding: bool,
 }
 
 impl Default for WanSection {
     fn default() -> Self {
         Self {
+            enabled: false,
             port: DEFAULT_WAN_PORT,
             targets: Vec::new(),
             dir: PathBuf::from(DEFAULT_WAN_DIR),
@@ -462,6 +470,10 @@ impl Default for WanSection {
             tls_key: None,
             tls_ca: None,
             token: None,
+            merge_policy: WanMergePolicy::LatestUpdate,
+            initial_sync: false,
+            compression: true,
+            delta_encoding: true,
         }
     }
 }
@@ -475,6 +487,7 @@ pub struct ServerConfig {
     pub persistence: PersistenceSection,
     pub security: SecuritySection,
     pub wan: WanSection,
+    pub map_stores: Vec<MapStoreConfig>,
 }
 
 /// Cluster formation mode selected from [`ServerConfig`].
@@ -1039,9 +1052,10 @@ impl ServerConfig {
         Ok(Some(mtls))
     }
 
-    /// Build [`WanConfig`] when `wan.targets` is non-empty, or `None` when disabled.
+    /// Build [`WanConfig`] when `wan.enabled` is true or `wan.targets` is non-empty,
+    /// or `None` when disabled.
     pub fn build_wan_config(&self) -> Result<Option<WanConfig>, ConfigError> {
-        if self.wan.targets.is_empty() {
+        if !self.wan.enabled && self.wan.targets.is_empty() {
             return Ok(None);
         }
         let tls = if self.wan.tls_mode.tls_enabled() {
@@ -1089,6 +1103,29 @@ impl ServerConfig {
             tls,
             token: self.wan.token.clone(),
         }))
+    }
+
+    /// Build [`WanOptions`] from `[wan]` configuration.
+    pub fn build_wan_options(&self) -> WanOptions {
+        WanOptions {
+            merge_policy: self.wan.merge_policy,
+            compression: self.wan.compression,
+            delta_encoding: self.wan.delta_encoding,
+            initial_sync: self.wan.initial_sync,
+            enabled: self.wan.enabled || !self.wan.targets.is_empty(),
+        }
+    }
+
+    fn upsert_map_store(&mut self, cfg: MapStoreConfig) {
+        if let Some(existing) = self
+            .map_stores
+            .iter_mut()
+            .find(|m| m.map_name == cfg.map_name)
+        {
+            *existing = cfg;
+        } else {
+            self.map_stores.push(cfg);
+        }
     }
 
     /// Strict semantic and cross-field validation.
@@ -1292,13 +1329,50 @@ impl ServerConfig {
         }
         let _ = self.build_wan_config()?;
 
+        for ms in &self.map_stores {
+            ms.validate().map_err(ConfigError::new)?;
+        }
+
         Ok(())
     }
 
     fn apply_toml_str(&mut self, input: &str) -> Result<(), ConfigError> {
-        let entries = parse_toml(input)?;
-        for entry in entries {
-            self.apply_toml_entry(entry)?;
+        let parsed = parse_toml(input)?;
+        let mut ms_drafts: BTreeMap<String, MapStoreDraft> = BTreeMap::new();
+        let mut ms_order: Vec<String> = Vec::new();
+        for (line, sec) in parsed.map_store_sections {
+            if let Some(map_name) = sec.strip_prefix("map_stores.") {
+                if !ms_drafts.contains_key(map_name) {
+                    ms_drafts.insert(
+                        map_name.to_string(),
+                        MapStoreDraft {
+                            line,
+                            ..MapStoreDraft::default()
+                        },
+                    );
+                    ms_order.push(map_name.to_string());
+                }
+            }
+        }
+        for entry in parsed.entries {
+            if let Some(map_name) = entry.section.strip_prefix("map_stores.") {
+                let draft =
+                    ms_drafts
+                        .entry(map_name.to_string())
+                        .or_insert_with(|| MapStoreDraft {
+                            line: entry.line,
+                            ..MapStoreDraft::default()
+                        });
+                apply_map_store_toml_entry(map_name, draft, &entry)?;
+            } else {
+                self.apply_toml_entry(entry)?;
+            }
+        }
+        for map_name in ms_order {
+            if let Some(draft) = ms_drafts.remove(&map_name) {
+                let cfg = finalize_map_store_draft(map_name, draft)?;
+                self.upsert_map_store(cfg);
+            }
         }
         Ok(())
     }
@@ -1491,6 +1565,9 @@ impl ServerConfig {
                 self.security.admin_token = non_empty_opt(s);
             }
 
+            ("wan", "enabled") => {
+                self.wan.enabled = entry.value.into_bool(line, sec, key)?;
+            }
             ("wan", "port") => {
                 self.wan.port = entry.value.into_u16_nonzero(line, sec, key)?;
             }
@@ -1536,6 +1613,20 @@ impl ServerConfig {
             ("wan", "token") => {
                 let s = entry.value.into_string(line, sec, key)?;
                 self.wan.token = non_empty_opt(s);
+            }
+            ("wan", "merge_policy") => {
+                let s = entry.value.into_string(line, sec, key)?;
+                self.wan.merge_policy = parse_wan_merge_policy(&s)
+                    .map_err(|e| ConfigError::at_line(line, e.message))?;
+            }
+            ("wan", "initial_sync") => {
+                self.wan.initial_sync = entry.value.into_bool(line, sec, key)?;
+            }
+            ("wan", "compression") => {
+                self.wan.compression = entry.value.into_bool(line, sec, key)?;
+            }
+            ("wan", "delta_encoding") => {
+                self.wan.delta_encoding = entry.value.into_bool(line, sec, key)?;
             }
 
             _ => {
@@ -1684,6 +1775,9 @@ impl ServerConfig {
             self.security.admin_token = Some(v);
         }
 
+        if let Some(v) = non_empty_env(env, "BONSAI_WAN_ENABLED") {
+            self.wan.enabled = parse_bool(&v, "BONSAI_WAN_ENABLED")?;
+        }
         if let Some(v) = non_empty_env(env, "BONSAI_WAN_PORT") {
             self.wan.port = parse_u16_nonzero(&v, "BONSAI_WAN_PORT")?;
         }
@@ -1720,6 +1814,23 @@ impl ServerConfig {
         }
         if let Some(v) = non_empty_env(env, "BONSAI_WAN_TOKEN") {
             self.wan.token = Some(v);
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_WAN_MERGE_POLICY") {
+            self.wan.merge_policy = parse_wan_merge_policy(&v)?;
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_WAN_INITIAL_SYNC") {
+            self.wan.initial_sync = parse_bool(&v, "BONSAI_WAN_INITIAL_SYNC")?;
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_WAN_COMPRESSION") {
+            self.wan.compression = parse_bool(&v, "BONSAI_WAN_COMPRESSION")?;
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_WAN_DELTA") {
+            self.wan.delta_encoding = parse_bool(&v, "BONSAI_WAN_DELTA")?;
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_MAP_STORES") {
+            for cfg in parse_map_store_env_list(&v)? {
+                self.upsert_map_store(cfg);
+            }
         }
         Ok(())
     }
@@ -1876,6 +1987,9 @@ impl ServerConfig {
             self.security.admin_token = non_empty_opt(v.to_string());
         }
 
+        if let Some(v) = cli_val("wan-enabled") {
+            self.wan.enabled = parse_bool(v, "--wan-enabled")?;
+        }
         if let Some(v) = cli_val("wan-port") {
             self.wan.port = parse_u16_nonzero(v, "--wan-port")?;
         }
@@ -1916,6 +2030,26 @@ impl ServerConfig {
         }
         if let Some(v) = cli_val("wan-token") {
             self.wan.token = non_empty_opt(v.to_string());
+        }
+        if let Some(v) = cli_val("wan-merge-policy") {
+            self.wan.merge_policy = parse_wan_merge_policy(v)?;
+        }
+        if let Some(v) = cli_val("wan-initial-sync") {
+            self.wan.initial_sync = parse_bool(v, "--wan-initial-sync")?;
+        }
+        if let Some(v) = cli_val("wan-compression") {
+            self.wan.compression = parse_bool(v, "--wan-compression")?;
+        }
+        if let Some(v) = cli_val("wan-delta") {
+            self.wan.delta_encoding = parse_bool(v, "--wan-delta")?;
+        }
+        if matches.value_source("map-store") == Some(ValueSource::CommandLine) {
+            if let Some(specs) = matches.get_many::<String>("map-store") {
+                for spec in specs {
+                    let cfg = parse_map_store_spec(spec, "--map-store")?;
+                    self.upsert_map_store(cfg);
+                }
+            }
         }
         Ok(())
     }
@@ -2229,6 +2363,14 @@ fn build_cli_command() -> Command {
             "TOKEN",
             "HTTP admin Bearer token (BONSAI_ADMIN_TOKEN)",
         ))
+        .arg(
+            Arg::new("wan-enabled")
+                .long("wan-enabled")
+                .value_name("BOOL")
+                .num_args(0..=1)
+                .default_missing_value("true")
+                .help("Enable WAN listener and runtime topology control (BONSAI_WAN_ENABLED)"),
+        )
         .arg(opt(
             "wan-port",
             "PORT",
@@ -2285,6 +2427,42 @@ fn build_cli_command() -> Command {
             "TOKEN",
             "WAN shared auth token (BONSAI_WAN_TOKEN)",
         ))
+        .arg(opt(
+            "wan-merge-policy",
+            "POLICY",
+            "WAN conflict merge policy latest_update|higher_hits|pass_through|put_if_absent|discard (BONSAI_WAN_MERGE_POLICY)",
+        ))
+        .arg(
+            Arg::new("wan-initial-sync")
+                .long("wan-initial-sync")
+                .value_name("BOOL")
+                .num_args(0..=1)
+                .default_missing_value("true")
+                .help("Perform initial full-state bootstrap sync to WAN targets (BONSAI_WAN_INITIAL_SYNC)"),
+        )
+        .arg(
+            Arg::new("wan-compression")
+                .long("wan-compression")
+                .value_name("BOOL")
+                .num_args(0..=1)
+                .default_missing_value("true")
+                .help("Enable LZ77+RLE compression on WAN batches (BONSAI_WAN_COMPRESSION)"),
+        )
+        .arg(
+            Arg::new("wan-delta")
+                .long("wan-delta")
+                .value_name("BOOL")
+                .num_args(0..=1)
+                .default_missing_value("true")
+                .help("Enable compact delta encoding on WAN batches (BONSAI_WAN_DELTA)"),
+        )
+        .arg(
+            Arg::new("map-store")
+                .long("map-store")
+                .value_name("SPEC")
+                .action(ArgAction::Append)
+                .help("MapStore backend spec <map>:<kind>:<target>[,opt=val...] (BONSAI_MAP_STORES)"),
+        )
 }
 
 fn non_empty_env<F: Fn(&str) -> Option<String>>(env: &F, key: &str) -> Option<String> {
@@ -2368,6 +2546,275 @@ fn parse_backpressure(s: &str) -> Result<Backpressure, ConfigError> {
             "invalid wan backpressure {s:?}: expected throw or drop-oldest"
         ))),
     }
+}
+
+fn parse_wan_merge_policy(s: &str) -> Result<WanMergePolicy, ConfigError> {
+    WanMergePolicy::parse(s).ok_or_else(|| {
+        ConfigError::new(format!(
+            "invalid wan merge_policy {s:?}: expected latest_update, higher_hits, pass_through, put_if_absent, or discard"
+        ))
+    })
+}
+
+fn is_valid_map_store_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+#[derive(Default)]
+struct MapStoreDraft {
+    line: usize,
+    enabled: Option<bool>,
+    kind: Option<MapStoreKind>,
+    path: Option<PathBuf>,
+    conn_str: Option<String>,
+    table: Option<String>,
+    key_column: Option<String>,
+    value_column: Option<String>,
+    write_mode: Option<WriteMode>,
+    write_delay_ms: Option<u64>,
+    write_batch_size: Option<usize>,
+    write_coalescing: Option<bool>,
+    load_on_miss: Option<bool>,
+    initial_load_mode: Option<InitialLoadMode>,
+}
+
+fn finalize_map_store_draft(
+    map_name: String,
+    draft: MapStoreDraft,
+) -> Result<MapStoreConfig, ConfigError> {
+    let at_err = |msg: String| -> ConfigError {
+        if draft.line > 0 {
+            ConfigError::at_line(draft.line, msg)
+        } else {
+            ConfigError::new(msg)
+        }
+    };
+    let kind = draft
+        .kind
+        .ok_or_else(|| at_err(format!("missing required 'kind' in map_stores.{map_name}")))?;
+
+    let (write_mode, write_delay_ms) = match (draft.write_mode, draft.write_delay_ms) {
+        (Some(WriteMode::WriteThrough), Some(d)) if d != 0 => {
+            return Err(at_err(format!(
+                "map_stores.{map_name}: write_delay_ms must be 0 when write_mode is write-through"
+            )));
+        }
+        (Some(WriteMode::WriteBehind), Some(0)) => {
+            return Err(at_err(format!(
+                "map_stores.{map_name}: write_delay_ms must be >= 1 when write_mode is write-behind"
+            )));
+        }
+        (Some(WriteMode::WriteThrough), _) => (WriteMode::WriteThrough, 0),
+        (Some(WriteMode::WriteBehind), Some(d)) => (WriteMode::WriteBehind, d),
+        (Some(WriteMode::WriteBehind), None) => (WriteMode::WriteBehind, 1000),
+        (None, Some(d)) if d > 0 => (WriteMode::WriteBehind, d),
+        (None, _) => (WriteMode::WriteThrough, 0),
+    };
+
+    let cfg = MapStoreConfig {
+        map_name,
+        enabled: draft.enabled.unwrap_or(true),
+        kind,
+        path: draft.path,
+        conn_str: draft.conn_str,
+        table: draft.table,
+        key_column: draft.key_column.unwrap_or_else(|| "k".to_string()),
+        value_column: draft.value_column.unwrap_or_else(|| "v".to_string()),
+        write_mode,
+        write_delay_ms,
+        write_batch_size: draft.write_batch_size.unwrap_or(64),
+        write_coalescing: draft.write_coalescing.unwrap_or(true),
+        load_on_miss: draft.load_on_miss.unwrap_or(true),
+        initial_load_mode: draft.initial_load_mode.unwrap_or(InitialLoadMode::Eager),
+    };
+    cfg.validate().map_err(at_err)?;
+    Ok(cfg)
+}
+
+fn apply_map_store_toml_entry(
+    map_name: &str,
+    draft: &mut MapStoreDraft,
+    entry: &TomlEntry,
+) -> Result<(), ConfigError> {
+    let line = entry.line;
+    let sec = entry.section.as_str();
+    let key = entry.key.as_str();
+    let val = entry.value.clone();
+    match key {
+        "enabled" => draft.enabled = Some(val.into_bool(line, sec, key)?),
+        "kind" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.kind = Some(MapStoreKind::parse(&s).map_err(|e| ConfigError::at_line(line, e))?);
+        }
+        "path" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.path = non_empty_opt(s).map(PathBuf::from);
+        }
+        "conn_str" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.conn_str = non_empty_opt(s);
+        }
+        "table" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.table = non_empty_opt(s);
+        }
+        "key_column" => {
+            draft.key_column = Some(val.into_string(line, sec, key)?);
+        }
+        "value_column" => {
+            draft.value_column = Some(val.into_string(line, sec, key)?);
+        }
+        "write_mode" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.write_mode =
+                Some(WriteMode::parse(&s).map_err(|e| ConfigError::at_line(line, e))?);
+        }
+        "write_delay_ms" => {
+            draft.write_delay_ms = Some(val.into_u64(line, sec, key)?);
+        }
+        "write_batch_size" => {
+            draft.write_batch_size = Some(val.into_usize(line, sec, key)?);
+        }
+        "write_coalescing" => {
+            draft.write_coalescing = Some(val.into_bool(line, sec, key)?);
+        }
+        "load_on_miss" => {
+            draft.load_on_miss = Some(val.into_bool(line, sec, key)?);
+        }
+        "initial_load_mode" => {
+            let s = val.into_string(line, sec, key)?;
+            draft.initial_load_mode =
+                Some(InitialLoadMode::parse(&s).map_err(|e| ConfigError::at_line(line, e))?);
+        }
+        _ => {
+            return Err(ConfigError::at_line(
+                line,
+                format!("unknown configuration key '{key}' in section [map_stores.{map_name}]"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_map_store_spec(raw: &str, source: &str) -> Result<MapStoreConfig, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::new(format!(
+            "{source} entry must not be empty"
+        )));
+    }
+    let Some((map_name_raw, rest)) = trimmed.split_once(':') else {
+        return Err(ConfigError::new(format!(
+            "invalid {source} spec {raw:?}: expected <map_name>:<kind>:<target>[,<opt>=<val>...]"
+        )));
+    };
+    let map_name = map_name_raw.trim();
+    if !is_valid_map_store_name(map_name) {
+        return Err(ConfigError::new(format!(
+            "invalid map_name {map_name:?} in {source}"
+        )));
+    }
+    let Some((kind_raw, target_and_opts)) = rest.split_once(':') else {
+        return Err(ConfigError::new(format!(
+            "invalid {source} spec {raw:?}: expected <map_name>:<kind>:<target>[,<opt>=<val>...]"
+        )));
+    };
+    let kind =
+        MapStoreKind::parse(kind_raw).map_err(|e| ConfigError::new(format!("{source}: {e}")))?;
+
+    let mut draft = MapStoreDraft {
+        kind: Some(kind),
+        ..MapStoreDraft::default()
+    };
+
+    let mut parts = target_and_opts.split(',');
+    let target_raw = parts.next().unwrap_or("").trim();
+    if !target_raw.is_empty() {
+        match kind {
+            MapStoreKind::Filesystem => {
+                let p = target_raw
+                    .strip_prefix("path=")
+                    .unwrap_or(target_raw)
+                    .trim();
+                if !p.is_empty() {
+                    draft.path = Some(PathBuf::from(p));
+                }
+            }
+            MapStoreKind::Postgres => {
+                let cs = target_raw
+                    .strip_prefix("conn_str=")
+                    .or_else(|| target_raw.strip_prefix("conn="))
+                    .unwrap_or(target_raw)
+                    .trim();
+                if !cs.is_empty() {
+                    draft.conn_str = Some(cs.to_string());
+                }
+            }
+        }
+    }
+
+    for opt_raw in parts {
+        let opt = opt_raw.trim();
+        if opt.is_empty() {
+            return Err(ConfigError::new(format!(
+                "empty option in {source} spec {raw:?}"
+            )));
+        }
+        let Some((k, v)) = opt.split_once('=') else {
+            return Err(ConfigError::new(format!(
+                "invalid option {opt:?} in {source} spec {raw:?}: expected key=val"
+            )));
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "enabled" => draft.enabled = Some(parse_bool(v, source)?),
+            "path" => draft.path = non_empty_opt(v.to_string()).map(PathBuf::from),
+            "conn" | "conn_str" => draft.conn_str = non_empty_opt(v.to_string()),
+            "table" => draft.table = non_empty_opt(v.to_string()),
+            "key_column" => draft.key_column = Some(v.to_string()),
+            "value_column" => draft.value_column = Some(v.to_string()),
+            "write_mode" => {
+                draft.write_mode = Some(
+                    WriteMode::parse(v).map_err(|e| ConfigError::new(format!("{source}: {e}")))?,
+                );
+            }
+            "write_delay_ms" => draft.write_delay_ms = Some(parse_u64(v, source)?),
+            "write_batch_size" => draft.write_batch_size = Some(parse_usize(v, source)?),
+            "write_coalescing" => draft.write_coalescing = Some(parse_bool(v, source)?),
+            "load_on_miss" => draft.load_on_miss = Some(parse_bool(v, source)?),
+            "initial_load_mode" => {
+                draft.initial_load_mode = Some(
+                    InitialLoadMode::parse(v)
+                        .map_err(|e| ConfigError::new(format!("{source}: {e}")))?,
+                );
+            }
+            _ => {
+                return Err(ConfigError::new(format!(
+                    "unknown option {k:?} in {source} spec {raw:?}"
+                )));
+            }
+        }
+    }
+
+    finalize_map_store_draft(map_name.to_string(), draft)
+}
+
+fn parse_map_store_env_list(raw: &str) -> Result<Vec<MapStoreConfig>, ConfigError> {
+    let mut out = Vec::new();
+    for seg in raw.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::new(format!(
+                "empty entry in BONSAI_MAP_STORES: {raw:?}"
+            )));
+        }
+        out.push(parse_map_store_spec(trimmed, "BONSAI_MAP_STORES")?);
+    }
+    Ok(out)
 }
 
 /// Parse a human-readable memory size (e.g. `"512M"`, `"4G"`, `"1024MiB"`,
@@ -2886,6 +3333,16 @@ impl<'a> TomlScanner<'a> {
         self.pos += 1; // consume ']'
         self.finish_line()?;
 
+        if let Some(map_name) = raw_name.strip_prefix("map_stores.") {
+            if !is_valid_map_store_name(map_name) {
+                return Err(ConfigError::at_line(
+                    start_line,
+                    format!("invalid section header [{raw_name}]"),
+                ));
+            }
+            return Ok(raw_name.to_string());
+        }
+
         if raw_name.is_empty()
             || !raw_name
                 .bytes()
@@ -3172,9 +3629,15 @@ impl<'a> TomlScanner<'a> {
     }
 }
 
-fn parse_toml(input: &str) -> Result<Vec<TomlEntry>, ConfigError> {
+struct ParsedToml {
+    entries: Vec<TomlEntry>,
+    map_store_sections: Vec<(usize, String)>,
+}
+
+fn parse_toml(input: &str) -> Result<ParsedToml, ConfigError> {
     let mut sc = TomlScanner::new(input);
     let mut entries = Vec::new();
+    let mut map_store_sections = Vec::new();
     let mut current_section: Option<String> = None;
     let mut seen_sections: HashSet<String> = HashSet::new();
     let mut seen_keys: HashMap<String, HashSet<String>> = HashMap::new();
@@ -3192,6 +3655,9 @@ fn parse_toml(input: &str) -> Result<Vec<TomlEntry>, ConfigError> {
                     line,
                     format!("duplicate section [{sec}]"),
                 ));
+            }
+            if sec.starts_with("map_stores.") {
+                map_store_sections.push((line, sec.clone()));
             }
             current_section = Some(sec);
             continue;
@@ -3228,7 +3694,10 @@ fn parse_toml(input: &str) -> Result<Vec<TomlEntry>, ConfigError> {
             value,
         });
     }
-    Ok(entries)
+    Ok(ParsedToml {
+        entries,
+        map_store_sections,
+    })
 }
 
 #[cfg(test)]

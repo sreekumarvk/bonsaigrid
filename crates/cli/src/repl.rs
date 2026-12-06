@@ -204,6 +204,59 @@ pub fn print_status(health: &HealthReport, topo: &ClusterTopology, json_mode: bo
     }
 }
 
+pub fn print_wan_status(val: &serde_json::Value, json_mode: bool) {
+    if json_mode {
+        println!("{val}");
+        return;
+    }
+    let enabled = val["enabled"].as_bool().unwrap_or(false);
+    println!("enabled: {enabled}");
+    if !enabled {
+        return;
+    }
+    println!("listenPort: {}", val["listenPort"]);
+    println!(
+        "mergePolicy: {}",
+        val["mergePolicy"].as_str().unwrap_or("latest_update")
+    );
+    println!(
+        "compression: {}  deltaEncoding: {}  initialSync: {}",
+        val["compression"], val["deltaEncoding"], val["initialSync"]
+    );
+    println!(
+        "queuedRecords: {}  queuedBytes: {}  shippedBatches: {}  errors: {}",
+        val["queuedRecords"], val["queuedBytes"], val["shippedBatches"], val["errors"]
+    );
+    println!(
+        "bytesRaw: {}  bytesCompressed: {}",
+        val["bytesRaw"], val["bytesCompressed"]
+    );
+    if let Some(targets) = val["targets"].as_array() {
+        if targets.is_empty() {
+            println!("targets: (none)");
+        } else {
+            println!("targets:");
+            for t in targets {
+                println!(
+                    "  - {}  paused={}  ackedSeq={}  lag={}",
+                    t["target"].as_str().unwrap_or(""),
+                    t["paused"],
+                    t["ackedSeq"],
+                    t["lag"]
+                );
+            }
+        }
+    }
+}
+
+pub fn print_wan_action(val: &serde_json::Value, json_mode: bool) {
+    if json_mode {
+        println!("{val}");
+    } else {
+        println!("OK {val}");
+    }
+}
+
 fn print_repl_help() {
     println!("Commands:");
     println!("  <SQL>                     Execute a SQL query/statement");

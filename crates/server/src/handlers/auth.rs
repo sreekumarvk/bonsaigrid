@@ -8,7 +8,7 @@ use protocol::frame::{read_message, write_message, Frame};
 use protocol::message::{correlation_id, msg_type, set_correlation_id};
 use protocol::primitives::decode_string;
 use security::optable::*;
-use security::permission::ResourceType;
+use security::permission::{Action, ResourceType};
 use security::{check_sql_access, classify, classify_create_proxy, Decision, Principal, SqlOpKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -112,6 +112,7 @@ impl Cfg {
             shutdown_flag: None,
             shutdown_handle: None,
             mc_state: Arc::new(crate::config::McRuntimeState::default()),
+            wan_control: None,
         }
     }
 
@@ -462,6 +463,12 @@ fn auth_response_for(req_type: i32, cfg: &Cfg, cluster: &Cluster, status: u8) ->
 }
 
 fn cp_or_standard_resource_name(mtype: i32, frames: &[Frame]) -> &str {
+    if mtype == OP_CACHE_CREATE_CONFIG {
+        return frames
+            .get(3)
+            .and_then(|f| std::str::from_utf8(&f.content).ok())
+            .unwrap_or("");
+    }
     let svc = mtype >> 16;
     match svc {
         SVC_FENCED_LOCK | SVC_ATOMIC_LONG | SVC_COUNT_DOWN_LATCH | SVC_SEMAPHORE => frames
@@ -499,7 +506,49 @@ fn sql_op_and_tables(sql: &str) -> Option<(SqlOpKind, Vec<String>)> {
             }
             (SqlOpKind::CreateJob, tables)
         }
+        Statement::DropJob { .. } => (SqlOpKind::DropJob, Vec::new()),
     })
+}
+
+fn authorize_name_list(
+    frames: &[Frame],
+    principal: &Principal,
+    rt: ResourceType,
+    action: Action,
+) -> bool {
+    if !principal.is_authenticated() {
+        return false;
+    }
+    if principal.is_admin {
+        return true;
+    }
+    if !frames.get(1).is_some_and(Frame::is_begin) {
+        return false;
+    }
+    let mut i = 2;
+    let mut has_any = false;
+    while i < frames.len() {
+        let f = &frames[i];
+        if f.is_end() {
+            return has_any
+                || principal
+                    .grants
+                    .iter()
+                    .any(|g| g.resource_type == rt && g.actions.contains(action));
+        }
+        if f.is_begin() || f.is_null() {
+            return false;
+        }
+        let Ok(name) = std::str::from_utf8(&f.content) else {
+            return false;
+        };
+        if !principal.authorize(rt, name, action) {
+            return false;
+        }
+        has_any = true;
+        i += 1;
+    }
+    false
 }
 
 /// RBAC gate. Returns `Some(reply)` — a Hazelcast `AccessControlException` frame
@@ -572,12 +621,19 @@ pub(super) fn authz_denial(frames: &[Frame], principal: &Principal) -> Option<Ve
 
     let allowed = match classify(mtype) {
         Decision::Data(rt, action) => {
-            let name = if rt == ResourceType::Sql {
-                ""
+            if matches!(
+                mtype,
+                OP_CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA | OP_MAP_FETCH_NEAR_CACHE_METADATA
+            ) {
+                authorize_name_list(frames, principal, rt, action)
             } else {
-                cp_or_standard_resource_name(mtype, frames)
-            };
-            principal.authorize(rt, name, action)
+                let name = if rt == ResourceType::Sql {
+                    ""
+                } else {
+                    cp_or_standard_resource_name(mtype, frames)
+                };
+                principal.authorize(rt, name, action)
+            }
         }
         Decision::Infra => true,
         Decision::Authenticated => principal.is_authenticated(),

@@ -136,4 +136,32 @@ fn map_get_hot_path_is_zero_alloc() {
         allocs, 0,
         "RBAC authorize (non-admin matching grant) allocated {allocs} times over 10k gets"
     );
+
+    // Same MapGet hot path when a FilesystemMapStore is configured on map "m" and no miss occurs.
+    let ms_path =
+        std::env::temp_dir().join(format!("bonsai_zero_alloc_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&ms_path);
+    let ms_cfg = server::map_store::MapStoreConfig::filesystem("m", &ms_path);
+    let wb = server::map_store::open_configured(&ms_cfg).unwrap();
+    store.configure_map_store("m", wb.clone());
+    for _ in 0..200 {
+        out.clear();
+        dispatch_bytes(&msg, 1, &ctx, &mut principal, None, &mut out);
+    }
+    assert!(
+        out.windows(5).any(|w| w == b"value"),
+        "MapGet with MapStore configured must still return cached value"
+    );
+    let before = ALLOCS.load(Ordering::Relaxed);
+    for _ in 0..10_000 {
+        out.clear();
+        dispatch_bytes(&msg, 1, &ctx, &mut principal, None, &mut out);
+    }
+    let allocs = ALLOCS.load(Ordering::Relaxed) - before;
+    assert_eq!(
+        allocs, 0,
+        "MapGet hot path with MapStore configured allocated {allocs} times over 10k hits"
+    );
+    wb.shutdown();
+    let _ = std::fs::remove_file(&ms_path);
 }

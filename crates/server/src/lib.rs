@@ -14,6 +14,7 @@ pub mod jdbc;
 pub mod jobs;
 pub mod kafka;
 pub mod logging;
+pub mod map_store;
 pub mod member_thread;
 pub mod membership;
 pub mod memcache;

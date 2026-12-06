@@ -57,7 +57,7 @@ support `--max-memory` (`BONSAI_MAX_MEMORY`, e.g. `512M`, `4G`, `1024MiB`) with
 `--max-memory` is set), and structured logging supports `--log-format text|json`
 and `--log-level error|warn|info|debug|trace`.
 
-### 2b. Try `bonsai-cli` (optional, no JVM required)
+### 2b. Try `bonsai-cli`, `MapStore`, SQL pipelines, and WAN control (optional, no JVM required)
 
 In another terminal, build and use `bonsai-cli` to inspect the server, run map operations, or execute SQL:
 
@@ -68,6 +68,38 @@ cargo build --release -p bonsai-cli
 ./target/release/bonsai-cli get capitals France
 ./target/release/bonsai-cli sql "SELECT * FROM capitals"
 ./target/release/bonsai-cli repl
+```
+
+**Durable `MapStore` (write-through / batched write-behind + load-on-miss):**
+
+```bash
+cargo run --release -p server -- \
+  --map-store "orders:filesystem:/tmp/bonsai-orders,write_mode=write-behind,write_delay_ms=250"
+```
+
+**Live SQL connector pipelines (`File`, `Socket`, `Jdbc`, `Cdc`):**
+
+```bash
+printf '{"id":1,"city":"Paris"}\n{"id":2,"city":"Tokyo"}\n' > /tmp/cities.jsonl
+./target/release/bonsai-cli sql "CREATE MAPPING cities_src (id INT, city VARCHAR) TYPE File OPTIONS ('path'='/tmp/cities.jsonl')"
+./target/release/bonsai-cli sql "CREATE MAPPING cities_map (id INT, city VARCHAR) TYPE IMap"
+./target/release/bonsai-cli sql "CREATE JOB load_cities AS SINK INTO cities_map SELECT id, city FROM cities_src"
+./target/release/bonsai-cli sql "SELECT * FROM cities_map"
+./target/release/bonsai-cli sql "DROP JOB IF EXISTS load_cities"
+```
+
+**Dynamic WAN replication & bootstrap sync:**
+
+```bash
+# Start cluster A with runtime WAN enabled and custom merge policy:
+# cargo run --release -p server -- --wan-enabled --wan-port 7801 --wan-merge-policy latest_update
+
+./target/release/bonsai-cli wan status --addr 127.0.0.1:5701
+./target/release/bonsai-cli wan add 127.0.0.1:7802 --sync
+./target/release/bonsai-cli wan pause --target 127.0.0.1:7802
+./target/release/bonsai-cli wan resume --target 127.0.0.1:7802
+./target/release/bonsai-cli wan sync --target 127.0.0.1:7802 --map capitals
+./target/release/bonsai-cli wan remove 127.0.0.1:7802
 ```
 
 Need PBKDF2 credentials for `BONSAI_SECURITY_CONFIG`? Generate them directly with:

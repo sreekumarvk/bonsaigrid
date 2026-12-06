@@ -21,8 +21,10 @@ pub mod map;
 pub mod mc;
 pub mod member_info;
 pub mod partition_table;
+pub mod replicated_map;
 pub mod schema;
 pub mod sql;
+pub mod topic_rb;
 pub mod txn;
 
 use protocol::frame::{Frame, BEGIN_DS, END_DS};

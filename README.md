@@ -29,16 +29,23 @@ All five major platform-parity gaps are **shipped** (see
   sharded slab store + lock-free SPSC pipelines, zero-allocation `MapGet` hot path, and
   membership / heartbeat / master-election / acked migration.
 - **Fast data store** — sync K-backup replication, strict-majority quorum, owner-only
-  reads, HLC time-ordered merge (deterministic-simulation verified).
-- **Data structures** — IMap, MultiMap, Queue, List, Set, Ringbuffer, PNCounter,
-  Topic, Flake-ID, locks, CardinalityEstimator (HyperLogLog); entry listeners,
-  transactions, entry processors.
+  reads, HLC time-ordered merge (deterministic-simulation verified), and statically wired
+  per-map `MapStore` / `MapLoader` backends (`filesystem` JSONL and `postgres` with
+  `write-through`, off-hot-path batched coalescing `write-behind`, `load-on-miss`, and
+  eager/lazy startup `loadAll`, preserving the 0-allocation `MapGet` hot path on cache hits).
+- **Data structures** — IMap, ReplicatedMap (incl. `putAll`, TTL, and all entry/near-cache
+  listeners), JCache/`ICache` (incl. `createConfig`/`destroy`, `ExpiryPolicy` create/access/update
+  TTLs, CAS `replace`, `getAndPut`/`getAndRemove`/`getAndReplace`, bulk ops, iterators,
+  entry listeners, and near-cache invalidation), MultiMap, Queue, List, Set, Ringbuffer &
+  `ReliableTopic` (`OverflowPolicy::Fail`, `AddAll`, deferred `ReadMany` wakeups), PNCounter,
+  Topic (`publishAll`, `removeMessageListener`), Flake-ID, locks, CardinalityEstimator
+  (HyperLogLog); entry listeners, transactions, entry processors.
 - **Security** — resource+action RBAC, hashed-credential auth (`PBKDF2-HMAC-SHA256`,
   off-reactor `AuthPool`), client/member/WAN TLS 1.3 (kernel TLS `kTLS` AES-GCM with
   automatic userspace `rustls` record-framing fallback when the Linux `tls` module is
   unavailable; `disabled`/`permissive`/`required` fail-closed), member mTLS,
   client-cert-as-principal, and auth/RBAC enforced across Hazelcast binary (incl. TPC
-  token), Memcached, RESP, HTTP `POST /cluster/promote`, and `/ui*` routes.
+  token), Memcached, RESP, HTTP `POST /cluster/promote`, `/wan/*`, and `/ui*` routes.
 - **Persistence** — WAL + CRC-verified snapshots + HLC-guarded crash recovery for IMap
   and every structure (`BONSAI_PERSISTENCE=none|async|sync`, non-blocking `sync`
   deferred-ack).
@@ -47,13 +54,18 @@ All five major platform-parity gaps are **shipped** (see
   FencedLock, CPMap, CP sessions, named CP groups.
 - **Streaming / SQL** — distributed scatter/gather SQL (`SELECT` incl. `OR`/`DISTINCT`/
   aggregates/`GROUP BY`/`ORDER BY`/`LIMIT`, `INSERT` replication, `CREATE MAPPING`,
-  `CREATE JOB`), distributed hash-shuffle SQL joins (`SELECT ... FROM ... [INNER] JOIN ...
+  `CREATE JOB`, `DROP JOB [IF EXISTS]`), distributed hash-shuffle SQL joins (`SELECT ... FROM ... [INNER] JOIN ...
   ON ...` across primary-owned partitions with `WHERE`/`DISTINCT`/`ORDER BY`/`LIMIT`),
-  event-time windowing, stream-stream joins, Jet DAG execution; Kafka, JDBC, CDC, file,
-  and socket connectors.
+  event-time windowing, stream-stream joins, Jet DAG execution; live SQL connectors via
+  `CREATE MAPPING ... TYPE File|Socket|Jdbc|Cdc|Kafka|IMap`.
 - **Geo / WAN** — asynchronous active-active cross-cluster replication with HLC
-  convergence, optional TLS/mTLS (`BONSAI_WAN_TLS`) and shared token (`BONSAI_WAN_TOKEN`),
-  default inbound listener port `7801` (`BONSAI_WAN_PORT`).
+  convergence, initial full-state bootstrap sync (`initial_sync`, `POST /wan/sync`,
+  `bonsai-cli wan sync`, `MCWanSyncMap`) with loop prevention, runtime dynamic topology
+  (`add`/`remove`/`pause`/`resume` without restart via `/wan/*`, `bonsai-cli wan`, and `MC*`),
+  framed LZ77+RLE batch compression + compact delta encoding (`wan_bytes_raw` /
+  `wan_bytes_compressed`), 5 configurable merge policies (`latest_update`, `higher_hits`,
+  `pass_through`, `put_if_absent`, `discard`), optional TLS/mTLS (`BONSAI_WAN_TLS`) and
+  shared token (`BONSAI_WAN_TOKEN`), default inbound listener port `7801` (`BONSAI_WAN_PORT`).
 - **Observability, memory guardrails & Management Center** — global store memory ceiling
   (`--max-memory` / `--eviction-policy`: `lru`, `lfu`, `reject`, `none`), zero-dep
   structured `text`/`json` logger (`--log-format` / `--log-level`), rich lock-free
@@ -81,10 +93,16 @@ GET  /ui                                    -> Built-in zero-dependency web stat
 GET  /ui/api/status                         -> JSON node, cluster, memory, maps, CP/persistence/WAN status
 POST /ui/api/sql                            -> Read-only SELECT SQL query API ({"sql":"..."} or raw SQL)
 POST /cluster/promote?dead=<index>          -> trigger promotion (admin Basic/Bearer auth required)
+GET  /wan/status                            -> WAN runtime status, compression bytes & target lag (admin auth)
+POST /wan/targets                           -> add WAN target dynamically ({"target":"host:port","initialSync":false} or query)
+DELETE /wan/targets?target=<host:port>      -> remove WAN target dynamically (also POST /wan/targets/remove)
+POST /wan/targets/pause                     -> pause one (?target=...) or all WAN targets (admin auth)
+POST /wan/targets/resume                    -> resume one (?target=...) or all WAN targets (admin auth)
+POST /wan/sync                              -> trigger full-state bootstrap sync (?target=...&map=...) (admin auth)
 ```
 
-- **`/ui` authentication & RBAC:** When security is enabled (`--security-config`, `--user`/`--pass`, or `--admin-token`), **all** `/ui` routes (`GET /ui`, `GET /ui/api/status`, and `POST /ui/api/sql`) enforce `SecurityContext` Basic or Bearer authentication (`401` on missing/invalid credentials) and RBAC authorization (`403` when denied; `GET /ui` and `GET /ui/api/status` require cluster read or admin, and `POST /ui/api/sql` checks per-table `SELECT` grants via `check_sql_access` and rejects non-`SELECT` or continuous `STREAM` queries with `400`).
-- **Expanded `/metrics`:** Lock-free atomic exposition of `bonsaigrid_requests_total`, `bonsaigrid_cluster_size`, per-op request counters and latency histograms (`bonsaigrid_op_requests_total`, `bonsaigrid_op_duration_seconds_{bucket,sum,count}` with `op="map_get|map_put|map_remove|map_other|sql|memcache|resp|cp|other"`), store memory & cache stats (`bonsaigrid_store_bytes_used`, `bonsaigrid_store_bytes_limit`, `bonsaigrid_store_entries_total`, `bonsaigrid_store_maps_total`, `bonsaigrid_store_evictions_total`, `bonsaigrid_store_oom_rejections_total`, `bonsaigrid_store_hits_total`, `bonsaigrid_store_misses_total`), connections (`bonsaigrid_connections_{active,accepted_total,closed_total}`), persistence (`bonsaigrid_persistence_wal_records_{written,dropped}_total`, `bonsaigrid_persistence_fsync_total`, `bonsaigrid_persistence_fsync_duration_seconds_*`, `bonsaigrid_persistence_snapshots_total`, `bonsaigrid_persistence_snapshot_errors_total`), Raft/CP (`bonsaigrid_cp_groups`, `bonsaigrid_cp_{term,is_leader,commit_index,last_applied}{group="..."}`), and WAN (`bonsaigrid_wan_{queued_records,queued_bytes,shipped_batches_total,errors_total}`, `bonsaigrid_wan_ack_lag_records{target="..."}`).
+- **`/ui` and `/wan/*` authentication & RBAC:** When security is enabled (`--security-config`, `--user`/`--pass`, or `--admin-token`), **all** `/ui` routes (`GET /ui`, `GET /ui/api/status`, and `POST /ui/api/sql`) and **all** `/wan/*` admin routes enforce Basic or Bearer authentication (`401` on missing/invalid credentials) and RBAC authorization (`403` when denied; `/ui` and `/ui/api/status` require cluster read or admin, `/wan/*` and `POST /cluster/promote` require cluster admin, and `POST /ui/api/sql` checks per-table `SELECT` grants via `check_sql_access` and rejects non-`SELECT` or continuous `STREAM` queries with `400`).
+- **Expanded `/metrics`:** Lock-free atomic exposition of `bonsaigrid_requests_total`, `bonsaigrid_cluster_size`, per-op request counters and latency histograms (`bonsaigrid_op_requests_total`, `bonsaigrid_op_duration_seconds_{bucket,sum,count}` with `op="map_get|map_put|map_remove|map_other|sql|memcache|resp|cp|other"`), store memory & cache stats (`bonsaigrid_store_bytes_used`, `bonsaigrid_store_bytes_limit`, `bonsaigrid_store_entries_total`, `bonsaigrid_store_maps_total`, `bonsaigrid_store_evictions_total`, `bonsaigrid_store_oom_rejections_total`, `bonsaigrid_store_hits_total`, `bonsaigrid_store_misses_total`), connections (`bonsaigrid_connections_{active,accepted_total,closed_total}`), persistence (`bonsaigrid_persistence_wal_records_{written,dropped}_total`, `bonsaigrid_persistence_fsync_total`, `bonsaigrid_persistence_fsync_duration_seconds_*`, `bonsaigrid_persistence_snapshots_total`, `bonsaigrid_persistence_snapshot_errors_total`), Raft/CP (`bonsaigrid_cp_groups`, `bonsaigrid_cp_{term,is_leader,commit_index,last_applied}{group="..."}`), and WAN (`bonsaigrid_wan_{queued_records,queued_bytes,shipped_batches_total,errors_total,bytes_raw,bytes_compressed}`, `bonsaigrid_wan_ack_lag_records{target="..."}`).
 
 Server-side **partition computation** (MurmurHash3) matches the client exactly
 (verified: 1000/1000 keys across a cluster).
@@ -99,14 +117,14 @@ Server-side **partition computation** (MurmurHash3) matches the client exactly
 | `crates/codecs` | auth, cluster-view, map, CP, and nested member/partition codecs |
 | `crates/serialization` | compact serialization, schema service |
 | `crates/store` | single-node slab-backed opaque-blob map (`Data` never deserialized) + aux structures + HLL |
-| `crates/server` | `bonsaigrid` / `server` binaries, config/discovery/shutdown, reactor, handshake + dispatch, member thread, connectors (kafka/jdbc/cdc), memcache/RESP/REST |
-| `crates/cli` | `bonsai-cli` interactive REPL, SQL, IMap CRUD, cluster health/members/metrics, and `hash-password` tool |
+| `crates/server` | `bonsaigrid` / `server` binaries, config/discovery/shutdown, reactor, handshake + dispatch, `MapStore` backends, SQL job runner & connectors (kafka/jdbc/cdc/file/socket), member thread, memcache/RESP/REST |
+| `crates/cli` | `bonsai-cli` interactive REPL, SQL, IMap CRUD, WAN topology/sync control, cluster health/members/metrics, and `hash-password` tool |
 | `crates/member` | member-to-member io_uring transport + replication |
 | `crates/spsc` | lock-free single-producer/single-consumer ring (cross-core + WAN capture) |
 | `crates/raft` | from-scratch Raft core + CP state machines |
 | `crates/security` | RBAC, identity providers, kTLS/userspace TLS, mTLS |
 | `crates/persistence` | WAL + snapshots + recovery |
-| `crates/wan` | geo/WAN outbound queue + publisher/consumer |
+| `crates/wan` | geo/WAN outbound queue, LZ77+RLE compression + delta wire framing, merge policies, publisher/consumer |
 | `crates/jet` | streaming operators, windowing, joins, source/sink connectors |
 | `crates/query` | SQL parser + predicate engine + json-flat |
 | `crates/jni` / `java/` | embedded-server JNI bindings + `BonsaiGrid.java` wrapper |
@@ -194,7 +212,8 @@ BonsaiGrid supports CLI flags, environment variables, and a strict TOML configur
 | `--auth-threads <N>` | `BONSAI_AUTH_THREADS` | `[security] auth_threads` | `4` (`1..=256`) |
 | `--user <USER>` | `BONSAI_USER` | `[security] user` | Optional basic-auth user (`pass` required if set) |
 | `--pass <PASS>` | `BONSAI_PASS` | `[security] pass` | Optional basic-auth password |
-| `--admin-token <TOKEN>` | `BONSAI_ADMIN_TOKEN` | `[security] admin_token` | Bearer token for HTTP `POST /cluster/promote` and `/ui*` routes |
+| `--admin-token <TOKEN>` | `BONSAI_ADMIN_TOKEN` | `[security] admin_token` | Bearer token for HTTP `POST /cluster/promote`, `/wan/*`, and `/ui*` routes |
+| `--wan-enabled [BOOL]` | `BONSAI_WAN_ENABLED` | `[wan] enabled` | `false`; starts WAN listener & runtime topology control even when `targets` is empty |
 | `--wan-port <PORT>` | `BONSAI_WAN_PORT` | `[wan] port` | `7801` |
 | `--wan-targets <LIST>` | `BONSAI_WAN_TARGETS` | `[wan] targets` | Comma-separated or TOML array of `host:port` |
 | `--wan-dir <PATH>` | `BONSAI_WAN_DIR` | `[wan] dir` | `"./wan-data"` |
@@ -207,6 +226,19 @@ BonsaiGrid supports CLI flags, environment variables, and a strict TOML configur
 | `--wan-tls-key <PATH>` | `BONSAI_WAN_TLS_KEY` | `[wan] tls_key` | Falls back to `[security] tls_key` |
 | `--wan-tls-ca <PATH>` | `BONSAI_WAN_TLS_CA` | `[wan] tls_ca` | Falls back to `[security] tls_ca` |
 | `--wan-token <TOKEN>` | `BONSAI_WAN_TOKEN` | `[wan] token` | Optional shared WAN auth token |
+| `--wan-merge-policy <POLICY>` | `BONSAI_WAN_MERGE_POLICY` | `[wan] merge_policy` | `"latest_update"` (default), `"higher_hits"`, `"pass_through"`, `"put_if_absent"`, `"discard"` |
+| `--wan-initial-sync [BOOL]` | `BONSAI_WAN_INITIAL_SYNC` | `[wan] initial_sync` | `false`; stream initial full-state snapshot to targets at startup |
+| `--wan-compression [BOOL]` | `BONSAI_WAN_COMPRESSION` | `[wan] compression` | `true`; enable LZ77+RLE batch compression (`FLAG_COMPRESSED`) |
+| `--wan-delta [BOOL]` | `BONSAI_WAN_DELTA` | `[wan] delta_encoding` | `true`; enable compact delta encoding (`FLAG_DELTA`) |
+| `--map-store <SPEC>` | `BONSAI_MAP_STORES` | `[map_stores.<name>]` | Repeatable CLI flag or `;`-separated env specs (see below) |
+
+### `MapStore` configuration (`[map_stores.<name>]` / `--map-store`)
+
+BonsaiGrid includes two statically wired zero-external-infra `MapStore` / `MapLoader` backends (`filesystem` JSONL and `postgres`), configurable per map via `[map_stores.<name>]` in TOML (see [`bonsaigrid.example.toml`](bonsaigrid.example.toml)), `BONSAI_MAP_STORES` (semicolon `;`-separated), or repeatable `--map-store <SPEC>` flags:
+
+- **`<SPEC>` grammar:** `<map_name>:<kind>:<target>[,<opt>=<val>...]` (for `postgres` libpq connection strings containing spaces/colons, use `conn=<conn_str>` or TOML `[map_stores.<name>]`).
+- **Kinds:** `filesystem` (aliases `jsonl`, `fs`; requires `path`) and `postgres` (alias `jdbc`; requires `conn_str`).
+- **Options:** `enabled` (`true`), `table` (defaults to sanitized `<map_name>`), `key_column` (`"k"`), `value_column` (`"v"`), `write_mode` (`"write-through"` or `"write-behind"`), `write_delay_ms` (`0` for write-through, `>= 1` for write-behind), `write_batch_size` (`64`), `write_coalescing` (`true`), `load_on_miss` (`true`), `initial_load_mode` (`"eager"` or `"lazy"`).
 
 ---
 
@@ -273,13 +305,24 @@ bonsai-cli del capitals France
 
 # One-shot SQL or interactive REPL (`sql` with no query or `repl`)
 bonsai-cli sql "SELECT * FROM capitals"
+bonsai-cli sql "CREATE MAPPING events (id INT, kind VARCHAR) TYPE File OPTIONS ('path'='/tmp/events.jsonl')"
+bonsai-cli sql "CREATE JOB ingest AS SINK INTO capitals SELECT id, kind FROM events"
+bonsai-cli sql "DROP JOB IF EXISTS ingest"
 bonsai-cli repl
+
+# Runtime WAN topology & bootstrap sync (uses --admin-token or --user/--password when auth is enabled)
+bonsai-cli wan status --addr 127.0.0.1:5701
+bonsai-cli wan add 127.0.0.1:7802 --sync
+bonsai-cli wan pause --target 127.0.0.1:7802
+bonsai-cli wan resume --target 127.0.0.1:7802
+bonsai-cli wan sync --target 127.0.0.1:7802 --map capitals
+bonsai-cli wan remove 127.0.0.1:7802
 
 # Generate PBKDF2-HMAC-SHA256 credential JSON for BONSAI_SECURITY_CONFIG
 bonsai-cli hash-password --username alice --admin --password-stdin <<< "s3cr3t"
 ```
 
-- **Global options:** `-a/--addr` (`BONSAI_ADDR`, default `127.0.0.1:5701`), `-c/--cluster` (`BONSAI_CLUSTER`, default `dev`), `-u/--user` (`BONSAI_USER`), `-p/--password` (`BONSAI_PASS`), `--password-stdin`, `--tls` (`BONSAI_CLI_TLS`), `--tls-ca` (`BONSAI_TLS_CA`, defaults to `/etc/ssl/certs/ca-certificates.crt` when readable or fails fast with exit `2`), `--tls-cert` (`BONSAI_TLS_CERT`), `--tls-key` (`BONSAI_TLS_KEY`), `--tls-server-name`, `--timeout-ms` (default `5000`), `--json`.
+- **Global options:** `-a/--addr` (`BONSAI_ADDR`, default `127.0.0.1:5701`), `-c/--cluster` (`BONSAI_CLUSTER`, default `dev`), `-u/--user` (`BONSAI_USER`), `-p/--password` (`BONSAI_PASS`), `--password-stdin`, `--admin-token` (`BONSAI_ADMIN_TOKEN`), `--tls` (`BONSAI_CLI_TLS`), `--tls-ca` (`BONSAI_TLS_CA`, defaults to `/etc/ssl/certs/ca-certificates.crt` when readable or fails fast with exit `2`), `--tls-cert` (`BONSAI_TLS_CERT`), `--tls-key` (`BONSAI_TLS_KEY`), `--tls-server-name`, `--timeout-ms` (default `5000`), `--json`.
 - **REPL commands:** `<SQL>`, `GET <map> <key>`, `SET <map> <key> <value>`, `DEL <map> <key>`, `\health`, `\members`, `\metrics`, `\status`, `\h` / `help`, `\q` / `exit` / `quit`.
 - **Exit codes:** `0` success (and healthy for `health`/`status`), `1` server/auth/SQL/unhealthy-health error, `2` CLI usage/validation error, `3` connection/TLS/I/O error.
 

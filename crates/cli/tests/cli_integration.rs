@@ -896,3 +896,220 @@ fn live_multinode_smart_partition_routing() {
         "expected smart routing to send set/get/del to node 1 (5702): before={reqs_before}, after={reqs_after}"
     );
 }
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn live_wan_cli_subcommands_end_to_end() {
+    let _guard = LIVE_SERVER_LOCK.lock().unwrap();
+    let dir = temp_dir("wan-cli-e2e");
+    let wan_dir_a = dir.join("wan-a");
+    let wan_dir_b = dir.join("wan-b");
+
+    let c_a = free_port();
+    let m_a = free_port();
+    let tpc_a = free_port();
+    let wan_a = free_port();
+
+    let c_b = free_port();
+    let m_b = free_port();
+    let tpc_b = free_port();
+    let wan_b = free_port();
+
+    let mut srv = ServerGuard::new();
+    srv.add_temp_dir(dir);
+
+    srv.spawn(&[
+        ("BONSAI_CLIENT_PORT", &c_b.to_string()),
+        ("BONSAI_MEMBER_PORT", &m_b.to_string()),
+        ("BONSAI_TPC_BASE_PORT", &tpc_b.to_string()),
+        ("BONSAI_CORES", "1"),
+        ("BONSAI_WAN_ENABLED", "true"),
+        ("BONSAI_WAN_PORT", &wan_b.to_string()),
+        ("BONSAI_WAN_DIR", &wan_dir_b.to_string_lossy()),
+    ]);
+    srv.spawn(&[
+        ("BONSAI_CLIENT_PORT", &c_a.to_string()),
+        ("BONSAI_MEMBER_PORT", &m_a.to_string()),
+        ("BONSAI_TPC_BASE_PORT", &tpc_a.to_string()),
+        ("BONSAI_CORES", "1"),
+        ("BONSAI_ADMIN_TOKEN", "cli-wan-secret"),
+        ("BONSAI_WAN_ENABLED", "true"),
+        ("BONSAI_WAN_PORT", &wan_a.to_string()),
+        ("BONSAI_WAN_DIR", &wan_dir_a.to_string_lossy()),
+    ]);
+
+    let addr_a = format!("127.0.0.1:{c_a}");
+    let addr_b = format!("127.0.0.1:{c_b}");
+    let target_b = format!("127.0.0.1:{wan_b}");
+    wait_for_http_ready(&addr_a, Duration::from_secs(10));
+    wait_for_http_ready(&addr_b, Duration::from_secs(10));
+
+    // Invalid target fails with exit code 2 before connecting.
+    assert_eq!(
+        run_cli(&["--addr", &addr_a, "wan", "add", "invalid_host"])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // Missing admin token -> HTTP 401 -> exit code 1.
+    assert_eq!(
+        run_cli(&["--addr", &addr_a, "wan", "status"]).status.code(),
+        Some(1)
+    );
+
+    // Initial wan status with --admin-token.
+    let st0 = run_cli(&[
+        "--addr",
+        &addr_a,
+        "--admin-token",
+        "cli-wan-secret",
+        "--json",
+        "wan",
+        "status",
+    ]);
+    assert_eq!(
+        st0.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&st0.stderr)
+    );
+    let st0_json: serde_json::Value = serde_json::from_slice(&st0.stdout).unwrap();
+    assert_eq!(st0_json["enabled"], true);
+    assert_eq!(st0_json["targets"].as_array().unwrap().len(), 0);
+
+    // Pre-seed Cluster A before adding target B.
+    assert_eq!(
+        run_cli(&["--addr", &addr_a, "set", "orders", "k_pre", "v_pre"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // `bonsai-cli wan add <HOST:PORT> --sync`
+    let add_out = run_cli(&[
+        "--addr",
+        &addr_a,
+        "--admin-token",
+        "cli-wan-secret",
+        "--json",
+        "wan",
+        "add",
+        &target_b,
+        "--sync",
+    ]);
+    assert_eq!(add_out.status.code(), Some(0));
+
+    // Verify Cluster B received k_pre via bootstrap sync.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let g = run_cli(&["--addr", &addr_b, "get", "orders", "k_pre"]);
+        if g.status.code() == Some(0) && String::from_utf8_lossy(&g.stdout).trim() == "v_pre" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Cluster B did not receive k_pre");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // `wan pause --target` -> put k_paused on A -> confirm B does not have it -> `wan resume --target` -> confirm convergence.
+    assert_eq!(
+        run_cli(&[
+            "--addr",
+            &addr_a,
+            "--admin-token",
+            "cli-wan-secret",
+            "wan",
+            "pause",
+            "--target",
+            &target_b,
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cli(&["--addr", &addr_a, "set", "orders", "k_paused", "v_paused"])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let g_paused = run_cli(&["--addr", &addr_b, "get", "orders", "k_paused"]);
+    assert_eq!(String::from_utf8_lossy(&g_paused.stdout).trim(), "(nil)");
+
+    assert_eq!(
+        run_cli(&[
+            "--addr",
+            &addr_a,
+            "--admin-token",
+            "cli-wan-secret",
+            "wan",
+            "resume",
+            "--target",
+            &target_b,
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let g = run_cli(&["--addr", &addr_b, "get", "orders", "k_paused"]);
+        if g.status.code() == Some(0) && String::from_utf8_lossy(&g.stdout).trim() == "v_paused" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Cluster B did not catch up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // `wan sync --target ... --map orders`
+    let sync_out = run_cli(&[
+        "--addr",
+        &addr_a,
+        "--admin-token",
+        "cli-wan-secret",
+        "--json",
+        "wan",
+        "sync",
+        "--target",
+        &target_b,
+        "--map",
+        "orders",
+    ]);
+    assert_eq!(sync_out.status.code(), Some(0));
+    let sync_val: serde_json::Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert!(sync_val["syncedRecords"].as_u64().unwrap() >= 2);
+
+    // `wan remove <HOST:PORT>` + `wan status`
+    let rm_out = run_cli(&[
+        "--addr",
+        &addr_a,
+        "--admin-token",
+        "cli-wan-secret",
+        "--json",
+        "wan",
+        "remove",
+        &target_b,
+    ]);
+    assert_eq!(rm_out.status.code(), Some(0));
+
+    let st1 = run_cli(&[
+        "--addr",
+        &addr_a,
+        "--admin-token",
+        "cli-wan-secret",
+        "--json",
+        "wan",
+        "status",
+    ]);
+    assert_eq!(st1.status.code(), Some(0));
+    let st1_json: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    assert_eq!(st1_json["targets"].as_array().unwrap().len(), 0);
+}

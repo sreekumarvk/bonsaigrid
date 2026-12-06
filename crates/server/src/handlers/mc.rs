@@ -476,16 +476,58 @@ pub(super) fn handle_mc(
             )])
         }
         OP_MC_CHANGE_WAN_REPLICATION_STATE => {
-            if mc::decode_change_wan_replication_state_request(req).is_none() {
+            let Some((wan_name, publisher_id, new_state)) =
+                mc::decode_change_wan_replication_state_request(req)
+            else {
                 return Some(invalid_arg_response(
                     "Invalid MCChangeWanReplicationState request",
                 ));
+            };
+            if new_state > 2 {
+                return Some(invalid_arg_response(
+                    "Invalid WAN replication state (expected 0=REPLICATING, 1=PAUSED, 2=STOPPED)",
+                ));
+            }
+            if let Some(ctrl) = &cfg.wan_control {
+                let target_opt = (!publisher_id.trim().is_empty() && publisher_id != "*")
+                    .then_some(publisher_id.as_str());
+                let res = if new_state == 0 {
+                    ctrl.resume_target(target_opt)
+                } else {
+                    ctrl.pause_target(target_opt)
+                };
+                if let Err(e) = res {
+                    return Some(invalid_arg_response(&e));
+                }
+                cfg.mc_state.push_event(McEventRecord {
+                    timestamp: now_unix_ms(),
+                    event_type: 19,
+                    data_json: format!(
+                        "{{\"wanName\":{},\"publisherId\":{},\"newState\":{new_state}}}",
+                        json_escape(&wan_name),
+                        json_escape(&publisher_id)
+                    ),
+                });
             }
             Some(vec![mc::encode_change_wan_replication_state_response()])
         }
         OP_MC_CLEAR_WAN_QUEUES => {
-            if mc::decode_clear_wan_queues_request(req).is_none() {
+            let Some((wan_name, publisher_id)) = mc::decode_clear_wan_queues_request(req) else {
                 return Some(invalid_arg_response("Invalid MCClearWanQueues request"));
+            };
+            if let Some(ctrl) = &cfg.wan_control {
+                if let Err(e) = ctrl.clear_queues() {
+                    return Some(invalid_arg_response(&e));
+                }
+                cfg.mc_state.push_event(McEventRecord {
+                    timestamp: now_unix_ms(),
+                    event_type: 20,
+                    data_json: format!(
+                        "{{\"wanName\":{},\"publisherId\":{},\"cleared\":true}}",
+                        json_escape(&wan_name),
+                        json_escape(&publisher_id)
+                    ),
+                });
             }
             Some(vec![mc::encode_clear_wan_queues_response()])
         }
@@ -495,26 +537,105 @@ pub(super) fn handle_mc(
                     "Invalid MCAddWanBatchPublisherConfig request",
                 ));
             };
+            if let Some(ctrl) = &cfg.wan_control {
+                let mut added = Vec::new();
+                let mut ignored = Vec::new();
+                for ep in r
+                    .endpoints
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if ctrl.add_target(ep.to_string(), false).is_ok() {
+                        added.push(ep.to_string());
+                    } else {
+                        ignored.push(ep.to_string());
+                    }
+                }
+                if added.is_empty() && ignored.is_empty() {
+                    ignored.push(r.target_cluster);
+                }
+                return Some(vec![mc::encode_add_wan_batch_publisher_config_response(
+                    &added, &ignored,
+                )]);
+            }
             Some(vec![mc::encode_add_wan_batch_publisher_config_response(
                 &[],
                 &[r.target_cluster],
             )])
         }
         OP_MC_WAN_SYNC_MAP => {
-            if mc::decode_wan_sync_map_request(req).is_none() {
+            let Some((wan_name, publisher_id, _sync_type, map_name)) =
+                mc::decode_wan_sync_map_request(req)
+            else {
                 return Some(invalid_arg_response("Invalid MCWanSyncMap request"));
+            };
+            if let Some(ctrl) = &cfg.wan_control {
+                let target_opt = (!publisher_id.trim().is_empty() && publisher_id != "*")
+                    .then_some(publisher_id.as_str());
+                let map_opt = map_name.as_deref().filter(|m| !m.trim().is_empty());
+                let mc_state = std::sync::Arc::clone(&cfg.mc_state);
+                let wan_name_cb = wan_name.clone();
+                let publisher_id_cb = publisher_id.clone();
+                let map_name_cb = map_opt.map(str::to_string);
+                if let Err(e) = ctrl.schedule_sync(target_opt, map_opt, move |res| {
+                    let data_json = match res {
+                        Ok(synced) => format!(
+                            "{{\"wanName\":{},\"publisherId\":{},\"map\":{},\"syncedRecords\":{synced}}}",
+                            json_escape(&wan_name_cb),
+                            json_escape(&publisher_id_cb),
+                            map_name_cb
+                                .as_deref()
+                                .map_or_else(|| "null".to_string(), json_escape),
+                        ),
+                        Err(err) => format!(
+                            "{{\"wanName\":{},\"publisherId\":{},\"map\":{},\"error\":{}}}",
+                            json_escape(&wan_name_cb),
+                            json_escape(&publisher_id_cb),
+                            map_name_cb
+                                .as_deref()
+                                .map_or_else(|| "null".to_string(), json_escape),
+                            json_escape(&err),
+                        ),
+                    };
+                    mc_state.push_event(McEventRecord {
+                        timestamp: now_unix_ms(),
+                        event_type: 22,
+                        data_json,
+                    });
+                }) {
+                    return Some(invalid_arg_response(&e));
+                }
             }
             Some(vec![mc::encode_wan_sync_map_response(Some(next_op_uuid()))])
         }
         OP_MC_CHECK_WAN_CONSISTENCY => {
-            if mc::decode_check_wan_consistency_request(req).is_none() {
+            let Some((wan_name, publisher_id, map_name)) =
+                mc::decode_check_wan_consistency_request(req)
+            else {
                 return Some(invalid_arg_response(
                     "Invalid MCCheckWanConsistency request",
                 ));
-            }
-            Some(vec![mc::encode_check_wan_consistency_response(Some(
-                next_op_uuid(),
-            ))])
+            };
+            let uuid = next_op_uuid();
+            let queued = cfg
+                .wan_control
+                .as_ref()
+                .map(|c| c.status().queued_records)
+                .unwrap_or(0);
+            cfg.mc_state.push_event(McEventRecord {
+                timestamp: now_unix_ms(),
+                event_type: 23,
+                data_json: format!(
+                    "{{\"wanName\":{},\"publisherId\":{},\"map\":{},\"queuedRecords\":{},\"consistent\":{}}}",
+                    json_escape(&wan_name),
+                    json_escape(&publisher_id),
+                    json_escape(&map_name),
+                    queued,
+                    queued == 0
+                ),
+            });
+            Some(vec![mc::encode_check_wan_consistency_response(Some(uuid))])
         }
         OP_MC_POLL_MC_EVENTS => {
             if mc::decode_poll_mc_events_request(req).is_none() {

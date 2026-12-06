@@ -8,7 +8,8 @@ use crate::handlers::{
     encode_auth_outcome, http_health_with_state, try_fast_get, verify_auth_message, AuthCheck, Cfg,
     DispatchCtx, Member,
 };
-use crate::logging::log_info;
+use crate::logging::{log_info, write_json_str};
+use crate::map_store::{open_configured, InitialLoadMode, MapStoreConfig, WriteBehindMapStore};
 use crate::member_thread::{
     spawn_with_opts_and_metrics, ClusterEvent, MemberJob, MemberJobRx, MemberSpawnOpts, Replicator,
     SharedCluster,
@@ -16,9 +17,13 @@ use crate::member_thread::{
 use crate::membership::Cluster;
 use crate::metrics::{op_kind_for_msg, Metrics, OpKind, StoreMemorySnapshot};
 use crate::persist_thread::{spawn_persistence_with_metrics, Persister};
-use crate::reactor::{self, AuthOffload, AuthPool, OffloadResult, ReactorConfig};
+use crate::reactor::{
+    self, AuthOffload, AuthPool, HttpOffload, HttpOffloadResult, OffloadResult, ReactorConfig,
+};
 use crate::shutdown::{ShutdownFlag, ShutdownHandle};
-use crate::wan_thread::{spawn_wan_with_metrics, WanConfig, WanShutdownHandle};
+use crate::wan_thread::{
+    spawn_wan_with_options, WanConfig, WanControlHandle, WanRuntimeStatus, WanShutdownHandle,
+};
 use protocol::fixed::{read_i32_le, write_i32_le};
 use protocol::frame::{write_message, Frame, UNFRAGMENTED};
 use protocol::message::set_correlation_id;
@@ -27,6 +32,7 @@ use security::{Action, Principal, ResourceType};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::rc::Rc;
@@ -34,6 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use store::mapstore::MapLoader;
 
 fn reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     let domain = if addr.is_ipv6() {
@@ -144,17 +151,77 @@ fn setup_persistence(
     })
 }
 
+/// Open configured `MapStore` backends, wire them into `store`, and perform
+/// eager startup `loadAll` (after `persistence::recover` so WAL entries and
+/// tombstones are never clobbered).
+pub fn setup_map_stores(
+    configs: &[MapStoreConfig],
+    store: &Arc<store::Store>,
+) -> io::Result<Vec<Arc<WriteBehindMapStore>>> {
+    let mut handles = Vec::new();
+    for ms_cfg in configs {
+        if !ms_cfg.enabled {
+            continue;
+        }
+        let wb = open_configured(ms_cfg).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("MapStore '{}' init failed: {e}", ms_cfg.map_name),
+            )
+        })?;
+        store.configure_map_store(&ms_cfg.map_name, wb.clone());
+        if ms_cfg.initial_load_mode == InitialLoadMode::Eager {
+            let keys = wb.load_all_keys().map_err(|e| {
+                io::Error::other(format!(
+                    "MapStore '{}' load_all_keys failed: {e}",
+                    ms_cfg.map_name
+                ))
+            })?;
+            let chunk_size = ms_cfg.write_batch_size.max(1);
+            for chunk in keys.chunks(chunk_size) {
+                let refs: Vec<&[u8]> = chunk.iter().map(|k| k.as_slice()).collect();
+                let entries = wb.load_all_for_startup(&refs).map_err(|e| {
+                    io::Error::other(format!(
+                        "MapStore '{}' load_all failed: {e}",
+                        ms_cfg.map_name
+                    ))
+                })?;
+                for (k, v) in entries {
+                    let stamp = store.next_stamp();
+                    store.insert_if_absent_not_tombstoned(&ms_cfg.map_name, k, v, 0, stamp);
+                }
+            }
+        }
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid MapStore enabled",
+            map = %ms_cfg.map_name,
+            kind = ms_cfg.kind.as_str(),
+            write_mode = ms_cfg.write_mode.as_str(),
+            write_delay_ms = ms_cfg.write_delay_ms,
+            initial_load = ms_cfg.initial_load_mode.as_str(),
+        );
+        handles.push(wb);
+    }
+    Ok(handles)
+}
+
 fn setup_wan(
     cfg: &ServerConfig,
     store: &Arc<store::Store>,
     wan_cfg: Option<WanConfig>,
     metrics: &Arc<Metrics>,
-) -> (Option<JoinHandle<()>>, Option<WanShutdownHandle>) {
+) -> (
+    Option<JoinHandle<()>>,
+    Option<WanShutdownHandle>,
+    Option<Arc<WanControlHandle>>,
+) {
     let Some(wc) = wan_cfg else {
-        return (None, None);
+        return (None, None, None);
     };
+    let wan_opts = cfg.build_wan_options();
     let dir = cfg.wan.dir.clone();
-    let (publisher, rx) = wan::WanPublisher::channel(1 << 16);
+    let (publisher, rx) = wan::WanPublisher::channel_with_hits(1 << 16);
     store.set_wan_sink(Arc::new(publisher));
     log_info!(
         "server::bootstrap",
@@ -164,16 +231,21 @@ fn setup_wan(
         batch = wc.batch,
         queue_mb = wc.queue_bytes / (1024 * 1024),
         backpressure = ?wc.backpressure,
+        merge_policy = %wan_opts.merge_policy,
+        compression = wan_opts.compression,
+        delta_encoding = wan_opts.delta_encoding,
+        initial_sync = wan_opts.initial_sync,
     );
-    let (jh, sh) = spawn_wan_with_metrics(
+    let (jh, sh, ctrl) = spawn_wan_with_options(
         dir,
         store.clone(),
         rx,
         wc,
+        wan_opts,
         cfg.server.shutdown_wan_timeout_ms,
         Some(metrics.clone()),
     );
-    (Some(jh), Some(sh))
+    (Some(jh), Some(sh), Some(Arc::new(ctrl)))
 }
 
 fn lock_grant_message(corr: i64) -> Vec<u8> {
@@ -415,6 +487,128 @@ impl AuthOffload for ServerAuthOffload {
     }
 }
 
+const MAX_HTTP_OFFLOAD_INFLIGHT: usize = 64;
+
+struct HttpDone {
+    conn_id: u64,
+    status: u16,
+    ctype: &'static str,
+    body: String,
+}
+
+#[derive(Clone)]
+enum HttpClusterSize {
+    Single,
+    Shared(Arc<SharedCluster>),
+}
+
+impl HttpClusterSize {
+    fn live(&self, draining: bool) -> usize {
+        if draining {
+            0
+        } else {
+            match self {
+                HttpClusterSize::Single => 1,
+                HttpClusterSize::Shared(shared) => shared.live_count(),
+            }
+        }
+    }
+}
+
+struct HttpInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for HttpInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct ServerHttpOffload {
+    cfg: Arc<Cfg>,
+    metrics: Arc<Metrics>,
+    shutdown_h: ShutdownFlag,
+    cluster_size: HttpClusterSize,
+    completed: Arc<Mutex<VecDeque<HttpDone>>>,
+    inflight: Arc<AtomicUsize>,
+}
+
+impl HttpOffload for ServerHttpOffload {
+    fn offload_http(
+        &mut self,
+        conn_id: u64,
+        method: &str,
+        path: &str,
+        auth_header: Option<&str>,
+        body: &[u8],
+        wake: &Arc<EventFd>,
+    ) -> HttpOffloadResult {
+        let clean_path = path.split('?').next().unwrap_or(path);
+        if method != "POST" || clean_path != "/wan/sync" {
+            return HttpOffloadResult::PassThrough;
+        }
+        if self
+            .inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_HTTP_OFFLOAD_INFLIGHT).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return HttpOffloadResult::Immediate(
+                503,
+                "application/json",
+                json_err("too many concurrent WAN sync requests"),
+            );
+        }
+        let guard = HttpInflightGuard(self.inflight.clone());
+        let method_s = method.to_string();
+        let path_s = path.to_string();
+        let auth_s = auth_header.map(str::to_string);
+        let body_v = body.to_vec();
+        let cfg = self.cfg.clone();
+        let metrics = self.metrics.clone();
+        let shutdown_h = self.shutdown_h.clone();
+        let cluster_size = self.cluster_size.clone();
+        let out_q = self.completed.clone();
+        let wake_c = wake.clone();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let draining = shutdown_h.is_draining();
+            let live = cluster_size.live(draining);
+            let (status, ctype, resp_body) = handle_http_request_with_state(HttpReq {
+                method: &method_s,
+                path: &path_s,
+                auth_header: auth_s.as_deref(),
+                body: &body_v,
+                cfg: &cfg,
+                cluster_size: live,
+                metrics: &metrics,
+                replicator: None,
+                wan_control: cfg.wan_control.as_deref(),
+                draining,
+            });
+            out_q.lock().unwrap().push_back(HttpDone {
+                conn_id,
+                status,
+                ctype,
+                body: resp_body,
+            });
+            wake_c.notify();
+        });
+        HttpOffloadResult::Submitted
+    }
+
+    fn drain_completions(&mut self, on_done: &mut dyn FnMut(u64, u16, &'static str, String)) {
+        let mut drained = Vec::new();
+        {
+            let mut g = self.completed.lock().unwrap();
+            drained.extend(g.drain(..));
+        }
+        for done in drained {
+            on_done(done.conn_id, done.status, done.ctype, done.body);
+        }
+    }
+}
+
 fn encode_malformed_auth_error() -> Vec<u8> {
     let mut hdr = vec![0u8; 13];
     write_i32_le(&mut hdr, 0, 0);
@@ -593,19 +787,563 @@ fn parse_promote(path: &str) -> Option<usize> {
     q.parse().ok()
 }
 
-struct HttpReq<'a> {
-    method: &'a str,
-    path: &'a str,
-    auth_header: Option<&'a str>,
-    cfg: &'a Cfg,
-    cluster_size: usize,
-    metrics: &'a crate::metrics::Metrics,
-    replicator: Option<&'a Replicator>,
-    draining: bool,
+fn json_err(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len() + 16);
+    out.push_str("{\"error\":");
+    write_json_str(&mut out, msg);
+    out.push('}');
+    out
 }
 
-/// HTTP request router for health, `/metrics`, and admin `/cluster/promote`.
-fn handle_http_request_with_state(req: HttpReq<'_>) -> (u16, &'static str, String) {
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let (_, q) = path.split_once('?')?;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn parse_query_bool(raw: &str) -> Result<bool, &'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err("invalid boolean query parameter"),
+    }
+}
+
+#[derive(Default)]
+struct WanHttpPayload {
+    target: Option<String>,
+    initial_sync: Option<bool>,
+    map: Option<String>,
+}
+
+fn skip_ws(b: &[u8], mut pos: usize) -> usize {
+    while let Some(&c) = b.get(pos) {
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn parse_json_str_at(b: &[u8], start: usize) -> Result<(String, usize), String> {
+    if b.get(start) != Some(&b'"') {
+        return Err("expected JSON string".into());
+    }
+    let mut pos = start + 1;
+    let mut out = String::new();
+    while pos < b.len() {
+        let ch = b[pos];
+        if ch == b'"' {
+            return Ok((out, pos + 1));
+        }
+        if ch == b'\\' {
+            pos += 1;
+            let esc = *b
+                .get(pos)
+                .ok_or_else(|| "unterminated JSON escape".to_string())?;
+            pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => return Err("unsupported JSON escape".into()),
+            }
+        } else if ch < 0x20 {
+            return Err("unescaped control character in JSON".into());
+        } else if ch < 0x80 {
+            out.push(ch as char);
+            pos += 1;
+        } else {
+            let tail = std::str::from_utf8(&b[pos..]).map_err(|_| "invalid UTF-8".to_string())?;
+            let c = tail
+                .chars()
+                .next()
+                .ok_or_else(|| "truncated UTF-8".to_string())?;
+            out.push(c);
+            pos += c.len_utf8();
+        }
+    }
+    Err("unterminated JSON string".into())
+}
+
+fn skip_json_val_at(b: &[u8], start: usize) -> Result<usize, String> {
+    let pos = skip_ws(b, start);
+    let ch = *b
+        .get(pos)
+        .ok_or_else(|| "unexpected end of JSON".to_string())?;
+    match ch {
+        b'"' => Ok(parse_json_str_at(b, pos)?.1),
+        b'{' => {
+            let mut p = skip_ws(b, pos + 1);
+            if b.get(p) == Some(&b'}') {
+                return Ok(p + 1);
+            }
+            loop {
+                let (_, np) = parse_json_str_at(b, p)?;
+                p = skip_ws(b, np);
+                if b.get(p) != Some(&b':') {
+                    return Err("expected ':' in JSON object".into());
+                }
+                p = skip_json_val_at(b, p + 1)?;
+                p = skip_ws(b, p);
+                match b.get(p) {
+                    Some(&b',') => p = skip_ws(b, p + 1),
+                    Some(&b'}') => return Ok(p + 1),
+                    _ => return Err("expected ',' or '}' in JSON object".into()),
+                }
+            }
+        }
+        b'[' => {
+            let mut p = skip_ws(b, pos + 1);
+            if b.get(p) == Some(&b']') {
+                return Ok(p + 1);
+            }
+            loop {
+                p = skip_json_val_at(b, p)?;
+                p = skip_ws(b, p);
+                match b.get(p) {
+                    Some(&b',') => p = skip_ws(b, p + 1),
+                    Some(&b']') => return Ok(p + 1),
+                    _ => return Err("expected ',' or ']' in JSON array".into()),
+                }
+            }
+        }
+        b't' if b.get(pos..pos + 4) == Some(b"true") => Ok(pos + 4),
+        b'f' if b.get(pos..pos + 5) == Some(b"false") => Ok(pos + 5),
+        b'n' if b.get(pos..pos + 4) == Some(b"null") => Ok(pos + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut p = pos + 1;
+            while p < b.len() && matches!(b[p], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                p += 1;
+            }
+            Ok(p)
+        }
+        _ => Err("invalid JSON value".into()),
+    }
+}
+
+fn parse_wan_json_body(body: &[u8]) -> Result<WanHttpPayload, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "request body must be UTF-8".to_string())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(WanHttpPayload::default());
+    }
+    let b = trimmed.as_bytes();
+    let mut pos = skip_ws(b, 0);
+    if b.get(pos) != Some(&b'{') {
+        return Err("expected JSON object body".into());
+    }
+    pos = skip_ws(b, pos + 1);
+    let mut out = WanHttpPayload::default();
+    if b.get(pos) == Some(&b'}') {
+        return Ok(out);
+    }
+    loop {
+        pos = skip_ws(b, pos);
+        let (key, np) = parse_json_str_at(b, pos)?;
+        pos = skip_ws(b, np);
+        if b.get(pos) != Some(&b':') {
+            return Err("expected ':' after JSON key".into());
+        }
+        pos = skip_ws(b, pos + 1);
+        match key.as_str() {
+            "target" => {
+                if b.get(pos..pos + 4) == Some(b"null") {
+                    out.target = None;
+                    pos += 4;
+                } else {
+                    let (v, next) = parse_json_str_at(b, pos)?;
+                    out.target = Some(v);
+                    pos = next;
+                }
+            }
+            "map" => {
+                if b.get(pos..pos + 4) == Some(b"null") {
+                    out.map = None;
+                    pos += 4;
+                } else {
+                    let (v, next) = parse_json_str_at(b, pos)?;
+                    out.map = Some(v);
+                    pos = next;
+                }
+            }
+            "initialSync" | "initial_sync" => {
+                if b.get(pos..pos + 4) == Some(b"true") {
+                    out.initial_sync = Some(true);
+                    pos += 4;
+                } else if b.get(pos..pos + 5) == Some(b"false") {
+                    out.initial_sync = Some(false);
+                    pos += 5;
+                } else {
+                    return Err("initialSync must be a boolean".into());
+                }
+            }
+            _ => {
+                pos = skip_json_val_at(b, pos)?;
+            }
+        }
+        pos = skip_ws(b, pos);
+        match b.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b'}') => {
+                pos = skip_ws(b, pos + 1);
+                if pos != b.len() {
+                    return Err("trailing data after JSON object".into());
+                }
+                break;
+            }
+            _ => return Err("expected ',' or '}' in JSON object".into()),
+        }
+    }
+    Ok(out)
+}
+
+fn is_valid_target_host_port(target: &str) -> bool {
+    let s = target.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(after) = s.strip_prefix('[') {
+        let Some(close) = after.find(']') else {
+            return false;
+        };
+        let host = &after[..close];
+        let Some(port_s) = after[close + 1..].strip_prefix(':') else {
+            return false;
+        };
+        return !host.is_empty() && port_s.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    let Some((host, port_s)) = s.split_once(':') else {
+        return false;
+    };
+    !host.is_empty() && !port_s.contains(':') && port_s.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn format_wan_status_json(st: &WanRuntimeStatus) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = write!(
+        out,
+        "{{\"enabled\":{},\"listenPort\":{},\"mergePolicy\":",
+        st.enabled, st.listen_port
+    );
+    write_json_str(&mut out, st.merge_policy.as_str());
+    let _ = write!(
+        out,
+        ",\"compression\":{},\"deltaEncoding\":{},\"initialSync\":{},\"bytesRaw\":{},\"bytesCompressed\":{},\"wan_bytes_raw\":{},\"wan_bytes_compressed\":{},\"queuedRecords\":{},\"queuedBytes\":{},\"shippedBatches\":{},\"errors\":{},\"targets\":[",
+        st.compression,
+        st.delta_encoding,
+        st.initial_sync,
+        st.bytes_raw,
+        st.bytes_compressed,
+        st.bytes_raw,
+        st.bytes_compressed,
+        st.queued_records,
+        st.queued_bytes,
+        st.shipped_batches,
+        st.errors,
+    );
+    for (idx, t) in st.targets.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"target\":");
+        write_json_str(&mut out, &t.target);
+        let _ = write!(
+            out,
+            ",\"paused\":{},\"ackedSeq\":{},\"lag\":{}}}",
+            t.paused, t.acked_seq, t.lag
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
+pub struct HttpReq<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub auth_header: Option<&'a str>,
+    pub body: &'a [u8],
+    pub cfg: &'a Cfg,
+    pub cluster_size: usize,
+    pub metrics: &'a crate::metrics::Metrics,
+    pub replicator: Option<&'a Replicator>,
+    pub wan_control: Option<&'a WanControlHandle>,
+    pub draining: bool,
+}
+
+fn handle_wan_http(req: &HttpReq<'_>, clean_path: &str) -> (u16, &'static str, String) {
+    match clean_path {
+        "/wan/status" => {
+            if req.method != "GET" {
+                return (405, "text/plain", "Method Not Allowed".into());
+            }
+            if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+                return (status, "text/plain", msg.into());
+            }
+            let status = match req.wan_control {
+                Some(ctrl) => ctrl.status(),
+                None => WanRuntimeStatus {
+                    enabled: false,
+                    listen_port: 0,
+                    merge_policy: store::WanMergePolicy::LatestUpdate,
+                    compression: false,
+                    delta_encoding: false,
+                    initial_sync: false,
+                    bytes_raw: 0,
+                    bytes_compressed: 0,
+                    queued_records: 0,
+                    queued_bytes: 0,
+                    shipped_batches: 0,
+                    errors: 0,
+                    targets: Vec::new(),
+                },
+            };
+            (200, "application/json", format_wan_status_json(&status))
+        }
+        "/wan/targets" => match req.method {
+            "POST" => {
+                if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+                    return (status, "text/plain", msg.into());
+                }
+                let payload = match parse_wan_json_body(req.body) {
+                    Ok(p) => p,
+                    Err(e) => return (400, "application/json", json_err(&e)),
+                };
+                let target = query_param(req.path, "target").or(payload.target);
+                let Some(target) = target
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return (
+                        400,
+                        "application/json",
+                        json_err("missing required 'target' host:port"),
+                    );
+                };
+                if !is_valid_target_host_port(&target) {
+                    return (
+                        400,
+                        "application/json",
+                        json_err("invalid 'target': expected host:port"),
+                    );
+                }
+                let initial_sync = if let Some(q) = query_param(req.path, "initial_sync")
+                    .or_else(|| query_param(req.path, "initialSync"))
+                {
+                    match parse_query_bool(&q) {
+                        Ok(b) => b,
+                        Err(e) => return (400, "application/json", json_err(e)),
+                    }
+                } else {
+                    payload.initial_sync.unwrap_or(false)
+                };
+                let Some(ctrl) = req.wan_control else {
+                    return (503, "application/json", json_err("WAN is not enabled"));
+                };
+                match ctrl.add_target(target.clone(), initial_sync) {
+                    Ok(()) => {
+                        let mut out = String::from("{\"ok\":true,\"target\":");
+                        write_json_str(&mut out, &target);
+                        let _ = write!(out, ",\"initialSync\":{initial_sync}}}");
+                        (200, "application/json", out)
+                    }
+                    Err(e) => (400, "application/json", json_err(&e)),
+                }
+            }
+            "DELETE" => handle_wan_remove_target(req),
+            _ => (405, "text/plain", "Method Not Allowed".into()),
+        },
+        "/wan/targets/remove" => {
+            if req.method != "POST" && req.method != "DELETE" {
+                return (405, "text/plain", "Method Not Allowed".into());
+            }
+            handle_wan_remove_target(req)
+        }
+        "/wan/targets/pause" => {
+            if req.method != "POST" {
+                return (405, "text/plain", "Method Not Allowed".into());
+            }
+            if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+                return (status, "text/plain", msg.into());
+            }
+            let payload = match parse_wan_json_body(req.body) {
+                Ok(p) => p,
+                Err(e) => return (400, "application/json", json_err(&e)),
+            };
+            let target = query_param(req.path, "target")
+                .or(payload.target)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(ctrl) = req.wan_control else {
+                return (503, "application/json", json_err("WAN is not enabled"));
+            };
+            match ctrl.pause_target(target.as_deref()) {
+                Ok(()) => {
+                    let mut out = String::from("{\"paused\":true,\"target\":");
+                    match target {
+                        Some(t) => write_json_str(&mut out, &t),
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
+                    (200, "application/json", out)
+                }
+                Err(e) if e.starts_with("unknown WAN target") => {
+                    (404, "application/json", json_err(&e))
+                }
+                Err(e) => (400, "application/json", json_err(&e)),
+            }
+        }
+        "/wan/targets/resume" => {
+            if req.method != "POST" {
+                return (405, "text/plain", "Method Not Allowed".into());
+            }
+            if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+                return (status, "text/plain", msg.into());
+            }
+            let payload = match parse_wan_json_body(req.body) {
+                Ok(p) => p,
+                Err(e) => return (400, "application/json", json_err(&e)),
+            };
+            let target = query_param(req.path, "target")
+                .or(payload.target)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(ctrl) = req.wan_control else {
+                return (503, "application/json", json_err("WAN is not enabled"));
+            };
+            match ctrl.resume_target(target.as_deref()) {
+                Ok(()) => {
+                    let mut out = String::from("{\"resumed\":true,\"target\":");
+                    match target {
+                        Some(t) => write_json_str(&mut out, &t),
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
+                    (200, "application/json", out)
+                }
+                Err(e) if e.starts_with("unknown WAN target") => {
+                    (404, "application/json", json_err(&e))
+                }
+                Err(e) => (400, "application/json", json_err(&e)),
+            }
+        }
+        "/wan/sync" => {
+            if req.method != "POST" {
+                return (405, "text/plain", "Method Not Allowed".into());
+            }
+            if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+                return (status, "text/plain", msg.into());
+            }
+            let payload = match parse_wan_json_body(req.body) {
+                Ok(p) => p,
+                Err(e) => return (400, "application/json", json_err(&e)),
+            };
+            let target = query_param(req.path, "target")
+                .or(payload.target)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let map = query_param(req.path, "map")
+                .or(payload.map)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(ctrl) = req.wan_control else {
+                return (503, "application/json", json_err("WAN is not enabled"));
+            };
+            match ctrl.trigger_sync(target.as_deref(), map.as_deref()) {
+                Ok(synced) => (
+                    200,
+                    "application/json",
+                    format!("{{\"syncedRecords\":{synced}}}"),
+                ),
+                Err(e) if e.starts_with("unknown WAN target") => {
+                    (404, "application/json", json_err(&e))
+                }
+                Err(e) => (502, "application/json", json_err(&e)),
+            }
+        }
+        _ => (404, "text/plain", "Not Found".into()),
+    }
+}
+
+fn handle_wan_remove_target(req: &HttpReq<'_>) -> (u16, &'static str, String) {
+    if let Err((status, msg)) = authenticate_http_admin(req.cfg, req.auth_header) {
+        return (status, "text/plain", msg.into());
+    }
+    let payload = match parse_wan_json_body(req.body) {
+        Ok(p) => p,
+        Err(e) => return (400, "application/json", json_err(&e)),
+    };
+    let target = query_param(req.path, "target").or(payload.target);
+    let Some(target) = target
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            400,
+            "application/json",
+            json_err("missing required 'target'"),
+        );
+    };
+    let Some(ctrl) = req.wan_control else {
+        return (503, "application/json", json_err("WAN is not enabled"));
+    };
+    match ctrl.remove_target(&target) {
+        Ok(true) => {
+            let mut out = String::from("{\"removed\":true,\"target\":");
+            write_json_str(&mut out, &target);
+            out.push('}');
+            (200, "application/json", out)
+        }
+        Ok(false) => (
+            404,
+            "application/json",
+            json_err(&format!("unknown WAN target: {target}")),
+        ),
+        Err(e) => (500, "application/json", json_err(&e)),
+    }
+}
+
+/// HTTP request router for health, `/metrics`, admin `/cluster/promote`, and `/wan/*`.
+pub fn handle_http_request_with_state(req: HttpReq<'_>) -> (u16, &'static str, String) {
+    let clean_path = req.path.split('?').next().unwrap_or(req.path);
+    if clean_path.starts_with("/wan/") || clean_path == "/wan" {
+        return handle_wan_http(&req, clean_path);
+    }
     if req.path.starts_with("/cluster/promote") {
         if req.method != "POST" {
             return (405, "text/plain", "Method Not Allowed".into());
@@ -644,23 +1382,38 @@ fn handle_http_request(
         method,
         path,
         auth_header,
+        body: b"",
         cfg,
         cluster_size,
         metrics,
         replicator,
+        wan_control: None,
         draining: false,
     })
 }
 
-fn build_runtime_cfg(
-    server_cfg: &ServerConfig,
-    plan: &ClusterPlan,
+struct RuntimeCfgDeps<'a> {
+    server_cfg: &'a ServerConfig,
+    plan: &'a ClusterPlan,
     security: Arc<security::SecurityContext>,
     sync_persister: Option<Arc<Persister>>,
     metrics: Arc<Metrics>,
     shutdown_flag: ShutdownFlag,
     shutdown_handle: ShutdownHandle,
-) -> Arc<Cfg> {
+    wan_control: Option<Arc<WanControlHandle>>,
+}
+
+fn build_runtime_cfg(deps: RuntimeCfgDeps<'_>) -> Arc<Cfg> {
+    let RuntimeCfgDeps {
+        server_cfg,
+        plan,
+        security,
+        sync_persister,
+        metrics,
+        shutdown_flag,
+        shutdown_handle,
+        wan_control,
+    } = deps;
     let cfg_members: Vec<Member> = plan
         .bootstrap_members
         .iter()
@@ -688,6 +1441,7 @@ fn build_runtime_cfg(
         shutdown_flag: Some(shutdown_flag),
         shutdown_handle: Some(shutdown_handle),
         mc_state: Arc::new(McRuntimeState::new()),
+        wan_control,
         ..Cfg::single()
     })
 }
@@ -818,6 +1572,14 @@ fn spawn_single_node_reactors(
                     completed: Arc::new(Mutex::new(VecDeque::new())),
                 }) as Box<dyn AuthOffload>
             });
+            let http_offload: Option<Box<dyn HttpOffload>> = Some(Box::new(ServerHttpOffload {
+                cfg: cfg.clone(),
+                metrics: metrics.clone(),
+                shutdown_h: shutdown_h.clone(),
+                cluster_size: HttpClusterSize::Single,
+                completed: Arc::new(Mutex::new(VecDeque::new())),
+                inflight: Arc::new(AtomicUsize::new(0)),
+            }));
 
             let mc_store = store.clone();
             let resp_store = store.clone();
@@ -880,10 +1642,12 @@ fn spawn_single_node_reactors(
                             method,
                             path,
                             auth_header,
+                            body: b"",
                             cfg: &cfg_h,
                             cluster_size: live,
                             metrics: &mh,
                             replicator: None,
+                            wan_control: cfg_h.wan_control.as_deref(),
                             draining,
                         })
                     },
@@ -958,6 +1722,7 @@ fn spawn_single_node_reactors(
                 .with_tls(tls_acceptor)
                 .with_broker(Some(broker))
                 .with_auth_offload(auth_offload)
+                .with_http_offload(http_offload)
                 .with_shutdown(Some(shutdown_arc))
                 .with_inflight_counter(Some(inflight))
                 .with_shutdown_drain_ms(drain_ms)
@@ -984,10 +1749,12 @@ fn spawn_single_node_reactors(
                         method,
                         path,
                         auth_header,
+                        body,
                         cfg: &cfg_hb,
                         cluster_size: live,
                         metrics: &mh_body,
                         replicator: None,
+                        wan_control: cfg_hb.wan_control.as_deref(),
                         draining,
                     })
                 }),
@@ -1102,6 +1869,14 @@ fn spawn_multi_node_reactors(
                     completed: Arc::new(Mutex::new(VecDeque::new())),
                 }) as Box<dyn AuthOffload>
             });
+            let http_offload: Option<Box<dyn HttpOffload>> = Some(Box::new(ServerHttpOffload {
+                cfg: cfg.clone(),
+                metrics: metrics.clone(),
+                shutdown_h: shutdown_h.clone(),
+                cluster_size: HttpClusterSize::Shared(shared.clone()),
+                completed: Arc::new(Mutex::new(VecDeque::new())),
+                inflight: Arc::new(AtomicUsize::new(0)),
+            }));
 
             let mc_store = store.clone();
             let resp_store = store.clone();
@@ -1169,10 +1944,12 @@ fn spawn_multi_node_reactors(
                             method,
                             path,
                             auth_header,
+                            body: b"",
                             cfg: &cfg_h,
                             cluster_size: live,
                             metrics: &mh,
                             replicator: rep_h.as_ref().as_ref(),
+                            wan_control: cfg_h.wan_control.as_deref(),
                             draining,
                         })
                     },
@@ -1256,6 +2033,7 @@ fn spawn_multi_node_reactors(
                 .with_tls(tls_acceptor)
                 .with_broker(Some(broker))
                 .with_auth_offload(auth_offload)
+                .with_http_offload(http_offload)
                 .with_shutdown(Some(shutdown_arc))
                 .with_inflight_counter(Some(inflight))
                 .with_shutdown_drain_ms(drain_ms)
@@ -1283,10 +2061,12 @@ fn spawn_multi_node_reactors(
                         method,
                         path,
                         auth_header,
+                        body,
                         cfg: &cfg_hb,
                         cluster_size: live,
                         metrics: &mh_body,
                         replicator: rep_hb.as_ref().as_ref(),
+                        wan_control: cfg_hb.wan_control.as_deref(),
                         draining,
                     })
                 }),
@@ -1389,13 +2169,6 @@ pub fn main() -> io::Result<()> {
     };
 
     let cores = plan.cores;
-    let per_core_listeners = prebind_listeners(
-        &server_cfg.server.bind_host,
-        plan.client_port,
-        &plan.tpc_ports,
-        cores,
-    )?;
-
     let eviction_policy = server_cfg.effective_eviction_policy();
     let store = Arc::new(store::Store::with_shards_seed_and_limit(
         cores,
@@ -1436,19 +2209,29 @@ pub fn main() -> io::Result<()> {
         Some(inflight_ops.clone()),
         &metrics,
     )?;
+    let map_stores = setup_map_stores(&server_cfg.map_stores, &store)?;
+
+    let per_core_listeners = prebind_listeners(
+        &server_cfg.server.bind_host,
+        plan.client_port,
+        &plan.tpc_ports,
+        cores,
+    )?;
+
     let wan_enabled = wan_cfg.is_some();
-    let (wan_handle, wan_shutdown) = setup_wan(&server_cfg, &store, wan_cfg, &metrics);
+    let (wan_handle, wan_shutdown, wan_control) = setup_wan(&server_cfg, &store, wan_cfg, &metrics);
     crate::jobs::set_store(store.clone());
 
-    let cfg = build_runtime_cfg(
-        &server_cfg,
-        &plan,
+    let cfg = build_runtime_cfg(RuntimeCfgDeps {
+        server_cfg: &server_cfg,
+        plan: &plan,
         security,
         sync_persister,
-        metrics.clone(),
-        shutdown_flag.clone(),
-        shutdown_handle.clone(),
-    );
+        metrics: metrics.clone(),
+        shutdown_flag: shutdown_flag.clone(),
+        shutdown_handle: shutdown_handle.clone(),
+        wan_control,
+    });
     let mut auth_pool = if cfg.requires_auth() {
         Some(Arc::new(AuthPool::new(
             server_cfg.security.auth_threads,
@@ -1603,7 +2386,10 @@ pub fn main() -> io::Result<()> {
     }
     drop(auth_pool.take());
 
-    // 3. Multi-node: graceful leave + join member thread.
+    // 3. Stop active SQL connector jobs before draining stores/persistence/WAN.
+    crate::jobs::shutdown_all();
+
+    // 4. Multi-node: graceful leave + join member thread.
     if let Some(tx) = member_tx.take() {
         send_graceful_leave(&tx);
     }
@@ -1611,7 +2397,12 @@ pub fn main() -> io::Result<()> {
         let _ = mh.join();
     }
 
-    // 4. Persistence: flush WAL + final snapshot + join persistence thread.
+    // 5. Flush and join MapStore write-behind workers.
+    for ms in &map_stores {
+        ms.shutdown();
+    }
+
+    // 6. Persistence: flush WAL + final snapshot + join persistence thread.
     if let Some(p) = persister {
         p.shutdown();
     }
@@ -1619,7 +2410,7 @@ pub fn main() -> io::Result<()> {
         let _ = ph.join();
     }
 
-    // 5. WAN: stop inbound + bounded flush/ship outbound + join WAN threads.
+    // 7. WAN: stop inbound + bounded flush/ship outbound + join WAN threads.
     if let Some(ws) = wan_shutdown {
         ws.request_shutdown();
         ws.join_inbound();
@@ -1628,7 +2419,7 @@ pub fn main() -> io::Result<()> {
         let _ = wh.join();
     }
 
-    // 6. Clean exit 0.
+    // 8. Clean exit 0.
     Ok(())
 }
 
@@ -1797,10 +2588,12 @@ mod tests {
             method: "POST",
             path: "/cluster/promote?dead=2",
             auth_header: Some("Bearer wrong-token"),
+            body: b"",
             cfg: &cfg,
             cluster_size: 3,
             metrics: &metrics,
             replicator: Some(&rep),
+            wan_control: None,
             draining: false,
         });
         assert_eq!(bad_status, 401);
@@ -1809,10 +2602,12 @@ mod tests {
             method: "POST",
             path: "/cluster/promote?dead=2",
             auth_header: Some("Bearer super-secret-token"),
+            body: b"",
             cfg: &cfg,
             cluster_size: 3,
             metrics: &metrics,
             replicator: Some(&rep),
+            wan_control: None,
             draining: false,
         });
         assert_eq!(ok_status, 200);
@@ -1824,10 +2619,12 @@ mod tests {
             method: "GET",
             path: "/hazelcast/health/ready",
             auth_header: None,
+            body: b"",
             cfg: &cfg,
             cluster_size: 0,
             metrics: &metrics,
             replicator: Some(&rep),
+            wan_control: None,
             draining: true,
         });
         assert_eq!(ready_status, 503);

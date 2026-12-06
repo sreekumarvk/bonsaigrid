@@ -27,6 +27,10 @@ pub enum ColType {
 pub enum MappingKind {
     Imap,
     Kafka,
+    File,
+    Socket,
+    Jdbc,
+    Cdc,
 }
 
 /// A `CREATE MAPPING` definition (catalog entry).
@@ -68,6 +72,7 @@ pub enum Statement {
     CreateMapping(Mapping),
     Insert(Insert),
     CreateJob(Job),
+    DropJob { name: String, if_exists: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +191,16 @@ pub fn parse_result(sql: &str) -> Result<Statement, String> {
         } else {
             return Err("expected MAPPING or JOB after CREATE".into());
         }
+    } else if t.keyword("drop").is_some() {
+        t.expect_keyword("job")?;
+        let if_exists = if t.keyword("if").is_some() {
+            t.expect_keyword("exists")?;
+            true
+        } else {
+            false
+        };
+        let name = t.ident()?;
+        Statement::DropJob { name, if_exists }
     } else {
         return Err("unsupported SQL statement".into());
     };
@@ -493,6 +508,10 @@ fn parse_create_mapping(t: &mut Tokenizer) -> Result<Mapping, String> {
     let kind = match t.ident()?.to_ascii_lowercase().as_str() {
         "kafka" => MappingKind::Kafka,
         "imap" => MappingKind::Imap,
+        "file" => MappingKind::File,
+        "socket" => MappingKind::Socket,
+        "jdbc" => MappingKind::Jdbc,
+        "cdc" => MappingKind::Cdc,
         other => return Err(format!("unsupported mapping type `{other}`")),
     };
     let mut options = HashMap::new();
@@ -1938,5 +1957,47 @@ mod tests {
         assert_eq!(j.right_alias, None);
         assert_eq!(j.left_col, "mgr");
         assert_eq!(j.right_col, "id");
+    }
+
+    #[test]
+    fn parses_connector_mappings_and_drop_job() {
+        for (ty, expected) in [
+            ("File", MappingKind::File),
+            ("file", MappingKind::File),
+            ("Socket", MappingKind::Socket),
+            ("SOCKET", MappingKind::Socket),
+            ("Jdbc", MappingKind::Jdbc),
+            ("jdbc", MappingKind::Jdbc),
+            ("Cdc", MappingKind::Cdc),
+            ("CDC", MappingKind::Cdc),
+        ] {
+            let sql = format!("CREATE MAPPING m (id VARCHAR) TYPE {ty} OPTIONS ('k'='v')");
+            match parse_result(&sql).unwrap() {
+                Statement::CreateMapping(m) => {
+                    assert_eq!(m.name, "m");
+                    assert_eq!(m.kind, expected);
+                    assert_eq!(m.option("k"), Some("v"));
+                }
+                other => panic!("expected CreateMapping, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            parse_result("DROP JOB my_job").unwrap(),
+            Statement::DropJob {
+                name: "my_job".into(),
+                if_exists: false,
+            }
+        );
+        assert_eq!(
+            parse_result("drop job if exists my_job;").unwrap(),
+            Statement::DropJob {
+                name: "my_job".into(),
+                if_exists: true,
+            }
+        );
+        assert!(parse_result("DROP JOB").is_err());
+        assert!(parse_result("DROP JOB IF my_job").is_err());
+        assert!(parse_result("DROP TABLE foo").is_err());
     }
 }

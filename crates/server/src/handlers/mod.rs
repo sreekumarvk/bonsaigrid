@@ -91,6 +91,8 @@ pub struct Cfg {
     pub shutdown_handle: Option<crate::shutdown::ShutdownHandle>,
     /// Shared Management Center runtime state.
     pub mc_state: std::sync::Arc<crate::config::McRuntimeState>,
+    /// Optional WAN control handle for runtime topology management and sync.
+    pub wan_control: Option<std::sync::Arc<crate::wan_thread::WanControlHandle>>,
 }
 
 /// Borrowed server services and config needed by request dispatch.
@@ -327,11 +329,25 @@ fn is_quorum_gated_write(msg_type: i32) -> bool {
             | OP_MAP_LOCK
             | OP_MAP_TRY_LOCK
             | OP_CACHE_PUT
+            | OP_CACHE_PUT_ALL
+            | OP_CACHE_PUT_IF_ABSENT
+            | OP_CACHE_REPLACE
+            | OP_CACHE_GET_AND_REPLACE
             | OP_CACHE_REMOVE
+            | OP_CACHE_GET_AND_REMOVE
+            | OP_CACHE_REMOVE_ALL_KEYS
+            | OP_CACHE_REMOVE_ALL
+            | OP_CACHE_CLEAR
+            | OP_CACHE_CREATE_CONFIG
+            | OP_CACHE_DESTROY
+            | OP_CACHE_SET_EXPIRY_POLICY
             | OP_REPLICATED_MAP_PUT
+            | OP_REPLICATED_MAP_PUT_ALL
             | OP_REPLICATED_MAP_REMOVE
             | OP_REPLICATED_MAP_CLEAR
             | OP_TXN_COMMIT
+            | OP_TOPIC_PUBLISH
+            | OP_TOPIC_PUBLISH_ALL
             | OP_LIST_ADD
             | OP_LIST_REMOVE
             | OP_LIST_CLEAR
@@ -345,6 +361,7 @@ fn is_quorum_gated_write(msg_type: i32) -> bool {
             | OP_MULTIMAP_PUT
             | OP_MULTIMAP_REMOVE
             | OP_RINGBUFFER_ADD
+            | OP_RINGBUFFER_ADD_ALL
             | OP_PN_COUNTER_ADD
             | OP_HLL_ADD
     )

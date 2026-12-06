@@ -1,18 +1,19 @@
-//! WAN consumer: apply an inbound batch to the local store via `apply_wan`
-//! with HLC merge, tombstone, clear, and aux-stamp checks (loop-free because
-//! `apply_wan` / `apply_wan_clear` / `install_aux` never re-emit to WAN).
+//! WAN consumer: apply an inbound batch to the local store via
+//! `apply_wan_with_policy` / `apply_wan_clear` / `install_aux` (loop-free
+//! because none of those methods re-emit to `wan_sink`).
 
 use crate::record::{WanOp, WanRecord};
 use std::collections::HashMap;
-use store::Store;
+use store::{Store, WanMergePolicy, WanOpRef};
 
 /// Stateful WAN consumer tracking the highest applied HLC stamp per auxiliary
 /// structure and per cleared map so stale out-of-order WAN batches cannot
-/// overwrite newer state.
+/// overwrite newer state, and honoring the configured [`WanMergePolicy`].
 #[derive(Default)]
 pub struct WanConsumer {
     aux_stamps: HashMap<(u8, String), u64>,
     clear_stamps: HashMap<String, u64>,
+    policy: WanMergePolicy,
 }
 
 impl WanConsumer {
@@ -20,26 +21,76 @@ impl WanConsumer {
         Self::default()
     }
 
+    pub fn with_policy(policy: WanMergePolicy) -> Self {
+        Self {
+            aux_stamps: HashMap::new(),
+            clear_stamps: HashMap::new(),
+            policy,
+        }
+    }
+
+    pub fn policy(&self) -> WanMergePolicy {
+        self.policy
+    }
+
     pub fn apply_batch(&mut self, store: &Store, records: &[WanRecord]) {
-        for r in records {
+        self.apply_batch_with_hits(store, records, None);
+    }
+
+    pub fn apply_batch_with_hits(
+        &mut self,
+        store: &Store,
+        records: &[WanRecord],
+        hits: Option<&[u32]>,
+    ) {
+        if self.policy == WanMergePolicy::Discard {
+            return;
+        }
+        for (idx, r) in records.iter().enumerate() {
             match r.op {
                 WanOp::Aux(kind) => {
-                    let key = (kind, r.map.clone());
-                    let prev = self.aux_stamps.get(&key).copied().unwrap_or(0);
-                    if prev > 0 && r.stamp <= prev {
-                        continue;
+                    if self.policy != WanMergePolicy::PassThrough {
+                        let key = (kind, r.map.clone());
+                        let prev = self.aux_stamps.get(&key).copied().unwrap_or(0);
+                        if prev > 0 && r.stamp <= prev {
+                            continue;
+                        }
+                        self.aux_stamps.insert(key, r.stamp);
                     }
                     store.observe_stamp(r.stamp);
                     store.install_aux(kind, &r.map, &r.value);
-                    self.aux_stamps.insert(key, r.stamp);
                 }
                 WanOp::Put => {
-                    store.apply_wan(true, &r.map, &r.key, &r.value, r.ttl_ms, r.stamp);
+                    let h = hits.and_then(|hs| hs.get(idx).copied()).unwrap_or(1);
+                    store.apply_wan_with_policy(
+                        &r.map,
+                        &r.key,
+                        r.stamp,
+                        WanOpRef::Put {
+                            value: &r.value,
+                            ttl_ms: r.ttl_ms,
+                            hits: h,
+                        },
+                        self.policy,
+                    );
                 }
                 WanOp::Remove => {
-                    store.apply_wan(false, &r.map, &r.key, &r.value, r.ttl_ms, r.stamp);
+                    store.apply_wan_with_policy(
+                        &r.map,
+                        &r.key,
+                        r.stamp,
+                        WanOpRef::Remove,
+                        self.policy,
+                    );
                 }
                 WanOp::MapClear => {
+                    if self.policy == WanMergePolicy::PutIfAbsent {
+                        continue;
+                    }
+                    if self.policy == WanMergePolicy::PassThrough {
+                        store.apply_wan_clear(&r.map, r.stamp);
+                        continue;
+                    }
                     let prev = self.clear_stamps.get(&r.map).copied().unwrap_or(0);
                     if prev > 0 && r.stamp <= prev {
                         continue;

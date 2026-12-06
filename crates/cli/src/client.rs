@@ -76,6 +76,7 @@ pub struct ClientConfigSpec {
     pub cluster: String,
     pub user: Option<String>,
     pub password: Option<String>,
+    pub admin_token: Option<String>,
     pub tls: bool,
     pub tls_ca: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
@@ -1182,7 +1183,54 @@ fn decode_sql_error(frames: &[Frame], start: usize) -> CliError {
     }
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 pub fn http_get(spec: &ClientConfigSpec, path: &str) -> Result<(u16, String), CliError> {
+    http_request(spec, "GET", path, None)
+}
+
+pub fn http_request(
+    spec: &ClientConfigSpec,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, String), CliError> {
     let tls_cfg = build_tls_config(spec)?;
     let (host, port) = split_host_port(&spec.addr)?;
     let timeout = Duration::from_millis(spec.timeout_ms);
@@ -1194,10 +1242,29 @@ pub fn http_get(spec: &ClientConfigSpec, path: &str) -> Result<(u16, String), Cl
     )?;
 
     let host_hdr = format_host_port(&host, port as i32);
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
+    if let Some(tok) = spec.admin_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+    } else if let Some(user) = spec.user.as_deref().filter(|s| !s.is_empty()) {
+        let pass = spec.password.as_deref().unwrap_or("");
+        let b64 = encode_base64(format!("{user}:{pass}").as_bytes());
+        req.push_str(&format!("Authorization: Basic {b64}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
+    req.push_str("\r\n");
     stream
         .write_all(req.as_bytes())
-        .and_then(|_| stream.flush())
+        .and_then(|_| {
+            if let Some(b) = body {
+                stream.write_all(b)?;
+            }
+            stream.flush()
+        })
         .map_err(|e| CliError::conn(format!("HTTP request write failed: {e}")))?;
 
     let mut raw = Vec::new();
@@ -1239,24 +1306,24 @@ pub fn http_get(spec: &ClientConfigSpec, path: &str) -> Result<(u16, String), Cl
     }
 
     let body_start = header_end + 4;
-    let mut body = raw[body_start..].to_vec();
+    let mut resp_body = raw[body_start..].to_vec();
     match content_length {
         Some(expected) => {
-            while body.len() < expected {
+            while resp_body.len() < expected {
                 let n = stream
                     .read(&mut buf)
                     .map_err(|e| CliError::conn(format!("HTTP body read failed: {e}")))?;
                 if n == 0 {
                     break;
                 }
-                body.extend_from_slice(&buf[..n]);
+                resp_body.extend_from_slice(&buf[..n]);
             }
-            body.truncate(expected);
+            resp_body.truncate(expected);
         }
         None => loop {
             match stream.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Ok(n) => resp_body.extend_from_slice(&buf[..n]),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -1270,9 +1337,91 @@ pub fn http_get(spec: &ClientConfigSpec, path: &str) -> Result<(u16, String), Cl
         },
     }
 
-    let body_str = String::from_utf8(body)
+    let body_str = String::from_utf8(resp_body)
         .map_err(|_| CliError::conn("invalid UTF-8 in HTTP response body"))?;
     Ok((status_code, body_str))
+}
+
+fn wan_http_json(
+    spec: &ClientConfigSpec,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<serde_json::Value, CliError> {
+    let (status, resp_body) = http_request(spec, method, path, body)?;
+    if !(200..300).contains(&status) {
+        return Err(CliError::server(format!(
+            "{method} {path} returned HTTP {status}: {}",
+            resp_body.trim()
+        )));
+    }
+    serde_json::from_str(&resp_body)
+        .map_err(|e| CliError::conn(format!("invalid JSON from server on {path}: {e}")))
+}
+
+pub fn wan_status(spec: &ClientConfigSpec) -> Result<serde_json::Value, CliError> {
+    wan_http_json(spec, "GET", "/wan/status", None)
+}
+
+pub fn wan_add(
+    spec: &ClientConfigSpec,
+    target: &str,
+    initial_sync: bool,
+) -> Result<serde_json::Value, CliError> {
+    let payload = serde_json::json!({
+        "target": target,
+        "initialSync": initial_sync,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| CliError::conn(format!("JSON encode failed: {e}")))?;
+    wan_http_json(spec, "POST", "/wan/targets", Some(&bytes))
+}
+
+pub fn wan_remove(spec: &ClientConfigSpec, target: &str) -> Result<serde_json::Value, CliError> {
+    let path = format!("/wan/targets?target={}", percent_encode(target));
+    wan_http_json(spec, "DELETE", &path, None)
+}
+
+pub fn wan_pause(
+    spec: &ClientConfigSpec,
+    target: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let path = match target {
+        Some(t) => format!("/wan/targets/pause?target={}", percent_encode(t)),
+        None => "/wan/targets/pause".to_string(),
+    };
+    wan_http_json(spec, "POST", &path, None)
+}
+
+pub fn wan_resume(
+    spec: &ClientConfigSpec,
+    target: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let path = match target {
+        Some(t) => format!("/wan/targets/resume?target={}", percent_encode(t)),
+        None => "/wan/targets/resume".to_string(),
+    };
+    wan_http_json(spec, "POST", &path, None)
+}
+
+pub fn wan_sync(
+    spec: &ClientConfigSpec,
+    target: Option<&str>,
+    map: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let mut params = Vec::new();
+    if let Some(t) = target {
+        params.push(format!("target={}", percent_encode(t)));
+    }
+    if let Some(m) = map {
+        params.push(format!("map={}", percent_encode(m)));
+    }
+    let path = if params.is_empty() {
+        "/wan/sync".to_string()
+    } else {
+        format!("/wan/sync?{}", params.join("&"))
+    };
+    wan_http_json(spec, "POST", &path, None)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

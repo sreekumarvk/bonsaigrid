@@ -4,8 +4,11 @@
 //! target is reclaimable: `reclaim()` drops it from memory and atomically compacts
 //! it out of the log, keeping `base` durable across crashes and reopens.
 
-use crate::record::{decode, encode_into, Decoded, WanRecord, MAX_WAN_RECORD_BYTES};
-use crate::wire::encode_batch_refs;
+use crate::record::{
+    decode_envelope, encode_envelope_into, encode_into, DecodedEnvelope, WanEnvelope, WanOp,
+    WanRecord, MAX_WAN_RECORD_BYTES,
+};
+use crate::wire::{encode_batch_refs, encode_batch_refs_framed};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -59,11 +62,23 @@ fn file_len_and_crc(path: &Path) -> io::Result<(u64, u32)> {
 pub struct WanQueue {
     dir: PathBuf,
     seg: File,
-    records: Vec<(u64, WanRecord)>, // (seq, record); seqs are strictly increasing
-    base_seq: u64,                  // seq of the record just before the first retained one
+    records: Vec<(u64, WanRecord, u32)>, // (seq, record, hits); seqs are strictly increasing
+    base_seq: u64,                       // seq of the record just before the first retained one
     next_seq: u64,
     cursors: HashMap<String, u64>, // target -> highest contiguously-acked seq
     bytes: u64,
+}
+
+fn encode_stored_into(out: &mut Vec<u8>, rec: &WanRecord, hits: u32) {
+    if rec.op == WanOp::Put && hits != 1 {
+        let env = WanEnvelope {
+            rec: rec.clone(),
+            hits,
+        };
+        encode_envelope_into(out, &env);
+    } else {
+        encode_into(out, rec);
+    }
 }
 
 impl WanQueue {
@@ -122,10 +137,10 @@ impl WanQueue {
                     if !read_exact_or_torn(&mut r, &mut frame[8..])? {
                         break;
                     }
-                    match decode(&frame) {
-                        Decoded::Record { rec, consumed } if consumed == total => {
+                    match decode_envelope(&frame) {
+                        DecodedEnvelope::Envelope { env, consumed } if consumed == total => {
                             seq += 1;
-                            records.push((seq, rec));
+                            records.push((seq, env.rec, env.hits));
                             valid_len += total as u64;
                         }
                         _ => break,
@@ -163,13 +178,22 @@ impl WanQueue {
     /// Append a record to the segment buffer without fsyncing (call [`Self::sync`]
     /// to make a batch durable).
     pub fn append_buffered(&mut self, rec: &WanRecord) -> io::Result<u64> {
+        self.append_envelope_parts(rec, 1)
+    }
+
+    /// Append a [`WanEnvelope`] (carrying `hits`) to the segment buffer without fsyncing.
+    pub fn append_envelope_buffered(&mut self, env: &WanEnvelope) -> io::Result<u64> {
+        self.append_envelope_parts(&env.rec, env.hits)
+    }
+
+    fn append_envelope_parts(&mut self, rec: &WanRecord, hits: u32) -> io::Result<u64> {
         let mut framed = Vec::new();
-        encode_into(&mut framed, rec);
+        encode_stored_into(&mut framed, rec, hits);
         self.seg.write_all(&framed)?;
         self.bytes += framed.len() as u64;
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.records.push((seq, rec.clone()));
+        self.records.push((seq, rec.clone(), hits));
         Ok(seq)
     }
 
@@ -181,6 +205,13 @@ impl WanQueue {
     /// Append a single record and fsync immediately.
     pub fn append(&mut self, rec: &WanRecord) -> io::Result<u64> {
         let seq = self.append_buffered(rec)?;
+        self.sync()?;
+        Ok(seq)
+    }
+
+    /// Append a [`WanEnvelope`] and fsync immediately.
+    pub fn append_envelope(&mut self, env: &WanEnvelope) -> io::Result<u64> {
+        let seq = self.append_envelope_buffered(env)?;
         self.sync()?;
         Ok(seq)
     }
@@ -206,13 +237,65 @@ impl WanQueue {
         }
     }
 
+    /// Dynamically add a target at runtime without restarting. Returns `true` if newly added.
+    pub fn add_target(&mut self, target: &str) -> bool {
+        if self.cursors.contains_key(target) {
+            return false;
+        }
+        self.cursors.insert(target.to_string(), self.base_seq);
+        let _ = self.persist_cursors();
+        true
+    }
+
+    /// Dynamically remove a target at runtime so it no longer blocks `reclaim()`.
+    pub fn remove_target(&mut self, target: &str) -> bool {
+        if self.cursors.remove(target).is_some() {
+            let _ = self.persist_cursors();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Currently registered targets (sorted).
+    pub fn targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .cursors
+            .keys()
+            .filter(|k| !k.is_empty())
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Atomically clear all pending outbound records and advance target cursors.
+    pub fn clear(&mut self) -> io::Result<()> {
+        let floor = self.next_seq.saturating_sub(1);
+        if !self.cursors.is_empty() {
+            for cur in self.cursors.values_mut() {
+                if *cur < floor {
+                    *cur = floor;
+                }
+            }
+            self.persist_cursors()?;
+        }
+        if floor > self.base_seq {
+            self.reclaim_up_to(floor)?;
+        }
+        Ok(())
+    }
+
     // ---- per-target shipping ----
 
     /// Records still unacked by `target` (its own tail).
     pub fn unacked_for(&self, target: &str) -> Vec<(u64, WanRecord)> {
         let c = self.target_acked(target);
-        let start = self.records.partition_point(|(s, _)| *s <= c);
-        self.records[start..].to_vec()
+        let start = self.records.partition_point(|(s, _, _)| *s <= c);
+        self.records[start..]
+            .iter()
+            .map(|(s, r, _)| (*s, r.clone()))
+            .collect()
     }
 
     /// Encode the next unacked batch (up to `max_records`) for `target` strictly
@@ -224,15 +307,44 @@ impl WanQueue {
         max_records: usize,
     ) -> Option<(u64, Vec<u8>)> {
         let floor = self.target_acked(target).max(after_seq);
-        let start = self.records.partition_point(|(s, _)| *s <= floor);
+        let start = self.records.partition_point(|(s, _, _)| *s <= floor);
         if start >= self.records.len() {
             return None;
         }
         let end = (start + max_records.max(1)).min(self.records.len());
         let slice = &self.records[start..end];
         let up_to = slice.last()?.0;
-        let refs: Vec<&WanRecord> = slice.iter().map(|(_, r)| r).collect();
+        let refs: Vec<&WanRecord> = slice.iter().map(|(_, r, _)| r).collect();
         Some((up_to, encode_batch_refs(up_to, &refs)))
+    }
+
+    /// Encode the next unacked batch for `target` with optional compression, delta
+    /// encoding, and `hits` transport. Returns `Some((up_to_seq, wire_bytes, raw_bytes))`.
+    pub fn encode_batch_framed_for(
+        &self,
+        target: &str,
+        after_seq: u64,
+        max_records: usize,
+        compress: bool,
+        delta: bool,
+        include_hits: bool,
+    ) -> Option<(u64, Vec<u8>, usize)> {
+        let floor = self.target_acked(target).max(after_seq);
+        let start = self.records.partition_point(|(s, _, _)| *s <= floor);
+        if start >= self.records.len() {
+            return None;
+        }
+        let end = (start + max_records.max(1)).min(self.records.len());
+        let slice = &self.records[start..end];
+        let up_to = slice.last()?.0;
+        let refs: Vec<&WanRecord> = slice.iter().map(|(_, r, _)| r).collect();
+        let hits: Option<Vec<u32>> = if include_hits {
+            Some(slice.iter().map(|(_, _, h)| *h).collect())
+        } else {
+            None
+        };
+        let (wire, raw) = encode_batch_refs_framed(up_to, &refs, hits.as_deref(), compress, delta);
+        Some((up_to, wire, raw))
     }
 
     /// Advance `target`'s cursor and persist it.
@@ -253,7 +365,7 @@ impl WanQueue {
     /// Count of records not yet confirmed by `target` (zero-alloc).
     pub fn target_lag(&self, target: &str) -> usize {
         let c = self.target_acked(target);
-        let start = self.records.partition_point(|(s, _)| *s <= c);
+        let start = self.records.partition_point(|(s, _, _)| *s <= c);
         self.records.len() - start
     }
 
@@ -283,9 +395,9 @@ impl WanQueue {
         let mut remaining = self.bytes;
         let mut drop_up_to = self.base_seq;
         let mut scratch = Vec::new();
-        for (seq, rec) in &self.records {
+        for (seq, rec, hits) in &self.records {
             scratch.clear();
-            encode_into(&mut scratch, rec);
+            encode_stored_into(&mut scratch, rec, *hits);
             remaining = remaining.saturating_sub(scratch.len() as u64);
             drop_up_to = *seq;
             if remaining < max_bytes {
@@ -326,10 +438,10 @@ impl WanQueue {
             let f = File::create(&tmp_log)?;
             let mut bw = BufWriter::new(f);
             let mut framed = Vec::new();
-            for (seq, rec) in &self.records {
+            for (seq, rec, hits) in &self.records {
                 if *seq > floor {
                     framed.clear();
-                    encode_into(&mut framed, rec);
+                    encode_stored_into(&mut framed, rec, *hits);
                     bw.write_all(&framed)?;
                     hasher.update(&framed);
                     compacted_bytes += framed.len() as u64;
@@ -366,7 +478,7 @@ impl WanQueue {
         // 5) Reopen append handle and update in-memory state only after disk is durable.
         let seg = OpenOptions::new().append(true).open(&log_path)?;
         let before = self.records.len();
-        self.records.retain(|(s, _)| *s > floor);
+        self.records.retain(|(s, _, _)| *s > floor);
         self.base_seq = floor;
         self.bytes = compacted_bytes;
         self.seg = seg;
@@ -387,7 +499,7 @@ impl WanQueue {
     /// Count of records not yet confirmed by every target.
     pub fn len(&self) -> usize {
         let c = self.min_acked();
-        let start = self.records.partition_point(|(s, _)| *s <= c);
+        let start = self.records.partition_point(|(s, _, _)| *s <= c);
         self.records.len() - start
     }
     pub fn is_empty(&self) -> bool {

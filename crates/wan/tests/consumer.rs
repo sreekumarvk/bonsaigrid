@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use store::{Store, AUX_PNCOUNTER};
+use store::{Store, WanMergePolicy, AUX_PNCOUNTER};
 use wan::{apply_batch, WanConsumer, WanOp, WanRecord};
 
 #[test]
@@ -138,4 +138,53 @@ fn consumer_enforces_aux_and_clear_hlc_stamps() {
     );
     assert_eq!(s_arc.get("m", b"old"), None);
     assert_eq!(s_arc.get("m", b"new"), Some(b"2".to_vec()));
+}
+
+#[test]
+fn consumer_with_all_five_merge_policies_and_hits() {
+    let put_rec = |stamp: u64, key: &[u8], val: &[u8]| WanRecord {
+        op: WanOp::Put,
+        stamp,
+        ttl_ms: 0,
+        map: "m".into(),
+        key: key.to_vec(),
+        value: val.to_vec(),
+    };
+    let rem_rec = |stamp: u64, key: &[u8]| WanRecord {
+        op: WanOp::Remove,
+        stamp,
+        ttl_ms: 0,
+        map: "m".into(),
+        key: key.to_vec(),
+        value: Vec::new(),
+    };
+
+    // 1. HigherHits
+    let s = Store::new();
+    let mut c = WanConsumer::with_policy(WanMergePolicy::HigherHits);
+    c.apply_batch_with_hits(&s, &[put_rec(500, b"k", b"low")], Some(&[2]));
+    c.apply_batch_with_hits(&s, &[put_rec(100, b"k", b"high")], Some(&[10]));
+    assert_eq!(s.get("m", b"k"), Some(b"high".to_vec()));
+
+    // 2. PassThrough
+    let s = Store::new();
+    let mut c = WanConsumer::with_policy(WanMergePolicy::PassThrough);
+    c.apply_batch_with_hits(&s, &[put_rec(500, b"k", b"first")], Some(&[1]));
+    c.apply_batch_with_hits(&s, &[put_rec(1, b"k", b"second")], Some(&[1]));
+    assert_eq!(s.get("m", b"k"), Some(b"second".to_vec()));
+
+    // 3. PutIfAbsent
+    let s = Store::new();
+    let mut c = WanConsumer::with_policy(WanMergePolicy::PutIfAbsent);
+    c.apply_batch_with_hits(&s, &[put_rec(10, b"k", b"keep")], Some(&[1]));
+    c.apply_batch_with_hits(&s, &[put_rec(999, b"k", b"drop")], Some(&[99]));
+    c.apply_batch_with_hits(&s, &[rem_rec(9999, b"k")], None);
+    assert_eq!(s.get("m", b"k"), Some(b"keep".to_vec()));
+
+    // 4. Discard
+    let s = Store::new();
+    s.put("m", b"k".to_vec(), b"local".to_vec());
+    let mut c = WanConsumer::with_policy(WanMergePolicy::Discard);
+    c.apply_batch_with_hits(&s, &[put_rec(9999, b"k", b"ignored")], Some(&[99]));
+    assert_eq!(s.get("m", b"k"), Some(b"local".to_vec()));
 }

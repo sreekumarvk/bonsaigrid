@@ -916,3 +916,724 @@ fn mc_all_40_ops_golden_requests_and_responses() {
         resp40,
     );
 }
+
+#[test]
+fn replicated_map_all_ops_golden_roundtrip() {
+    use codecs::replicated_map::*;
+    const A_UUID: (i64, i64) = (123_456_789, 987_654_321);
+    const AN_INT: i32 = 25;
+
+    // Put (with TTL)
+    let put_req = message_of_type(REPLICATED_MAP_PUT_REQ);
+    let dec_put = decode_put(&put_req).unwrap();
+    assert_eq!(dec_put.name, A_STRING);
+    assert_eq!(dec_put.key, A_DATA);
+    assert_eq!(dec_put.value, A_DATA);
+    assert_eq!(dec_put.ttl, A_LONG);
+    assert_same_message(
+        encode_put_request(A_STRING, A_DATA, A_DATA, A_LONG),
+        put_req,
+    );
+    assert_same_message(
+        codecs::map::data_response(REPLICATED_MAP_PUT_RESP, Some(A_DATA)),
+        message_of_type(REPLICATED_MAP_PUT_RESP),
+    );
+
+    // PutAll
+    let pa_req = message_of_type(REPLICATED_MAP_PUT_ALL_REQ);
+    let (pa_name, pa_entries) = decode_put_all(&pa_req).unwrap();
+    assert_eq!(pa_name, A_STRING);
+    assert_eq!(pa_entries, vec![(A_DATA.to_vec(), A_DATA.to_vec())]);
+    assert_same_message(encode_put_all_request(A_STRING, &pa_entries), pa_req);
+    assert_same_message(
+        encode_empty_response(REPLICATED_MAP_PUT_ALL_RESP),
+        message_of_type(REPLICATED_MAP_PUT_ALL_RESP),
+    );
+
+    // AddEntryListenerToKeyWithPredicate
+    let req_kp = message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE_REQ);
+    assert_eq!(
+        decode_add_entry_listener_to_key_with_predicate(&req_kp),
+        Some((A_STRING.into(), A_DATA.to_vec(), A_DATA.to_vec(), true))
+    );
+    assert_same_message(
+        encode_add_entry_listener_to_key_with_predicate_request(A_STRING, A_DATA, A_DATA, true),
+        req_kp,
+    );
+    assert_same_message(
+        encode_uuid_response(
+            REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE_RESP,
+            Some(A_UUID),
+        ),
+        message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE_RESP),
+    );
+
+    // AddEntryListenerWithPredicate
+    let req_p = message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE_REQ);
+    assert_eq!(
+        decode_add_entry_listener_with_predicate(&req_p),
+        Some((A_STRING.into(), A_DATA.to_vec(), true))
+    );
+    assert_same_message(
+        encode_add_entry_listener_with_predicate_request(A_STRING, A_DATA, true),
+        req_p,
+    );
+    assert_same_message(
+        encode_uuid_response(
+            REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE_RESP,
+            Some(A_UUID),
+        ),
+        message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE_RESP),
+    );
+
+    // AddEntryListenerToKey
+    let req_k = message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_REQ);
+    assert_eq!(
+        decode_add_entry_listener_to_key(&req_k),
+        Some((A_STRING.into(), A_DATA.to_vec(), true))
+    );
+    assert_same_message(
+        encode_add_entry_listener_to_key_request(A_STRING, A_DATA, true),
+        req_k,
+    );
+    assert_same_message(
+        encode_uuid_response(REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_RESP, Some(A_UUID)),
+        message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_RESP),
+    );
+
+    // AddEntryListener
+    let req_l = message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_REQ);
+    assert_eq!(
+        decode_add_entry_listener(&req_l),
+        Some((A_STRING.into(), true))
+    );
+    assert_same_message(encode_add_entry_listener_request(A_STRING, true), req_l);
+    assert_same_message(
+        encode_uuid_response(REPLICATED_MAP_ADD_ENTRY_LISTENER_RESP, Some(A_UUID)),
+        message_of_type(REPLICATED_MAP_ADD_ENTRY_LISTENER_RESP),
+    );
+
+    // RemoveEntryListener
+    let req_rm = message_of_type(REPLICATED_MAP_REMOVE_ENTRY_LISTENER_REQ);
+    assert_eq!(
+        decode_remove_entry_listener(&req_rm),
+        Some((A_STRING.into(), Some(A_UUID)))
+    );
+    assert_same_message(
+        encode_remove_entry_listener_request(A_STRING, Some(A_UUID)),
+        req_rm,
+    );
+    assert_same_message(
+        encode_bool_response(REPLICATED_MAP_REMOVE_ENTRY_LISTENER_RESP, true),
+        message_of_type(REPLICATED_MAP_REMOVE_ENTRY_LISTENER_RESP),
+    );
+
+    // AddNearCacheEntryListener
+    let req_nc = message_of_type(REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER_REQ);
+    assert_eq!(
+        decode_add_near_cache_entry_listener(&req_nc),
+        Some((A_STRING.into(), true, true))
+    );
+    assert_same_message(
+        encode_add_near_cache_entry_listener_request(A_STRING, true, true),
+        req_nc,
+    );
+    assert_same_message(
+        encode_uuid_response(
+            REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER_RESP,
+            Some(A_UUID),
+        ),
+        message_of_type(REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER_RESP),
+    );
+
+    // Entry events across all 5 listener variants
+    for ev_type in [
+        REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_WITH_PREDICATE_EVENT,
+        REPLICATED_MAP_ADD_ENTRY_LISTENER_WITH_PREDICATE_EVENT,
+        REPLICATED_MAP_ADD_ENTRY_LISTENER_TO_KEY_EVENT,
+        REPLICATED_MAP_ADD_ENTRY_LISTENER_EVENT,
+        REPLICATED_MAP_ADD_NEAR_CACHE_ENTRY_LISTENER_EVENT,
+    ] {
+        let ev_msg = message_of_type(ev_type);
+        let dec = decode_entry_event(&ev_msg).unwrap();
+        assert_eq!(dec.event_type, AN_INT);
+        assert_eq!(dec.uuid, Some(A_UUID));
+        assert_eq!(dec.number_of_affected_entries, AN_INT);
+        assert_eq!(dec.key.as_deref(), Some(A_DATA));
+        assert_eq!(dec.value.as_deref(), Some(A_DATA));
+        assert_eq!(dec.old_value.as_deref(), Some(A_DATA));
+        assert_eq!(dec.merging_value.as_deref(), Some(A_DATA));
+        assert_same_message(
+            encode_entry_event_frames(&EntryEvent {
+                event_msg_type: ev_type,
+                corr: 0,
+                event_type: AN_INT,
+                uuid: Some(A_UUID),
+                number_of_affected_entries: AN_INT,
+                key: Some(A_DATA),
+                value: Some(A_DATA),
+                old_value: Some(A_DATA),
+                merging_value: Some(A_DATA),
+            }),
+            ev_msg,
+        );
+    }
+}
+
+#[test]
+fn cache_all_ops_golden_roundtrip() {
+    use codecs::cache::*;
+    const A_UUID: (i64, i64) = (123_456_789, 987_654_321);
+    const AN_INT: i32 = 25;
+
+    // AddEntryListener + CacheEventData event
+    let req_ael = message_of_type(CACHE_ADD_ENTRY_LISTENER_REQ);
+    assert_eq!(
+        decode_add_entry_listener(&req_ael),
+        Some((A_STRING.into(), true))
+    );
+    assert_same_message(encode_add_entry_listener_request(A_STRING, true), req_ael);
+    assert_same_message(
+        encode_uuid_response(CACHE_ADD_ENTRY_LISTENER_RESP, Some(A_UUID)),
+        message_of_type(CACHE_ADD_ENTRY_LISTENER_RESP),
+    );
+    let ev_ael = message_of_type(CACHE_ADD_ENTRY_LISTENER_EVENT);
+    let (outer_t, comp_id, evs) = decode_cache_entry_event(&ev_ael).unwrap();
+    assert_eq!(outer_t, AN_INT);
+    assert_eq!(comp_id, AN_INT);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].name, A_STRING);
+    assert_eq!(evs[0].key, A_DATA);
+    assert_same_message(
+        encode_cache_entry_event_frames(0, outer_t, comp_id, &evs),
+        ev_ael,
+    );
+
+    // Clear, Destroy, Size
+    let req_clr = message_of_type(CACHE_CLEAR_REQ);
+    assert_eq!(decode_name_only(&req_clr).as_deref(), Some(A_STRING));
+    assert_same_message(encode_name_only_request(CACHE_CLEAR_REQ, A_STRING), req_clr);
+    assert_same_message(
+        encode_empty_response(CACHE_CLEAR_RESP),
+        message_of_type(CACHE_CLEAR_RESP),
+    );
+
+    let req_dst = message_of_type(CACHE_DESTROY_REQ);
+    assert_eq!(decode_name_only(&req_dst).as_deref(), Some(A_STRING));
+    assert_same_message(
+        encode_name_only_request(CACHE_DESTROY_REQ, A_STRING),
+        req_dst,
+    );
+    assert_same_message(
+        encode_empty_response(CACHE_DESTROY_RESP),
+        message_of_type(CACHE_DESTROY_RESP),
+    );
+
+    let req_sz = message_of_type(CACHE_SIZE_REQ);
+    assert_eq!(decode_name_only(&req_sz).as_deref(), Some(A_STRING));
+    assert_same_message(encode_name_only_request(CACHE_SIZE_REQ, A_STRING), req_sz);
+    assert_same_message(
+        encode_int_response(CACHE_SIZE_RESP, AN_INT),
+        message_of_type(CACHE_SIZE_RESP),
+    );
+
+    // RemoveAllKeys, RemoveAll, ContainsKey
+    let req_rak = message_of_type(CACHE_REMOVE_ALL_KEYS_REQ);
+    let (rak_n, rak_ks, rak_cid) = decode_remove_all_keys(&req_rak).unwrap();
+    assert_eq!(rak_n, A_STRING);
+    assert_eq!(rak_ks, vec![A_DATA.to_vec()]);
+    assert_eq!(rak_cid, AN_INT);
+    assert_same_message(
+        encode_remove_all_keys_request(A_STRING, &rak_ks, AN_INT),
+        req_rak,
+    );
+    assert_same_message(
+        encode_empty_response(CACHE_REMOVE_ALL_RESP),
+        message_of_type(CACHE_REMOVE_ALL_RESP),
+    );
+
+    let req_ra = message_of_type(CACHE_REMOVE_ALL_REQ);
+    assert_eq!(decode_remove_all(&req_ra), Some((A_STRING.into(), AN_INT)));
+    assert_same_message(encode_remove_all_request(A_STRING, AN_INT), req_ra);
+    assert_same_message(
+        encode_empty_response(CACHE_REMOVE_ALL_KEYS_RESP),
+        message_of_type(CACHE_REMOVE_ALL_KEYS_RESP),
+    );
+
+    let req_ck = message_of_type(CACHE_CONTAINS_KEY_REQ);
+    assert_eq!(
+        decode_contains_key(&req_ck),
+        Some((A_STRING.into(), A_DATA.to_vec()))
+    );
+    assert_same_message(encode_contains_key_request(A_STRING, A_DATA), req_ck);
+    assert_same_message(
+        encode_bool_response(CACHE_CONTAINS_KEY_RESP, true),
+        message_of_type(CACHE_CONTAINS_KEY_RESP),
+    );
+
+    // CreateConfig & GetConfig (full 55-frame CacheConfigHolder)
+    let req_cc = message_of_type(CACHE_CREATE_CONFIG_REQ);
+    let (create_others, holder) = decode_create_config(&req_cc).unwrap();
+    assert!(create_others);
+    assert_eq!(holder.name, A_STRING);
+    assert_same_message(encode_create_config_request(true, &holder), req_cc);
+    assert_same_message(
+        encode_cache_config_response(CACHE_CREATE_CONFIG_RESP, Some(&holder)),
+        message_of_type(CACHE_CREATE_CONFIG_RESP),
+    );
+
+    let req_gc = message_of_type(CACHE_GET_CONFIG_REQ);
+    assert_eq!(
+        decode_get_config(&req_gc),
+        Some((A_STRING.into(), A_STRING.into()))
+    );
+    assert_same_message(encode_get_config_request(A_STRING, A_STRING), req_gc);
+    assert_same_message(
+        encode_cache_config_response(CACHE_GET_CONFIG_RESP, Some(&holder)),
+        message_of_type(CACHE_GET_CONFIG_RESP),
+    );
+
+    // Get, Put, Remove (verifying fixed 13/13/14-byte initial frames!)
+    let req_get = message_of_type(CACHE_GET_REQ);
+    assert_eq!(
+        decode_cache_get_with_expiry(&req_get),
+        Some(CacheGetRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            expiry_policy: Some(A_DATA.to_vec()),
+        })
+    );
+    assert_same_message(
+        encode_cache_get_request(A_STRING, A_DATA, Some(A_DATA)),
+        req_get,
+    );
+    assert_same_message(
+        encode_cache_get_response(Some(A_DATA)),
+        message_of_type(CACHE_GET_RESP),
+    );
+
+    let req_put = message_of_type(CACHE_PUT_REQ);
+    assert_eq!(
+        decode_cache_put_with_expiry(&req_put),
+        Some(CachePutRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            value: A_DATA.to_vec(),
+            get: true,
+            completion_id: AN_INT,
+            expiry_policy: Some(A_DATA.to_vec()),
+        })
+    );
+    assert_same_message(
+        encode_cache_put_request(A_STRING, A_DATA, A_DATA, Some(A_DATA), true, AN_INT),
+        req_put,
+    );
+    assert_same_message(
+        encode_cache_put_response(Some(A_DATA)),
+        message_of_type(CACHE_PUT_RESP),
+    );
+
+    let req_rem = message_of_type(CACHE_REMOVE_REQ);
+    assert_eq!(
+        decode_cache_remove_full(&req_rem),
+        Some(CacheRemoveRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            current_value: Some(A_DATA.to_vec()),
+            completion_id: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_cache_remove_request(A_STRING, A_DATA, Some(A_DATA), AN_INT),
+        req_rem,
+    );
+    assert_same_message(
+        encode_cache_remove_response(true),
+        message_of_type(CACHE_REMOVE_RESP),
+    );
+
+    // GetAll, GetAndRemove, GetAndReplace, PutIfAbsent, Replace, PutAll
+    let req_ga = message_of_type(CACHE_GET_ALL_REQ);
+    assert_eq!(
+        decode_get_all(&req_ga),
+        Some(CacheGetAllRequest {
+            name: A_STRING.into(),
+            keys: vec![A_DATA.to_vec()],
+            expiry_policy: Some(A_DATA.to_vec()),
+        })
+    );
+    assert_same_message(
+        encode_get_all_request(A_STRING, &[A_DATA.to_vec()], Some(A_DATA)),
+        req_ga,
+    );
+    assert_same_message(
+        codecs::map::encode_entry_list_response(
+            CACHE_GET_ALL_RESP,
+            &[(A_DATA.to_vec(), A_DATA.to_vec())],
+        ),
+        message_of_type(CACHE_GET_ALL_RESP),
+    );
+
+    let req_gar = message_of_type(CACHE_GET_AND_REMOVE_REQ);
+    assert_eq!(
+        decode_get_and_remove(&req_gar),
+        Some((A_STRING.into(), A_DATA.to_vec(), AN_INT))
+    );
+    assert_same_message(
+        encode_get_and_remove_request(A_STRING, A_DATA, AN_INT),
+        req_gar,
+    );
+    assert_same_message(
+        encode_nullable_data_response(CACHE_GET_AND_REMOVE_RESP, Some(A_DATA)),
+        message_of_type(CACHE_GET_AND_REMOVE_RESP),
+    );
+
+    let req_garp = message_of_type(CACHE_GET_AND_REPLACE_REQ);
+    assert_eq!(
+        decode_get_and_replace(&req_garp),
+        Some(CacheGetAndReplaceRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            value: A_DATA.to_vec(),
+            expiry_policy: Some(A_DATA.to_vec()),
+            completion_id: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_get_and_replace_request(A_STRING, A_DATA, A_DATA, Some(A_DATA), AN_INT),
+        req_garp,
+    );
+    assert_same_message(
+        encode_nullable_data_response(CACHE_GET_AND_REPLACE_RESP, Some(A_DATA)),
+        message_of_type(CACHE_GET_AND_REPLACE_RESP),
+    );
+
+    let req_pia = message_of_type(CACHE_PUT_IF_ABSENT_REQ);
+    assert_eq!(
+        decode_put_if_absent(&req_pia),
+        Some(CachePutIfAbsentRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            value: A_DATA.to_vec(),
+            expiry_policy: Some(A_DATA.to_vec()),
+            completion_id: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_put_if_absent_request(A_STRING, A_DATA, A_DATA, Some(A_DATA), AN_INT),
+        req_pia,
+    );
+    assert_same_message(
+        encode_bool_response(CACHE_PUT_IF_ABSENT_RESP, true),
+        message_of_type(CACHE_PUT_IF_ABSENT_RESP),
+    );
+
+    let req_rep = message_of_type(CACHE_REPLACE_REQ);
+    assert_eq!(
+        decode_replace(&req_rep),
+        Some(CacheReplaceRequest {
+            name: A_STRING.into(),
+            key: A_DATA.to_vec(),
+            old_value: Some(A_DATA.to_vec()),
+            new_value: A_DATA.to_vec(),
+            expiry_policy: Some(A_DATA.to_vec()),
+            completion_id: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_replace_request(A_STRING, A_DATA, Some(A_DATA), A_DATA, Some(A_DATA), AN_INT),
+        req_rep,
+    );
+    assert_same_message(
+        encode_nullable_data_response(CACHE_REPLACE_RESP, Some(A_DATA)),
+        message_of_type(CACHE_REPLACE_RESP),
+    );
+
+    let req_pa = message_of_type(CACHE_PUT_ALL_REQ);
+    assert_eq!(
+        decode_put_all(&req_pa),
+        Some(CachePutAllRequest {
+            name: A_STRING.into(),
+            entries: vec![(A_DATA.to_vec(), A_DATA.to_vec())],
+            expiry_policy: Some(A_DATA.to_vec()),
+            completion_id: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_put_all_request(
+            A_STRING,
+            &[(A_DATA.to_vec(), A_DATA.to_vec())],
+            Some(A_DATA),
+            AN_INT,
+        ),
+        req_pa,
+    );
+    assert_same_message(
+        encode_empty_response(CACHE_PUT_ALL_RESP),
+        message_of_type(CACHE_PUT_ALL_RESP),
+    );
+
+    // Iterate, IterateEntries, ListenerRegistration, RemoveEntryListener, RemoveInvalidationListener
+    let req_it = message_of_type(CACHE_ITERATE_REQ);
+    assert_eq!(
+        decode_iterate_request(&req_it),
+        Some(CacheIterateRequest {
+            name: A_STRING.into(),
+            pointers: vec![(AN_INT, AN_INT)],
+            batch: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_iterate_request(CACHE_ITERATE_REQ, A_STRING, &[(AN_INT, AN_INT)], AN_INT),
+        req_it,
+    );
+    assert_same_message(
+        encode_iterate_keys_response(&[(AN_INT, AN_INT)], &[A_DATA.to_vec()]),
+        message_of_type(CACHE_ITERATE_RESP),
+    );
+
+    let req_ite = message_of_type(CACHE_ITERATE_ENTRIES_REQ);
+    assert_eq!(
+        decode_iterate_request(&req_ite),
+        Some(CacheIterateRequest {
+            name: A_STRING.into(),
+            pointers: vec![(AN_INT, AN_INT)],
+            batch: AN_INT,
+        })
+    );
+    assert_same_message(
+        encode_iterate_request(
+            CACHE_ITERATE_ENTRIES_REQ,
+            A_STRING,
+            &[(AN_INT, AN_INT)],
+            AN_INT,
+        ),
+        req_ite,
+    );
+    assert_same_message(
+        encode_iterate_entries_response(&[(AN_INT, AN_INT)], &[(A_DATA.to_vec(), A_DATA.to_vec())]),
+        message_of_type(CACHE_ITERATE_ENTRIES_RESP),
+    );
+
+    let req_lr = message_of_type(CACHE_LISTENER_REGISTRATION_REQ);
+    assert_eq!(
+        decode_listener_registration(&req_lr),
+        Some(CacheListenerRegRequest {
+            name: A_STRING.into(),
+            should_register: true,
+            uuid: Some(A_UUID),
+            listener_config: Some(A_DATA.to_vec()),
+        })
+    );
+    assert_same_message(
+        encode_listener_registration_request(A_STRING, true, Some(A_UUID), Some(A_DATA)),
+        req_lr,
+    );
+    assert_same_message(
+        encode_empty_response(CACHE_LISTENER_REGISTRATION_RESP),
+        message_of_type(CACHE_LISTENER_REGISTRATION_RESP),
+    );
+
+    let req_rel = message_of_type(CACHE_REMOVE_ENTRY_LISTENER_REQ);
+    assert_eq!(
+        decode_remove_listener(&req_rel),
+        Some((A_STRING.into(), Some(A_UUID)))
+    );
+    assert_same_message(
+        encode_remove_listener_request(CACHE_REMOVE_ENTRY_LISTENER_REQ, A_STRING, Some(A_UUID)),
+        req_rel,
+    );
+    assert_same_message(
+        encode_bool_response(CACHE_REMOVE_ENTRY_LISTENER_RESP, true),
+        message_of_type(CACHE_REMOVE_ENTRY_LISTENER_RESP),
+    );
+
+    let req_ril = message_of_type(CACHE_REMOVE_INVALIDATION_LISTENER_REQ);
+    assert_eq!(
+        decode_remove_listener(&req_ril),
+        Some((A_STRING.into(), Some(A_UUID)))
+    );
+    assert_same_message(
+        encode_remove_listener_request(
+            CACHE_REMOVE_INVALIDATION_LISTENER_REQ,
+            A_STRING,
+            Some(A_UUID),
+        ),
+        req_ril,
+    );
+    assert_same_message(
+        encode_bool_response(CACHE_REMOVE_INVALIDATION_LISTENER_RESP, true),
+        message_of_type(CACHE_REMOVE_INVALIDATION_LISTENER_RESP),
+    );
+
+    // NearCacheInvalidationListener, event 1252610, FetchNearCacheInvalidationMetadata, SetExpiryPolicy
+    let req_nc = message_of_type(CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER_REQ);
+    assert_eq!(
+        decode_add_near_cache_invalidation_listener(&req_nc),
+        Some((A_STRING.into(), true))
+    );
+    assert_same_message(
+        encode_add_near_cache_invalidation_listener_request(A_STRING, true),
+        req_nc,
+    );
+    assert_same_message(
+        encode_uuid_response(
+            CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER_RESP,
+            Some(A_UUID),
+        ),
+        message_of_type(CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER_RESP),
+    );
+    assert_same_message(
+        encode_near_cache_invalidation_event_frames(
+            0,
+            Some(A_UUID),
+            Some(A_UUID),
+            A_LONG,
+            A_STRING,
+            Some(A_DATA),
+        ),
+        message_of_type(CACHE_ADD_NEAR_CACHE_INVALIDATION_LISTENER_EVENT),
+    );
+
+    let req_fm = message_of_type(CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA_REQ);
+    assert_eq!(
+        decode_fetch_near_cache_metadata(&req_fm),
+        Some(NearCacheMetadataRequest {
+            uuid: Some(A_UUID),
+            names: vec![A_STRING.into()],
+        })
+    );
+    assert_same_message(
+        encode_fetch_near_cache_metadata_request(Some(A_UUID), &[A_STRING.into()]),
+        req_fm,
+    );
+    assert_same_message(
+        encode_fetch_near_cache_metadata_response(
+            &[(A_STRING.into(), vec![(AN_INT, A_LONG)])],
+            &[(AN_INT, Some(A_UUID))],
+        ),
+        message_of_type(CACHE_FETCH_NEAR_CACHE_INVALIDATION_METADATA_RESP),
+    );
+
+    let req_sep = message_of_type(CACHE_SET_EXPIRY_POLICY_REQ);
+    assert_eq!(
+        decode_set_expiry_policy(&req_sep),
+        Some((A_STRING.into(), vec![A_DATA.to_vec()], A_DATA.to_vec()))
+    );
+    assert_same_message(
+        encode_set_expiry_policy_request(A_STRING, &[A_DATA.to_vec()], A_DATA),
+        req_sep,
+    );
+    assert_same_message(
+        encode_bool_response(CACHE_SET_EXPIRY_POLICY_RESP, true),
+        message_of_type(CACHE_SET_EXPIRY_POLICY_RESP),
+    );
+}
+
+#[test]
+fn topic_and_ringbuffer_all_ops_golden_roundtrip() {
+    use codecs::topic_rb::*;
+    const A_UUID: (i64, i64) = (123_456_789, 987_654_321);
+    const AN_INT: i32 = 25;
+
+    // Topic RemoveMessageListener & PublishAll
+    let req_trm = message_of_type(TOPIC_REMOVE_MESSAGE_LISTENER_REQ);
+    assert_eq!(
+        decode_topic_remove_message_listener(&req_trm),
+        Some((A_STRING.into(), Some(A_UUID)))
+    );
+    assert_same_message(
+        encode_topic_remove_message_listener_request(A_STRING, Some(A_UUID)),
+        req_trm,
+    );
+    assert_same_message(
+        codecs::map::bool_response(TOPIC_REMOVE_MESSAGE_LISTENER_RESP, true),
+        message_of_type(TOPIC_REMOVE_MESSAGE_LISTENER_RESP),
+    );
+
+    let req_tpa = message_of_type(TOPIC_PUBLISH_ALL_REQ);
+    assert_eq!(
+        decode_topic_publish_all(&req_tpa),
+        Some((A_STRING.into(), vec![A_DATA.to_vec()]))
+    );
+    assert_same_message(
+        encode_topic_publish_all_request(A_STRING, &[A_DATA.to_vec()]),
+        req_tpa,
+    );
+    assert_same_message(
+        codecs::cache::encode_empty_response(TOPIC_PUBLISH_ALL_RESP),
+        message_of_type(TOPIC_PUBLISH_ALL_RESP),
+    );
+
+    // Ringbuffer RemainingCapacity, Add, ReadOne, AddAll, ReadMany
+    let req_rc = message_of_type(RINGBUFFER_REMAINING_CAPACITY_REQ);
+    assert_eq!(codecs::map::decode_name(&req_rc).as_deref(), Some(A_STRING));
+    assert_same_message(
+        codecs::map::long_response(RINGBUFFER_REMAINING_CAPACITY_RESP, A_LONG),
+        message_of_type(RINGBUFFER_REMAINING_CAPACITY_RESP),
+    );
+
+    let req_rba = message_of_type(RINGBUFFER_ADD_REQ);
+    assert_eq!(
+        decode_rb_add(&req_rba),
+        Some((A_STRING.into(), A_DATA.to_vec(), AN_INT))
+    );
+    assert_same_message(encode_rb_add_request(A_STRING, A_DATA, AN_INT), req_rba);
+    assert_same_message(
+        codecs::map::long_response(RINGBUFFER_ADD_RESP, A_LONG),
+        message_of_type(RINGBUFFER_ADD_RESP),
+    );
+
+    let req_rbo = message_of_type(RINGBUFFER_READ_ONE_REQ);
+    assert_eq!(
+        decode_rb_read_one(&req_rbo),
+        Some((A_STRING.into(), A_LONG))
+    );
+    assert_same_message(encode_rb_read_one_request(A_STRING, A_LONG), req_rbo);
+    assert_same_message(
+        codecs::map::data_response(RINGBUFFER_READ_ONE_RESP, Some(A_DATA)),
+        message_of_type(RINGBUFFER_READ_ONE_RESP),
+    );
+
+    let req_rbaa = message_of_type(RINGBUFFER_ADD_ALL_REQ);
+    assert_eq!(
+        decode_rb_add_all(&req_rbaa),
+        Some((A_STRING.into(), vec![A_DATA.to_vec()], AN_INT))
+    );
+    assert_same_message(
+        encode_rb_add_all_request(A_STRING, &[A_DATA.to_vec()], AN_INT),
+        req_rbaa,
+    );
+    assert_same_message(
+        codecs::map::long_response(RINGBUFFER_ADD_ALL_RESP, A_LONG),
+        message_of_type(RINGBUFFER_ADD_ALL_RESP),
+    );
+
+    let req_rbm = message_of_type(RINGBUFFER_READ_MANY_REQ);
+    let dec_rbm = decode_rb_read_many(&req_rbm).unwrap();
+    assert_eq!(dec_rbm.name, A_STRING);
+    assert_eq!(dec_rbm.start_sequence, A_LONG);
+    assert_eq!(dec_rbm.min_count, AN_INT);
+    assert_eq!(dec_rbm.max_count, AN_INT);
+    assert_eq!(dec_rbm.filter.as_deref(), Some(A_DATA));
+    assert_same_message(
+        encode_rb_read_many_request(A_STRING, A_LONG, AN_INT, AN_INT, Some(A_DATA)),
+        req_rbm,
+    );
+
+    let resp_rbm = message_of_type(RINGBUFFER_READ_MANY_RESP);
+    let dec_resp_rbm = decode_rb_read_many_response(&resp_rbm).unwrap();
+    assert_eq!(dec_resp_rbm.read_count, AN_INT);
+    assert_eq!(dec_resp_rbm.next_seq, A_LONG);
+    assert_eq!(dec_resp_rbm.items, vec![A_DATA.to_vec()]);
+    assert_eq!(dec_resp_rbm.item_seqs, vec![A_LONG]);
+    assert_same_message(
+        encode_rb_read_many_response(
+            dec_resp_rbm.read_count,
+            dec_resp_rbm.next_seq,
+            &dec_resp_rbm.items,
+            &dec_resp_rbm.item_seqs,
+        ),
+        resp_rbm,
+    );
+}

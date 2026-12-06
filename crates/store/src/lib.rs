@@ -30,10 +30,59 @@ pub use hlc::MAX_HLC_DRIFT_MS;
 use aux::Ring;
 use entry::{shard_of, ShardMapConfig};
 use lock::LockState;
-use shard::{Inner, MergeSpec};
+use shard::{Inner, MergeSpec, WanPutSpec};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WanMergePolicy {
+    #[default]
+    LatestUpdate,
+    HigherHits,
+    PassThrough,
+    PutIfAbsent,
+    Discard,
+}
+
+impl WanMergePolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "latest_update" | "latestupdate" | "latest-update" => Some(Self::LatestUpdate),
+            "higher_hits" | "higherhits" | "higher-hits" => Some(Self::HigherHits),
+            "pass_through" | "passthrough" | "pass-through" => Some(Self::PassThrough),
+            "put_if_absent" | "putifabsent" | "put-if-absent" => Some(Self::PutIfAbsent),
+            "discard" => Some(Self::Discard),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LatestUpdate => "latest_update",
+            Self::HigherHits => "higher_hits",
+            Self::PassThrough => "pass_through",
+            Self::PutIfAbsent => "put_if_absent",
+            Self::Discard => "discard",
+        }
+    }
+}
+
+impl std::fmt::Display for WanMergePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WanOpRef<'a> {
+    Put {
+        value: &'a [u8],
+        ttl_ms: u64,
+        hits: u32,
+    },
+    Remove,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GlobalEvictionPolicy {
@@ -95,6 +144,7 @@ enum LimitMode {
 }
 
 pub type EntryWithTtl = (String, Vec<u8>, Vec<u8>, u64, u64);
+pub type EntryWithTtlAndHits = (String, Vec<u8>, Vec<u8>, u64, u64, u32);
 type MultiMapTable = HashMap<String, HashMap<Vec<u8>, Vec<Vec<u8>>>>;
 
 /// Flags governing side effects and conflict resolution on unified write/remove paths.
@@ -206,6 +256,17 @@ pub struct Store {
 /// the persistence thread); the store crate stays persistence-agnostic.
 pub trait WalSink: Send + Sync {
     fn map_put(&self, stamp: u64, ttl_ms: u64, map: &str, key: &[u8], value: &[u8]);
+    fn map_put_with_hits(
+        &self,
+        stamp: u64,
+        ttl_ms: u64,
+        _hits: u32,
+        map: &str,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        self.map_put(stamp, ttl_ms, map, key, value);
+    }
     fn map_remove(&self, stamp: u64, map: &str, key: &[u8]);
     /// Full post-mutation state of one non-map structure (`kind` = one of the
     /// `AUX_*` constants). Replay installs it via [`Store::install_aux`].
@@ -524,12 +585,12 @@ impl Store {
     fn emit_map_put(
         &self,
         flags: WriteFlags,
-        stamp: u64,
-        ttl_ms: u64,
+        meta: (u64, u64, u32),
         map: &str,
         key: &[u8],
         val: &[u8],
     ) {
+        let (stamp, ttl_ms, hits) = meta;
         if flags.run_map_store {
             if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
                 let _ = store.store(key, val);
@@ -545,7 +606,7 @@ impl Store {
         }
         if flags.emit_wan {
             if let Some(s) = self.wan_sink.get() {
-                s.map_put(stamp, ttl_ms, map, key, val);
+                s.map_put_with_hits(stamp, ttl_ms, hits, map, key, val);
             }
         }
     }
@@ -575,12 +636,12 @@ impl Store {
     ) -> Result<(bool, Option<Vec<u8>>), MemoryLimitExceeded> {
         let schemas = self.schemas();
         let s_idx = shard_of(op.map, op.key, self.shards.len());
-        let (applied, old) = {
+        let (applied, old, hits) = {
             let mut inner = self.shards[s_idx].lock().unwrap();
             if op.flags.check_lww_stamp {
                 let b_before = inner.bytes;
                 let ev_before = inner.evictions;
-                let res = inner.put_merge_ttl(
+                let (applied, old) = inner.put_merge_ttl(
                     op.map,
                     op.key,
                     op.val,
@@ -592,7 +653,7 @@ impl Store {
                     schemas,
                 );
                 self.sync_shard_after(&inner, b_before, ev_before);
-                res
+                (applied, old, 1)
             } else {
                 if mode != LimitMode::Bypass {
                     let (has_limit, _, policy) = self.memory_policy();
@@ -614,13 +675,25 @@ impl Store {
                 }
                 let b_before = inner.bytes;
                 let ev_before = inner.evictions;
-                let old = inner.put(op.map, op.key, op.val, op.ttl_ms, op.stamp, schemas);
+                let (old, hits) = inner.put_with_hits(
+                    op.map,
+                    op.key,
+                    op.val,
+                    (op.ttl_ms, op.stamp, None),
+                    schemas,
+                );
                 self.sync_shard_after(&inner, b_before, ev_before);
-                (true, old)
+                (true, old, hits)
             }
         };
         if applied {
-            self.emit_map_put(op.flags, op.stamp, op.ttl_ms, op.map, op.key, op.val);
+            self.emit_map_put(
+                op.flags,
+                (op.stamp, op.ttl_ms, hits),
+                op.map,
+                op.key,
+                op.val,
+            );
         }
         Ok((applied, old))
     }
@@ -681,7 +754,7 @@ impl Store {
         let stamp = self.next_stamp();
         let schemas = self.schemas();
         enum PendingEmit {
-            Put(Vec<u8>, u64),
+            Put(Vec<u8>, u64, u32),
             Remove,
             None,
         }
@@ -715,9 +788,10 @@ impl Store {
                     }
                     let b_before = inner.bytes;
                     let ev_before = inner.evictions;
-                    inner.put(map, key, &val, ttl_ms, stamp, schemas);
+                    let (_, hits) =
+                        inner.put_with_hits(map, key, &val, (ttl_ms, stamp, None), schemas);
                     self.sync_shard_after(&inner, b_before, ev_before);
-                    PendingEmit::Put(val, ttl_ms)
+                    PendingEmit::Put(val, ttl_ms, hits)
                 }
                 McAction::Remove => {
                     let b_before = inner.bytes;
@@ -731,8 +805,8 @@ impl Store {
             (pending, r)
         };
         match pending {
-            PendingEmit::Put(val, ttl_ms) => {
-                self.emit_map_put(flags, stamp, ttl_ms, map, key, &val);
+            PendingEmit::Put(val, ttl_ms, hits) => {
+                self.emit_map_put(flags, (stamp, ttl_ms, hits), map, key, &val);
             }
             PendingEmit::Remove => {
                 self.emit_map_remove(flags, stamp, map, key);
@@ -754,23 +828,114 @@ impl Store {
         ttl_ms: u64,
         stamp: u64,
     ) {
-        self.observe_stamp(stamp);
-        if op_is_put {
-            let _ = self.put_internal(
-                PutOp {
-                    map,
-                    key,
-                    val: value,
-                    ttl_ms,
-                    stamp,
-                    latest_update: true,
-                    flags: WriteFlags::WAN,
-                },
-                LimitMode::Bypass,
-            );
+        let op = if op_is_put {
+            WanOpRef::Put {
+                value,
+                ttl_ms,
+                hits: 1,
+            }
         } else {
-            self.remove_internal(map, key, stamp, WriteFlags::WAN);
+            WanOpRef::Remove
+        };
+        self.apply_wan_with_policy(map, key, stamp, op, WanMergePolicy::LatestUpdate);
+    }
+
+    /// Apply an inbound WAN record under the configured [`WanMergePolicy`],
+    /// WITHOUT re-publishing to `wan_sink` or `map_stores`.
+    pub fn apply_wan_with_policy(
+        &self,
+        map: &str,
+        key: &[u8],
+        stamp: u64,
+        op: WanOpRef<'_>,
+        policy: WanMergePolicy,
+    ) {
+        if policy == WanMergePolicy::Discard {
+            return;
         }
+        self.observe_stamp(stamp);
+        let schemas = self.schemas();
+        match op {
+            WanOpRef::Put {
+                value,
+                ttl_ms,
+                hits,
+            } => {
+                let applied = {
+                    let mut inner = self.shard(map, key).lock().unwrap();
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
+                    let (applied, _) = inner.put_wan_with_policy(
+                        map,
+                        key,
+                        value,
+                        WanPutSpec {
+                            ttl_ms,
+                            stamp,
+                            hits,
+                            policy,
+                        },
+                        schemas,
+                    );
+                    self.sync_shard_after(&inner, b_before, ev_before);
+                    applied
+                };
+                if applied {
+                    self.emit_map_put(WriteFlags::WAN, (stamp, ttl_ms, hits), map, key, value);
+                }
+            }
+            WanOpRef::Remove => {
+                let applied = {
+                    let mut inner = self.shard(map, key).lock().unwrap();
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
+                    let (applied, _) =
+                        inner.remove_wan_with_policy(map, key, stamp, policy, schemas);
+                    self.sync_shard_after(&inner, b_before, ev_before);
+                    applied
+                };
+                if applied {
+                    self.emit_map_remove(WriteFlags::WAN, stamp, map, key);
+                }
+            }
+        }
+    }
+
+    /// Refresh TTL in-place on an existing live entry without cloning or WAL/WAN/MapStore emission.
+    pub fn touch_ttl(&self, map: &str, key: &[u8], ttl_ms: u64) {
+        let _ = self.update_ttl_if_present(map, key, ttl_ms);
+    }
+
+    /// Update TTL in-place on an existing live entry if present and not expired,
+    /// without cloning or emitting WAL/WAN/MapStore records.
+    pub fn update_ttl_if_present(&self, map: &str, key: &[u8], ttl_ms: u64) -> bool {
+        let schemas = self.schemas();
+        let mut inner = self.shard(map, key).lock().unwrap();
+        let b_before = inner.bytes;
+        let ev_before = inner.evictions;
+        let updated = inner.update_ttl_if_present(map, key, ttl_ms, schemas);
+        self.sync_shard_after(&inner, b_before, ev_before);
+        updated
+    }
+
+    /// Insert an entry only if absent and not blocked by a WAL/clear tombstone,
+    /// without re-emitting to WAL, WAN, or `map_stores` (used for startup `loadAll`).
+    pub fn insert_if_absent_not_tombstoned(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+        ttl_ms: u64,
+        stamp: u64,
+    ) -> bool {
+        let schemas = self.schemas();
+        let mut inner = self.shard(map, &key).lock().unwrap();
+        let b_before = inner.bytes;
+        let ev_before = inner.evictions;
+        let inserted =
+            inner.insert_if_absent_not_tombstoned(map, &key, &val, ttl_ms, stamp, schemas);
+        self.sync_shard_after(&inner, b_before, ev_before);
+        inserted
     }
 
     /// Apply an inbound WAN map clear without re-publishing to WAN.
@@ -1088,6 +1253,15 @@ impl Store {
         out
     }
 
+    /// Every live entry across all maps as `(map, key, value, ttl_ms, stamp, hits)`.
+    pub fn all_entries_with_ttl_and_hits(&self) -> Vec<EntryWithTtlAndHits> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            s.lock().unwrap().collect_all_with_ttl_and_hits(&mut out);
+        }
+        out
+    }
+
     pub fn get(&self, map: &str, key: &[u8]) -> Option<Vec<u8>> {
         let schemas = self.schemas();
         let val = {
@@ -1105,11 +1279,35 @@ impl Store {
         if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
             if let Ok(Some(loaded_val)) = store.load(key) {
                 let stamp = self.next_stamp();
-                let mut inner = self.shard(map, key).lock().unwrap();
-                let b_before = inner.bytes;
-                let ev_before = inner.evictions;
-                inner.put(map, key, &loaded_val, 0, stamp, schemas);
-                self.sync_shard_after(&inner, b_before, ev_before);
+                let s_idx = shard_of(map, key, self.shards.len());
+                let mut inner = self.shards[s_idx].lock().unwrap();
+                let can_cache = {
+                    let (has_limit, _, policy) = self.memory_policy();
+                    if has_limit && policy != GlobalEvictionPolicy::None {
+                        let b_before = inner.bytes;
+                        let ev_before = inner.evictions;
+                        let (delta, protected_slot) =
+                            inner.estimate_put_delta(map, key, loaded_val.len(), schemas);
+                        self.sync_shard_after(&inner, b_before, ev_before);
+                        self.ensure_capacity_on_shard(
+                            s_idx,
+                            &mut inner,
+                            delta,
+                            protected_slot,
+                            LimitMode::Enforce,
+                            schemas,
+                        )
+                        .is_ok()
+                    } else {
+                        true
+                    }
+                };
+                if can_cache {
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
+                    inner.put(map, key, &loaded_val, 0, stamp, schemas);
+                    self.sync_shard_after(&inner, b_before, ev_before);
+                }
                 drop(inner);
                 self.hits_total.fetch_add(1, Ordering::Relaxed);
                 return Some(loaded_val);
@@ -1142,11 +1340,35 @@ impl Store {
                 if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
                     if let Ok(Some(loaded_val)) = store.load(key) {
                         let stamp = self.next_stamp();
-                        let mut inner = self.shard(map, key).lock().unwrap();
-                        let b_before = inner.bytes;
-                        let ev_before = inner.evictions;
-                        inner.put(map, key, &loaded_val, 0, stamp, schemas);
-                        self.sync_shard_after(&inner, b_before, ev_before);
+                        let s_idx = shard_of(map, key, self.shards.len());
+                        let mut inner = self.shards[s_idx].lock().unwrap();
+                        let can_cache = {
+                            let (has_limit, _, policy) = self.memory_policy();
+                            if has_limit && policy != GlobalEvictionPolicy::None {
+                                let b_before = inner.bytes;
+                                let ev_before = inner.evictions;
+                                let (delta, protected_slot) =
+                                    inner.estimate_put_delta(map, key, loaded_val.len(), schemas);
+                                self.sync_shard_after(&inner, b_before, ev_before);
+                                self.ensure_capacity_on_shard(
+                                    s_idx,
+                                    &mut inner,
+                                    delta,
+                                    protected_slot,
+                                    LimitMode::Enforce,
+                                    schemas,
+                                )
+                                .is_ok()
+                            } else {
+                                true
+                            }
+                        };
+                        if can_cache {
+                            let b_before = inner.bytes;
+                            let ev_before = inner.evictions;
+                            inner.put(map, key, &loaded_val, 0, stamp, schemas);
+                            self.sync_shard_after(&inner, b_before, ev_before);
+                        }
                         drop(inner);
                         self.hits_total.fetch_add(1, Ordering::Relaxed);
                         return f(Some(&loaded_val));
@@ -1287,8 +1509,8 @@ impl Store {
             self.sync_shard_after(&inner, b_before, ev_before);
             out
         };
-        if let Some((old, ttl_ms)) = res {
-            self.emit_map_put(WriteFlags::LOCAL, stamp, ttl_ms, map, &key, &val);
+        if let Some((old, ttl_ms, hits)) = res {
+            self.emit_map_put(WriteFlags::LOCAL, (stamp, ttl_ms, hits), map, &key, &val);
             Ok(Some(old))
         } else {
             Ok(None)

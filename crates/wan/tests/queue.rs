@@ -1,6 +1,9 @@
 use std::fs::OpenOptions;
 use std::path::PathBuf;
-use wan::{decode_msg, WanMsg, WanOp, WanQueue, WanRecord};
+use wan::{
+    decode_msg, decode_msg_with_hits, WanEnvelope, WanMsg, WanOp, WanQueue, WanRecord,
+    FLAG_COMPRESSED, FLAG_DELTA, FLAG_HITS,
+};
 
 fn tmp(name: &str) -> PathBuf {
     let mut d = std::env::temp_dir();
@@ -221,5 +224,75 @@ fn crash_during_reclaim_after_previous_full_reclaim_preserves_unacked_records() 
         "unacked record k2 must not be wiped by stale empty base metadata"
     );
     assert_eq!(unacked[0].1.key, b"k2");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn envelope_hits_survive_reopen_framed_encode_and_runtime_target_clear() {
+    let dir = tmp("envelope-runtime");
+    {
+        let mut q = WanQueue::open(&dir).unwrap();
+        assert!(q.add_target("t1:7801"));
+        assert!(!q.add_target("t1:7801"));
+        q.append_envelope(&WanEnvelope {
+            rec: rec(1, "k1"),
+            hits: 9,
+        })
+        .unwrap();
+        q.append_envelope(&WanEnvelope {
+            rec: rec(2, "k2"),
+            hits: 25,
+        })
+        .unwrap();
+    }
+
+    let mut q = WanQueue::open(&dir).unwrap();
+    assert_eq!(q.targets(), vec!["t1:7801".to_string()]);
+    let (up_to, wire, raw) = q
+        .encode_batch_framed_for("t1:7801", 0, 10, true, true, true)
+        .unwrap();
+    assert_eq!(up_to, 2);
+    assert!(raw >= wire.len());
+    assert_ne!(wire[0] & FLAG_DELTA, 0);
+    assert_ne!(wire[0] & FLAG_HITS, 0);
+    let decoded = decode_msg_with_hits(&wire).unwrap();
+    assert_eq!(decoded.hits, Some(vec![9, 25]));
+    if let WanMsg::Batch { records, .. } = decoded.msg {
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].key, b"k1");
+        assert_eq!(records[1].key, b"k2");
+    } else {
+        panic!("expected Batch");
+    }
+
+    // Clear removes all pending records atomically
+    q.clear().unwrap();
+    assert!(q.is_empty());
+    assert_eq!(q.target_lag("t1:7801"), 0);
+
+    // Also verify FLAG_COMPRESSED activates on compressible records
+    for i in 0..30u64 {
+        q.append_envelope(&WanEnvelope {
+            rec: WanRecord {
+                op: WanOp::Put,
+                stamp: 100 + i,
+                ttl_ms: 0,
+                map: "orders".into(),
+                key: format!("k-{i:03}").into_bytes(),
+                value: vec![b'X'; 128],
+            },
+            hits: (i as u32) + 1,
+        })
+        .unwrap();
+    }
+    let (_, cwire, craw) = q
+        .encode_batch_framed_for("t1:7801", 0, 100, true, true, true)
+        .unwrap();
+    assert_ne!(cwire[0] & FLAG_COMPRESSED, 0);
+    assert!(cwire.len() < craw);
+
+    assert!(q.remove_target("t1:7801"));
+    assert!(!q.remove_target("t1:7801"));
+    assert!(q.targets().is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }

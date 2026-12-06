@@ -35,3 +35,22 @@ fn publisher_captures_puts_removes_aux_and_clears() {
 
     assert!(rx.pop().is_none());
 }
+
+#[test]
+fn publisher_with_hits_captures_hit_counts() {
+    let (p, mut rx) = WanPublisher::channel_with_hits(4);
+    p.map_put_with_hits(10, 500, 17, "m", b"k1", b"v1");
+    p.map_put(11, 0, "m", b"k2", b"v2");
+    p.map_remove(12, "m", b"k1");
+
+    let e1 = rx.pop().unwrap();
+    assert_eq!(e1.rec.op, WanOp::Put);
+    assert_eq!(e1.hits, 17);
+    assert_eq!(e1.rec.ttl_ms, 500);
+
+    let e2 = rx.pop().unwrap();
+    assert_eq!(e2.hits, 1);
+
+    let e3 = rx.pop().unwrap();
+    assert_eq!(e3.rec.op, WanOp::Remove);
+}

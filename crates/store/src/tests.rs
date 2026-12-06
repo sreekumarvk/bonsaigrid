@@ -1351,3 +1351,298 @@ fn get_config_sums_across_shards_and_map_entry_counts_and_hit_miss_stats() {
     assert_eq!(stats.hits_total, 2);
     assert_eq!(stats.misses_total, 2);
 }
+
+#[test]
+fn wan_merge_policies_and_hits_transport() {
+    use std::sync::{Arc, Mutex};
+
+    struct HitsRecorder(Mutex<Vec<(u64, u32, Vec<u8>)>>);
+    impl WalSink for HitsRecorder {
+        fn map_put(&self, _stamp: u64, _ttl_ms: u64, _map: &str, _key: &[u8], _value: &[u8]) {}
+        fn map_put_with_hits(
+            &self,
+            stamp: u64,
+            _ttl_ms: u64,
+            hits: u32,
+            _map: &str,
+            key: &[u8],
+            _value: &[u8],
+        ) {
+            self.0.lock().unwrap().push((stamp, hits, key.to_vec()));
+        }
+        fn map_remove(&self, _stamp: u64, _map: &str, _key: &[u8]) {}
+        fn aux_state(&self, _stamp: u64, _kind: u8, _name: &str, _state: &[u8]) {}
+    }
+
+    assert_eq!(
+        WanMergePolicy::parse("latest_update"),
+        Some(WanMergePolicy::LatestUpdate)
+    );
+    assert_eq!(
+        WanMergePolicy::parse("HigherHits"),
+        Some(WanMergePolicy::HigherHits)
+    );
+    assert_eq!(
+        WanMergePolicy::parse("pass-through"),
+        Some(WanMergePolicy::PassThrough)
+    );
+    assert_eq!(
+        WanMergePolicy::parse("PutIfAbsent"),
+        Some(WanMergePolicy::PutIfAbsent)
+    );
+    assert_eq!(
+        WanMergePolicy::parse("DISCARD"),
+        Some(WanMergePolicy::Discard)
+    );
+    assert_eq!(WanMergePolicy::parse("unknown"), None);
+
+    // map_put_with_hits captures incremented hits on overwrites and reads
+    let s = Store::new();
+    let rec = Arc::new(HitsRecorder(Mutex::new(Vec::new())));
+    s.set_wan_sink(rec.clone());
+    s.put("m", b"k1".to_vec(), b"v1".to_vec());
+    let _ = s.get("m", b"k1"); // hits -> 2
+    let _ = s.get("m", b"k1"); // hits -> 3
+    s.put("m", b"k1".to_vec(), b"v2".to_vec()); // overwrite hits -> 4
+    let recorded = rec.0.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].1, 1);
+    assert_eq!(recorded[1].1, 4);
+
+    // HigherHits: preserves remote hits and breaks ties by HLC stamp
+    let sh = Store::new();
+    sh.apply_wan_with_policy(
+        "m",
+        b"k",
+        100,
+        WanOpRef::Put {
+            value: b"five",
+            ttl_ms: 0,
+            hits: 5,
+        },
+        WanMergePolicy::HigherHits,
+    );
+    // Lower hits with higher stamp loses
+    sh.apply_wan_with_policy(
+        "m",
+        b"k",
+        999,
+        WanOpRef::Put {
+            value: b"three",
+            ttl_ms: 0,
+            hits: 3,
+        },
+        WanMergePolicy::HigherHits,
+    );
+    assert_eq!(sh.get("m", b"k"), Some(b"five".to_vec()));
+    // Equal hits: note get() above bumped hits to 6! So hits=6 with higher stamp wins.
+    sh.apply_wan_with_policy(
+        "m",
+        b"k",
+        2000,
+        WanOpRef::Put {
+            value: b"six-newer",
+            ttl_ms: 0,
+            hits: 6,
+        },
+        WanMergePolicy::HigherHits,
+    );
+    assert_eq!(sh.get("m", b"k"), Some(b"six-newer".to_vec()));
+    // Higher hits with lower stamp wins and preserves remote_hits (10)
+    sh.apply_wan_with_policy(
+        "m",
+        b"k",
+        50,
+        WanOpRef::Put {
+            value: b"ten",
+            ttl_ms: 0,
+            hits: 10,
+        },
+        WanMergePolicy::HigherHits,
+    );
+    assert_eq!(sh.get("m", b"k"), Some(b"ten".to_vec()));
+    let entries = sh.all_entries_with_ttl_and_hits();
+    assert_eq!(entries[0].5, 11); // 10 preserved + 1 from get()
+                                  // Remove under HigherHits uses HLC tombstone check
+    sh.apply_wan_with_policy("m", b"k", 10, WanOpRef::Remove, WanMergePolicy::HigherHits);
+    assert_eq!(sh.get("m", b"k"), Some(b"ten".to_vec()));
+    sh.apply_wan_with_policy(
+        "m",
+        b"k",
+        5000,
+        WanOpRef::Remove,
+        WanMergePolicy::HigherHits,
+    );
+    assert_eq!(sh.get("m", b"k"), None);
+
+    // PassThrough: unconditionally overwrites/removes regardless of stamp
+    let sp = Store::new();
+    sp.apply_wan_with_policy(
+        "m",
+        b"k",
+        1000,
+        WanOpRef::Put {
+            value: b"new",
+            ttl_ms: 0,
+            hits: 1,
+        },
+        WanMergePolicy::PassThrough,
+    );
+    sp.apply_wan_with_policy(
+        "m",
+        b"k",
+        1,
+        WanOpRef::Put {
+            value: b"old-stamp-wins",
+            ttl_ms: 0,
+            hits: 1,
+        },
+        WanMergePolicy::PassThrough,
+    );
+    assert_eq!(sp.get("m", b"k"), Some(b"old-stamp-wins".to_vec()));
+    sp.apply_wan_with_policy("m", b"k", 1, WanOpRef::Remove, WanMergePolicy::PassThrough);
+    assert_eq!(sp.get("m", b"k"), None);
+
+    // PutIfAbsent: preserves existing entry; ignores Remove on live entry
+    let sa = Store::new();
+    sa.apply_wan_with_policy(
+        "m",
+        b"k",
+        10,
+        WanOpRef::Put {
+            value: b"first",
+            ttl_ms: 0,
+            hits: 1,
+        },
+        WanMergePolicy::PutIfAbsent,
+    );
+    sa.apply_wan_with_policy(
+        "m",
+        b"k",
+        999,
+        WanOpRef::Put {
+            value: b"second",
+            ttl_ms: 0,
+            hits: 99,
+        },
+        WanMergePolicy::PutIfAbsent,
+    );
+    sa.apply_wan_with_policy(
+        "m",
+        b"k",
+        9999,
+        WanOpRef::Remove,
+        WanMergePolicy::PutIfAbsent,
+    );
+    assert_eq!(sa.get("m", b"k"), Some(b"first".to_vec()));
+
+    // Discard: leaves store untouched
+    let sd = Store::new();
+    sd.put("m", b"k".to_vec(), b"local".to_vec());
+    sd.apply_wan_with_policy(
+        "m",
+        b"k",
+        9999,
+        WanOpRef::Put {
+            value: b"remote",
+            ttl_ms: 0,
+            hits: 99,
+        },
+        WanMergePolicy::Discard,
+    );
+    sd.apply_wan_with_policy(
+        "m",
+        b"k2",
+        9999,
+        WanOpRef::Put {
+            value: b"remote2",
+            ttl_ms: 0,
+            hits: 1,
+        },
+        WanMergePolicy::Discard,
+    );
+    assert_eq!(sd.get("m", b"k"), Some(b"local".to_vec()));
+    assert_eq!(sd.get("m", b"k2"), None);
+}
+
+#[test]
+fn ttl_helpers_insert_if_absent_and_load_on_miss_limit_enforce() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct WalCount(AtomicUsize);
+    impl WalSink for WalCount {
+        fn map_put(&self, _: u64, _: u64, _: &str, _: &[u8], _: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn map_remove(&self, _: u64, _: &str, _: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn aux_state(&self, _: u64, _: u8, _: &str, _: &[u8]) {}
+    }
+
+    // touch_ttl / update_ttl_if_present do not emit WAL/WAN
+    let s = Store::new();
+    let wal_log = Arc::new(WalCount::default());
+    s.set_wal_sink(wal_log.clone());
+    s.put("m", b"k1".to_vec(), b"v1".to_vec());
+    let wal_before = wal_log.0.load(Ordering::Relaxed);
+    assert!(s.update_ttl_if_present("m", b"k1", 40));
+    assert!(!s.update_ttl_if_present("m", b"missing", 40));
+    s.touch_ttl("m", b"k1", 60);
+    assert_eq!(wal_log.0.load(Ordering::Relaxed), wal_before);
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    assert_eq!(s.get("m", b"k1"), None);
+
+    // insert_if_absent_not_tombstoned skips existing live entries and WAL-recovered tombstones
+    let s2 = Store::new();
+    s2.recover_put("m", b"live", b"wal-val", 0, 10);
+    s2.recover_remove("m", b"deleted", 20);
+    assert!(!s2.insert_if_absent_not_tombstoned(
+        "m",
+        b"live".to_vec(),
+        b"stale-ms".to_vec(),
+        0,
+        30
+    ));
+    assert!(!s2.insert_if_absent_not_tombstoned(
+        "m",
+        b"deleted".to_vec(),
+        b"zombie".to_vec(),
+        0,
+        30
+    ));
+    assert!(s2.insert_if_absent_not_tombstoned("m", b"fresh".to_vec(), b"from-ms".to_vec(), 0, 30));
+    assert_eq!(s2.get("m", b"live"), Some(b"wal-val".to_vec()));
+    assert_eq!(s2.get("m", b"deleted"), None);
+    assert_eq!(s2.get("m", b"fresh"), Some(b"from-ms".to_vec()));
+
+    // load_on_miss enforces LimitMode::Enforce under Reject without exceeding bytes_limit
+    struct DummyMs(HashMap<Vec<u8>, Vec<u8>>);
+    impl crate::mapstore::MapLoader for DummyMs {
+        fn load(&self, key: &[u8]) -> crate::mapstore::Result<Option<Vec<u8>>> {
+            Ok(self.0.get(key).cloned())
+        }
+    }
+    impl crate::mapstore::MapStore for DummyMs {
+        fn store(&self, _k: &[u8], _v: &[u8]) -> crate::mapstore::Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _k: &[u8]) -> crate::mapstore::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut backing = HashMap::new();
+    backing.insert(b"big".to_vec(), vec![7u8; 256]);
+    let sr = Store::with_shards_seed_and_limit(1, 0, Some(64), GlobalEvictionPolicy::Reject);
+    sr.configure_map_store("m", Arc::new(DummyMs(backing)));
+    assert_eq!(sr.get("m", b"big"), Some(vec![7u8; 256]));
+    assert!(sr.memory_stats().bytes_used <= 64);
+    assert_eq!(sr.memory_stats().oom_rejections_total, 1);
+    assert!(sr.get_with("m", b"big", |v| v == Some(&vec![7u8; 256][..])));
+    assert!(sr.memory_stats().bytes_used <= 64);
+    assert_eq!(sr.memory_stats().oom_rejections_total, 2);
+}

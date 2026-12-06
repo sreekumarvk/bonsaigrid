@@ -1,8 +1,9 @@
+use crate::events::RbWaiter;
 use crate::handlers::{
-    empty_response, invalid_arg_response, oom_error_response, uuid_response, ReplicationCtx,
-    PARTITION_COUNT, REGISTRATION_UUID,
+    empty_response, error_response, invalid_arg_response, oom_error_response, uuid_response,
+    ReplicationCtx, PARTITION_COUNT,
 };
-use codecs::map;
+use codecs::{map, topic_rb};
 use member::wire::Msg;
 use protocol::fixed::{try_read_i32_le, try_read_i64_le};
 use protocol::frame::Frame;
@@ -69,11 +70,32 @@ pub(super) fn handle_aux(
             let Some(name) = map::decode_name(req) else {
                 return Some(invalid_arg_response("Invalid TopicListener request"));
             };
-            broker.register_topic(&name, conn_id, corr);
+            let reg_id = broker.register_topic_with_id(&name, conn_id, corr);
             Some(vec![uuid_response(
                 OP_TOPIC_ADD_MESSAGE_LISTENER + 1,
-                REGISTRATION_UUID,
+                reg_id,
             )])
+        }
+        OP_TOPIC_REMOVE_MESSAGE_LISTENER => {
+            let Some((name, reg_id)) = topic_rb::decode_topic_remove_message_listener(req) else {
+                return Some(invalid_arg_response(
+                    "Invalid TopicRemoveMessageListener request",
+                ));
+            };
+            let removed = reg_id.is_some_and(|id| broker.remove_topic_listener(&name, id));
+            Some(vec![map::bool_response(
+                OP_TOPIC_REMOVE_MESSAGE_LISTENER + 1,
+                removed,
+            )])
+        }
+        OP_TOPIC_PUBLISH_ALL => {
+            let Some((name, items)) = topic_rb::decode_topic_publish_all(req) else {
+                return Some(invalid_arg_response("Invalid TopicPublishAll request"));
+            };
+            for item in &items {
+                broker.publish_topic(&name, item);
+            }
+            Some(vec![empty_response(OP_TOPIC_PUBLISH_ALL + 1)])
         }
         // ---- Distributed Set ----
         OP_SET_ADD => {
@@ -341,26 +363,110 @@ pub(super) fn handle_aux(
         }
         // ---- Ringbuffer ----
         OP_RINGBUFFER_ADD => {
-            let Some((n, v)) = map::decode_name_value(req) else {
+            let Some((n, v, overflow_policy)) = topic_rb::decode_rb_add(req) else {
                 return Some(invalid_arg_response("Invalid RingbufferAdd request"));
             };
-            let Ok(seq) = store.try_rb_add(&n, v) else {
-                return Some(vec![oom_error_response(corr)]);
-            };
-            let r = map::long_response(OP_RINGBUFFER_ADD + 1, seq);
-            Some(aux_reply(&n, r, store, rctx))
+            match store.try_rb_add_with_policy(&n, v, overflow_policy) {
+                Ok(Some(seq)) => {
+                    broker.notify_rb_waiters(&n, store);
+                    let r = map::long_response(OP_RINGBUFFER_ADD + 1, seq);
+                    Some(aux_reply(&n, r, store, rctx))
+                }
+                Ok(None) => Some(vec![map::long_response(OP_RINGBUFFER_ADD + 1, -1)]),
+                Err(_) => Some(vec![oom_error_response(corr)]),
+            }
         }
         OP_RINGBUFFER_READ_ONE => {
+            let Some((n, seq)) = topic_rb::decode_rb_read_one(req) else {
+                return Some(invalid_arg_response("Invalid RingbufferReadOne request"));
+            };
+            match store.rb_read_one_checked(&n, seq) {
+                Ok(val) => Some(vec![map::data_response(
+                    OP_RINGBUFFER_READ_ONE + 1,
+                    val.as_deref(),
+                )]),
+                Err(51) => Some(vec![error_response(
+                    51,
+                    "com.hazelcast.ringbuffer.StaleSequenceException",
+                    "Sequence is stale",
+                )]),
+                Err(_) => Some(vec![error_response(
+                    23,
+                    "java.lang.IllegalArgumentException",
+                    "Invalid Ringbuffer sequence",
+                )]),
+            }
+        }
+        OP_RINGBUFFER_REMAINING_CAPACITY => {
             let Some(n) = map::decode_name(req) else {
-                return Some(invalid_arg_response("Invalid RingbufferReadOne name"));
+                return Some(invalid_arg_response(
+                    "Invalid RingbufferRemainingCapacity request",
+                ));
             };
-            let Some(seq) = req.first().and_then(|f| try_read_i64_le(&f.content, 16)) else {
-                return Some(invalid_arg_response("Invalid RingbufferReadOne sequence"));
-            };
-            Some(vec![map::data_response(
-                OP_RINGBUFFER_READ_ONE + 1,
-                store.rb_read_one(&n, seq).as_deref(),
+            Some(vec![map::long_response(
+                OP_RINGBUFFER_REMAINING_CAPACITY + 1,
+                store.rb_remaining_capacity(&n),
             )])
+        }
+        OP_RINGBUFFER_ADD_ALL => {
+            let Some((n, items, overflow_policy)) = topic_rb::decode_rb_add_all(req) else {
+                return Some(invalid_arg_response("Invalid RingbufferAddAll request"));
+            };
+            match store.try_rb_add_all(&n, items, overflow_policy) {
+                Ok(Some(seq)) => {
+                    broker.notify_rb_waiters(&n, store);
+                    let r = map::long_response(OP_RINGBUFFER_ADD_ALL + 1, seq);
+                    Some(aux_reply(&n, r, store, rctx))
+                }
+                Ok(None) => Some(vec![map::long_response(OP_RINGBUFFER_ADD_ALL + 1, -1)]),
+                Err(_) => Some(vec![oom_error_response(corr)]),
+            }
+        }
+        OP_RINGBUFFER_READ_MANY => {
+            let Some(r) = topic_rb::decode_rb_read_many(req) else {
+                return Some(invalid_arg_response("Invalid RingbufferReadMany request"));
+            };
+            let mut items = Vec::new();
+            let mut seqs = Vec::new();
+            match store.rb_read_many(
+                &r.name,
+                r.start_sequence,
+                r.min_count,
+                r.max_count,
+                &mut items,
+                &mut seqs,
+            ) {
+                Ok(next_seq) => Some(vec![topic_rb::encode_rb_read_many_response(
+                    items.len() as i32,
+                    next_seq,
+                    &items,
+                    &seqs,
+                )]),
+                Err(51) => Some(vec![error_response(
+                    51,
+                    "com.hazelcast.ringbuffer.StaleSequenceException",
+                    "Sequence is stale",
+                )]),
+                Err(23) => Some(vec![error_response(
+                    23,
+                    "java.lang.IllegalArgumentException",
+                    "Invalid RingbufferReadMany arguments",
+                )]),
+                Err(_) => {
+                    broker.register_rb_waiter(
+                        &r.name,
+                        RbWaiter {
+                            conn_id,
+                            corr,
+                            start_sequence: r.start_sequence,
+                            min_count: r.min_count,
+                            max_count: r.max_count,
+                        },
+                        store,
+                    );
+                    Some(vec![])
+                }
+            }
         }
         OP_RINGBUFFER_SIZE => {
             let Some(n) = map::decode_name(req) else {

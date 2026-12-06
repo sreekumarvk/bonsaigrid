@@ -445,20 +445,31 @@ impl Store {
 
     // ---- Ringbuffer ----
     pub fn rb_add(&self, name: &str, v: Vec<u8>) -> i64 {
-        self.rb_add_checked(name, v, true)
+        self.rb_add_checked(name, v, true, false)
             .expect("evict-only rb_add cannot reject")
+            .expect("overwrite rb_add cannot return None")
     }
     pub fn try_rb_add(&self, name: &str, v: Vec<u8>) -> Result<i64, MemoryLimitExceeded> {
-        self.rb_add_checked(name, v, false)
+        self.rb_add_checked(name, v, false, false)
+            .map(|opt| opt.expect("overwrite try_rb_add cannot return None"))
     }
     fn rb_add_checked(
         &self,
         name: &str,
         v: Vec<u8>,
         bypass_reject: bool,
-    ) -> Result<i64, MemoryLimitExceeded> {
+        fail_on_full: bool,
+    ) -> Result<Option<i64>, MemoryLimitExceeded> {
         let (has_limit, limit, policy) = self.memory_policy();
         let mut g = self.ringbuffers.lock().unwrap();
+        let is_full = |g: &HashMap<String, Ring>| -> bool {
+            fail_on_full
+                && g.get(name)
+                    .is_some_and(|r| r.cap > 0 && r.items.len() as i64 >= r.cap)
+        };
+        if is_full(&g) {
+            return Ok(None);
+        }
         let calc_delta = |g: &HashMap<String, Ring>| -> isize {
             match g.get(name) {
                 None => (rb_entry_overhead(name) + vec_item_bytes(&v)) as isize,
@@ -484,6 +495,9 @@ impl Store {
                     drop(g);
                     self.evict_shards_when_unlocked(delta as u64);
                     g = self.ringbuffers.lock().unwrap();
+                    if is_full(&g) {
+                        return Ok(None);
+                    }
                     let delta2 = calc_delta(&g);
                     if !bypass_reject
                         && delta2 > 0
@@ -516,7 +530,7 @@ impl Store {
         self.apply_bytes_delta(added as isize - removed as isize);
         drop(g);
         self.emit_aux(AUX_RINGBUFFER, name);
-        Ok(tail)
+        Ok(Some(tail))
     }
     pub fn rb_read_one(&self, name: &str, seq: i64) -> Option<Vec<u8>> {
         let g = self.ringbuffers.lock().unwrap();
@@ -556,6 +570,203 @@ impl Store {
             .unwrap()
             .get(name)
             .map_or(0, |r| r.head)
+    }
+    pub fn rb_remaining_capacity(&self, name: &str) -> i64 {
+        self.ringbuffers
+            .lock()
+            .unwrap()
+            .get(name)
+            .map_or(10_000, |r| (r.cap - r.items.len() as i64).max(0))
+    }
+    pub fn rb_set_capacity(&self, name: &str, cap: i64) {
+        let cap = cap.max(1);
+        let mut g = self.ringbuffers.lock().unwrap();
+        let is_new = !g.contains_key(name);
+        let r = g.entry(name.to_string()).or_insert_with(|| Ring {
+            items: VecDeque::new(),
+            head: 0,
+            tail: -1,
+            cap,
+        });
+        r.cap = cap;
+        let mut removed = 0usize;
+        while r.items.len() as i64 > r.cap {
+            if let Some(old) = r.items.pop_front() {
+                removed += vec_item_bytes(&old);
+            }
+            r.head = r.head.wrapping_add(1);
+        }
+        let delta = (if is_new { rb_entry_overhead(name) } else { 0 }) as isize - removed as isize;
+        self.apply_bytes_delta(delta);
+        drop(g);
+        self.emit_aux(AUX_RINGBUFFER, name);
+    }
+    pub fn try_rb_add_with_policy(
+        &self,
+        name: &str,
+        v: Vec<u8>,
+        overflow_policy: i32,
+    ) -> Result<Option<i64>, MemoryLimitExceeded> {
+        self.rb_add_checked(name, v, false, overflow_policy == 1)
+    }
+    pub fn try_rb_add_all(
+        &self,
+        name: &str,
+        items: Vec<Vec<u8>>,
+        overflow_policy: i32,
+    ) -> Result<Option<i64>, MemoryLimitExceeded> {
+        if items.is_empty() {
+            return Ok(Some(self.rb_tail(name)));
+        }
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.ringbuffers.lock().unwrap();
+        let check_fail = |g: &HashMap<String, Ring>| -> bool {
+            if overflow_policy != 1 {
+                return false;
+            }
+            let (cur_len, cap) = g
+                .get(name)
+                .map_or((0i64, 10_000i64), |r| (r.items.len() as i64, r.cap));
+            cap > 0 && cur_len.saturating_add(items.len() as i64) > cap
+        };
+        if check_fail(&g) {
+            return Ok(None);
+        }
+        let calc_delta = |g: &HashMap<String, Ring>| -> isize {
+            let (overhead, cap, cur_items) = match g.get(name) {
+                None => (rb_entry_overhead(name), 10_000i64, None),
+                Some(r) => (0usize, r.cap, Some(&r.items)),
+            };
+            let cap_usize = if cap > 0 { cap as usize } else { usize::MAX };
+            let cur_len = cur_items.map_or(0, |q| q.len());
+            let total = cur_len.saturating_add(items.len());
+            let to_evict = total.saturating_sub(cap_usize);
+            let mut evicted_bytes = 0usize;
+            let mut rem_evict = to_evict;
+            if let Some(q) = cur_items {
+                for old in q.iter().take(rem_evict) {
+                    evicted_bytes += vec_item_bytes(old);
+                }
+                rem_evict = rem_evict.saturating_sub(q.len());
+            }
+            let mut added_bytes = overhead;
+            for it in items.iter().skip(rem_evict) {
+                added_bytes += vec_item_bytes(it);
+            }
+            added_bytes as isize - evicted_bytes as isize
+        };
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let delta = calc_delta(&g);
+            if delta > 0 && self.bytes_used_raw().saturating_add(delta as u64) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    self.record_oom_rejection();
+                    return Err(MemoryLimitExceeded);
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(delta as u64);
+                    g = self.ringbuffers.lock().unwrap();
+                    if check_fail(&g) {
+                        return Ok(None);
+                    }
+                    let delta2 = calc_delta(&g);
+                    if delta2 > 0 && self.bytes_used_raw().saturating_add(delta2 as u64) > limit {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(name);
+        let r = g.entry(name.to_string()).or_insert_with(|| Ring {
+            items: VecDeque::new(),
+            head: 0,
+            tail: -1,
+            cap: 10_000,
+        });
+        let mut added = if is_new { rb_entry_overhead(name) } else { 0 };
+        let mut removed = 0usize;
+        for v in items {
+            added += vec_item_bytes(&v);
+            r.tail = r.tail.wrapping_add(1);
+            r.items.push_back(v);
+            if r.cap > 0 && r.items.len() as i64 > r.cap {
+                if let Some(old) = r.items.pop_front() {
+                    removed += vec_item_bytes(&old);
+                }
+                r.head = r.head.wrapping_add(1);
+            }
+        }
+        let tail = r.tail;
+        self.apply_bytes_delta(added as isize - removed as isize);
+        drop(g);
+        self.emit_aux(AUX_RINGBUFFER, name);
+        Ok(Some(tail))
+    }
+    pub fn rb_read_one_checked(&self, name: &str, seq: i64) -> Result<Option<Vec<u8>>, i32> {
+        if seq < 0 {
+            return Err(23); // IllegalArgumentException
+        }
+        let g = self.ringbuffers.lock().unwrap();
+        let (head, tail, items) = match g.get(name) {
+            Some(r) => (r.head, r.tail, Some(&r.items)),
+            None => (0, -1, None),
+        };
+        if seq < head {
+            return Err(51); // StaleSequenceException
+        }
+        if seq > tail + 1 {
+            return Err(23); // IllegalArgumentException
+        }
+        if seq == tail + 1 {
+            return Ok(None);
+        }
+        let Some(idx) = seq.checked_sub(head).and_then(|d| usize::try_from(d).ok()) else {
+            return Err(23);
+        };
+        Ok(items.and_then(|q| q.get(idx).cloned()))
+    }
+    pub fn rb_read_many(
+        &self,
+        name: &str,
+        start_seq: i64,
+        min_count: i32,
+        max_count: i32,
+        items_out: &mut Vec<Vec<u8>>,
+        seqs_out: &mut Vec<i64>,
+    ) -> Result<i64, i32> {
+        if start_seq < 0 || min_count < 0 || max_count < min_count || max_count > 1000 {
+            return Err(23);
+        }
+        let g = self.ringbuffers.lock().unwrap();
+        let (head, tail, items) = match g.get(name) {
+            Some(r) => (r.head, r.tail, Some(&r.items)),
+            None => (0, -1, None),
+        };
+        if start_seq < head {
+            return Err(51);
+        }
+        if start_seq > tail + 1 {
+            return Err(23);
+        }
+        let available = (tail - start_seq + 1).max(0);
+        if available < min_count as i64 {
+            return Err(0); // Not ready yet -> caller parks waiter
+        }
+        let take = available.min(max_count as i64) as usize;
+        items_out.reserve(take);
+        seqs_out.reserve(take);
+        let mut count = 0usize;
+        if let Some(q) = items {
+            let start_idx = (start_seq - head) as usize;
+            for offset in 0..take {
+                if let Some(val) = q.get(start_idx + offset) {
+                    items_out.push(val.clone());
+                    seqs_out.push(start_seq + offset as i64);
+                    count += 1;
+                }
+            }
+        }
+        Ok(start_seq + count as i64)
     }
 
     // ---- PNCounter (single-node: a plain counter + a logical clock) ----

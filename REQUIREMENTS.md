@@ -94,32 +94,43 @@ for the full 16-crate map (including `crates/cli`).
   K8s headless-service discovery, legacy `BONSAI_MEMBERS`/`BONSAI_MEMBER_INDEX`, and
   `BONSAI_CORES=N` per-core TPC reactors), graceful `SIGTERM`/`SIGINT` shutdown
   (`/hazelcast/health/ready` `503`, `InflightGuard` request drain, `Msg::Leave` clean
-  departure, WAL/snapshot flush, WAN batch drain), Hazelcast Open Client Protocol 2.10
-  (TCP + TPC + kTLS/userspace TLS, incl. all 40 `MC*` Management Center ops), Memcached
-  ASCII, RESP2, REST health + expanded `/metrics` + `POST /cluster/promote` + built-in
-  `/ui` dashboard (`/ui`, `/ui/api/status`, `/ui/api/sql`), global store memory cap &
-  eviction (`--max-memory`, `--eviction-policy`), structured `text`/`json` logger
+  departure, WAL/snapshot flush, `MapStore` write-behind flush, SQL job shutdown, WAN
+  batch drain), Hazelcast Open Client Protocol 2.10 (TCP + TPC + kTLS/userspace TLS,
+  incl. all 40 `MC*` Management Center ops), Memcached ASCII, RESP2, REST health +
+  expanded `/metrics` (incl. `bonsaigrid_wan_bytes_raw` / `bonsaigrid_wan_bytes_compressed`) +
+  `POST /cluster/promote` + auth-gated `/wan/*` runtime topology/sync endpoints +
+  built-in `/ui` dashboard (`/ui`, `/ui/api/status`, `/ui/api/sql`), global store memory
+  cap & eviction (`--max-memory`, `--eviction-policy`), structured `text`/`json` logger
   (`--log-format`, `--log-level`), `Store` (IMap, MultiMap, Queue, List, Set,
-  Ringbuffer, PNCounter, Topic, FlakeId, HyperLogLog, Locks, Cache, ReplicatedMap),
-  Transactions (`TransactionService`), SQL (`SELECT` incl. `OR`/`DISTINCT`/aggregates/
-  distributed hash-shuffle joins/windowing/continuous streaming, `INSERT`,
-  `CREATE MAPPING`, `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
+  Ringbuffer/`ReliableTopic`, PNCounter, Topic, FlakeId, HyperLogLog, Locks,
+  `JCache`/`ICache`, `ReplicatedMap`), statically wired per-map `MapStore`/`MapLoader`
+  (`[map_stores.<name>]` / `--map-store` / `BONSAI_MAP_STORES`: `filesystem` JSONL and
+  `postgres` with `write-through`, batched coalescing `write-behind`, `load-on-miss`, and
+  startup `loadAll` while preserving 0-alloc `MapGet`), Transactions (`TransactionService`),
+  SQL (`SELECT` incl. `OR`/`DISTINCT`/aggregates/distributed hash-shuffle joins/windowing/
+  continuous streaming, `INSERT`, `CREATE MAPPING ... TYPE IMap|Kafka|File|Socket|Jdbc|Cdc`,
+  `CREATE JOB`, `DROP JOB [IF EXISTS]`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
   `InstallSnapshot`, `has_read_lease()`, 6 primitives + CP sessions), Persistence
-  (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_PORT=7801`,
-  `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`), Jet (`JetService` DAG
-  execution), and operator tooling/packaging (`crates/cli` `bonsai-cli`, `Dockerfile`,
+  (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_ENABLED`,
+  `BONSAI_WAN_PORT=7801`, `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`,
+  `BONSAI_WAN_MERGE_POLICY`, `BONSAI_WAN_INITIAL_SYNC`, `BONSAI_WAN_COMPRESSION`,
+  `BONSAI_WAN_DELTA`), Jet (`JetService` DAG execution), and operator tooling/packaging
+  (`crates/cli` `bonsai-cli` incl. `wan` subcommands & `--admin-token`, `Dockerfile`,
   `docker-compose.yml` + `observability` Prometheus/Grafana profile, `deploy/k8s/`,
   `.github/workflows/release.yml`).
-- **Connector / library scope:** `jdbc` (Postgres query loader), `cdc` (Postgres logical
-  replication), `kafka` (`rskafka` connector), `jet::connectors` (`FileSource`,
-  `SocketSource`, `SocketSink`), `jni` (`crates/jni` + `java/com/bonsaigrid/BonsaiGrid.java`
+- **Live SQL connector pipelines:** `FileSource`/`FileSink`, `SocketSource`/`SocketSink`,
+  `JdbcSource` (Postgres query loader, one-shot or periodic `poll_ms`), `CdcSource`
+  (Postgres logical replication), `KafkaSource`/`KafkaSink` (`rskafka`), and `Imap`
+  mappings wired into `CREATE MAPPING` / `CREATE JOB` / `DROP JOB`
+  (`crates/server/src/jobs.rs`); `jni` (`crates/jni` + `java/com/bonsaigrid/BonsaiGrid.java`
   embedded server wrapper).
 - **Partial / non-JVM boundaries:** `IExecutorService` (`ExecutorService`) records
   submitted callables and returns null (cannot run serialized Java bytecode);
   `EntryProcessor` (`entry_processor.rs`) exposes a native Rust `EntryProcessor` trait
   wired through `store.execute_on_key`, rejecting arbitrary Java `Serializable`
-  processors; `store::MapStore` is a library trait seam in `crates/store` (unit-tested,
-  no dynamic external plugin loader in the server binary).
+  processors; `store::MapStore` / `MapLoader` is statically wired in `crates/server` with
+  built-in `FilesystemMapStore` and `PostgresMapStore` backends (no dynamic `.so` external
+  plugin loader).
 
 **Solid platform capabilities:**
 
@@ -133,9 +144,10 @@ for the full 16-crate map (including `crates/cli`).
 - **Fast data store** — sync K-backup replication, strict-majority quorum, owner-only
   reads, HLC time-ordered merge (deterministic-simulation verified in
   `crates/server/src/sim.rs`).
-- **Data structures** — IMap, MultiMap, Queue, List, Set, Ringbuffer, PNCounter, Topic,
-  Flake-ID, locks, CardinalityEstimator (HyperLogLog); entry listeners, transactions,
-  entry processors.
+- **Data structures** — IMap, `ReplicatedMap`, `JCache`/`ICache`, MultiMap, Queue,
+  List, Set, Ringbuffer/`ReliableTopic`, PNCounter, Topic, Flake-ID, locks,
+  CardinalityEstimator (HyperLogLog); entry listeners, near-cache invalidation,
+  transactions, entry processors.
 
 ---
 
@@ -150,9 +162,10 @@ Hazelcast "Unified Real-Time Platform" diagram.
 | 1 | **Security** (TLS/mTLS, authN, RBAC) | ✅ shipped (LDAP/JAAS backend remains) | M–L |
 | 2 | **CP Subsystem** (Raft) | ✅ shipped (6 primitives + sessions + InstallSnapshot + named subsets) | XL |
 | 3 | **Persistence / durable log** | ✅ shipped (async + sync deferred-ack) | L |
-| 4 | **Geo-replication / WAN** | ✅ shipped (active-active, IMap + structures) | L–XL |
-| 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + joins + TUMBLE/HOP/SESSION + continuous SQL) | L |
+| 4 | **Geo-replication / WAN** | ✅ shipped (active-active, bootstrap sync, LZ77+RLE/delta, dynamic topology, 5 merge policies) | L–XL |
+| 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + joins + TUMBLE/HOP/SESSION + continuous SQL + live File/Socket/Jdbc/Cdc connectors + `DROP JOB`) | L |
 | 6 | **Observability, Memory Guardrails & Management Center (`MC*`)** | ✅ shipped (`--max-memory`, structured logging, rich `/metrics`, Grafana, `/ui`, all 40 `MC*` ops) | M–L |
+| 7 | **Data-Structure Tail Parity & Server-Wired `MapStore`** | ✅ shipped (`ReplicatedMap`, `JCache`/`ICache`, `ReliableTopic`/`Ringbuffer`, `FilesystemMapStore` & `PostgresMapStore`) | L |
 
 ### Gap 1 — Security ✅
 RBAC (resource+action, Hazelcast-parity across all services + SQL table names),
@@ -199,16 +212,31 @@ and backup replication both finish; `MapGet` hot path remains zero-alloc). Cover
 
 ### Gap 4 — Geo-replication / WAN ✅
 Asynchronous **active-active** cross-cluster replication. Capture (`wan_sink` over
-`spsc::mpsc_channel`) + `apply_wan` loop-prevention (lock-free no-op when off — hot
-path preserved), durable outbound **`WanQueue`** (torn-tail safe, framed/crc32/fsync'd,
-**per-target ack cursors**, crash-atomic **reclaim**), HLC/LatestUpdate convergence
-(deterministic two-cluster sim: one-way, active-active, loop-free, outage-replay), live
-per-cluster WAN thread (`BONSAI_WAN_PORT=7801` default, avoiding 7701 member mesh
-collision; pooled outbound connections, bounded `MAX_INBOUND_WAN_CONNS=64`, optional
-**WAN-over-TLS/mTLS** `BONSAI_WAN_TLS` + **shared-token auth** `BONSAI_WAN_TOKEN`), and
-capture for **every structure** via `WanOp::Aux`. **Remaining:** initial full-state
-bootstrap, delta/compression, dynamic topology, more merge policies.
-`crates/wan`, `crates/server/src/wan_thread.rs`.
+`spsc::mpsc_channel`, incl. `hits` via `WanEnvelope` / `map_put_with_hits`) + `apply_wan`
+/ `apply_wan_with_policy` loop-prevention (lock-free no-op when off — hot path preserved),
+durable outbound **`WanQueue`** (torn-tail safe, framed/crc32/fsync'd, **per-target ack
+cursors**, crash-atomic **reclaim**, `op = 5` envelope hits encoding), **initial
+full-state bootstrap sync** (`WanMsg::SyncBatch`/`SyncAck` streaming all maps with TTLs
+and aux structures in `batch`-sized chunks via `initial_sync`, `POST /wan/sync`,
+`bonsai-cli wan sync`, or `OP_MC_WAN_SYNC_MAP`), **runtime dynamic WAN topology**
+(`add`/`remove`/`pause`/`resume`/`clear_queues` without restart via `WanControlHandle`,
+auth-gated HTTP `/wan/status`, `/wan/targets`, `/wan/targets/remove`,
+`/wan/targets/pause`, `/wan/targets/resume`, `/wan/sync`, `bonsai-cli wan` subcommands,
+and `MC*` WAN ops `2102016..=2103040`), **framed LZ77+RLE batch compression + compact
+delta encoding** (`FLAG_COMPRESSED`, `FLAG_DELTA`, `FLAG_HITS`, zip-bomb
+`MAX_WAN_FRAME_BYTES` pre-alloc bounds, `bonsaigrid_wan_bytes_raw` /
+`bonsaigrid_wan_bytes_compressed` Prometheus + `/wan/status` + `/ui/api/status` metrics),
+**5 configurable conflict-merge policies** (`latest_update` HLC default, `higher_hits`,
+`pass_through`, `put_if_absent`, `discard` via `[wan] merge_policy`,
+`BONSAI_WAN_MERGE_POLICY`, `--wan-merge-policy`), live per-cluster WAN thread
+(`BONSAI_WAN_PORT=7801` default, `--wan-enabled` empty-target listener boot, pooled
+outbound connections, bounded `MAX_INBOUND_WAN_CONNS=64`, optional **WAN-over-TLS/mTLS**
+`BONSAI_WAN_TLS` + **shared-token auth** `BONSAI_WAN_TOKEN`), and capture for **every
+structure** via `WanOp::Aux`.
+`crates/wan/src/{compress,wire,record,queue,publisher,consumer}.rs`,
+`crates/store/src/{lib,shard}.rs`, `crates/server/src/{wan_thread,metrics,bootstrap,config,handlers/mc}.rs`,
+`crates/cli/src/{main,client}.rs`, `crates/wan/tests/*`,
+`crates/server/tests/{wan_live,wan_completeness}.rs`.
 
 ### Gap 5 — Streaming / SQL depth ✅
 **Distributed SQL** — two-phase scatter/gather over the member transport (local partials
@@ -224,10 +252,13 @@ windowing** (tumbling/sliding/session with watermark filter and interval coalesc
 **SQL windowing** (`TUMBLE`/`HOP`/`SESSION`), **continuous SQL** (`SELECT STREAM ...` /
 `FROM STREAM(...)` with stateful `SqlQueryId` cursors, live mutation push, `SqlFetch`
 paging, and `SqlClose` teardown), **stateful stream-stream keyed join** (watermark/TTL
-eviction), and **Jet DAG executor** (`crates/jet/src/executor.rs`). **Connectors:**
-Kafka, file, **JDBC/PostgreSQL** (loads a query into an IMap as `HazelcastJsonValue`;
-Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
-**socket** source/sink.
+eviction), and **Jet DAG executor** (`crates/jet/src/executor.rs`). **Live SQL
+connectors & job lifecycle:** `CREATE MAPPING ... TYPE IMap|Kafka|File|Socket|Jdbc|Cdc`,
+`CREATE JOB`, and RBAC-gated `DROP JOB [IF EXISTS]` (`SqlOpKind::DropJob`) executing
+unified source/sink pipelines on dedicated threads with bounded `<= 50ms` stop polling
+and graceful shutdown (`crates/query/src/sql.rs`, `crates/server/src/{jobs,catalog,handlers/sql}.rs`,
+`crates/jet/src/connectors.rs`, `crates/server/src/{jdbc,cdc,kafka}.rs`,
+`crates/server/tests/mapstore_sql.rs`).
 `crates/jet`, `crates/query`, `crates/member`, `crates/server`.
 
 ### Gap 6 — Management Center (`MC*`), Observability & Memory Guardrails ✅
@@ -257,16 +288,48 @@ Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
   zero-dependency `/ui`, `/ui/api/status`, and read-only `/ui/api/sql` gated behind
   `SecurityContext` auth/RBAC (`crates/server/src/ui.rs`).
 
+### Gap 7 — Data-Structure Tail Parity & Server-Wired `MapStore` ✅
+- **`ReplicatedMap` parity:** Full 18-op coverage (`put` with TTL decode, `putAll`,
+  `get`, `remove`, `containsKey`, `containsValue`, `size`, `isEmpty`, `clear`,
+  `keySet`, `values`, `entrySet`, and all 5 entry/near-cache listener ops +
+  `removeEntryListener` emitting native `ReplicatedMap` event frames) isolated in
+  `\u{1}repl:{name}`, with golden-vector verification, RBAC classification, OOM (`72`)
+  enforcement, and WAL/WAN/backup parity (`crates/codecs/src/replicated_map.rs`,
+  `crates/server/src/handlers/cache_rmap.rs`).
+- **`JCache` / `ICache` parity:** Full 26-op coverage (`get`, `put`, `getAndPut`,
+  `remove` incl. CAS `currentValue`, `putIfAbsent`, `replace` 2-arg + CAS, `getAndRemove`,
+  `getAndReplace`, `containsKey`, `getAll`, `putAll`, `removeAll`, `removeAllKeys`,
+  `clear`, `size`, `createConfig`/`getConfig`/`destroy`, `iterate`/`iterateEntries`,
+  `setExpiryPolicy` + `ExpiryPolicy` create/access/update TTLs via `Store::touch_ttl` /
+  `Store::update_ttl_if_present`, entry listeners `1245442`, and 3-frame near-cache
+  invalidation `1252610`/`1252864`) isolated in `\u{1}cache:{name}` with Frame-3
+  named-cache RBAC extraction (`crates/codecs/src/cache.rs`,
+  `crates/server/src/handlers/{cache_rmap,auth}.rs`).
+- **`ReliableTopic`, `Topic` & `Ringbuffer` parity:** `TopicPublishAll`,
+  `TopicRemoveMessageListener`, `RingbufferRemainingCapacity`, `OverflowPolicy::Fail`,
+  `RingbufferAddAll`, `RingbufferReadOne` bounds/stale errors (`51`/`23`), and
+  `RingbufferReadMany` with non-blocking deferred `EventBroker` waiters + stale wrap
+  notification, verified against Hazelcast 2.10 golden fixtures (`crates/codecs/src/topic_rb.rs`,
+  `crates/store/src/aux.rs`, `crates/server/src/{events,handlers/aux}.rs`,
+  `crates/codecs/tests/golden.rs`, `crates/server/tests/r1_data_structures.rs`).
+- **Server-wired `MapStore` / `MapLoader`:** Statically wired `FilesystemMapStore`
+  (durable JSONL with torn-tail recovery and atomic compaction) and `PostgresMapStore`
+  (strict SQL identifier validation and transactional batch writes) wrapped in
+  `WriteBehindMapStore` (`write-through`, off-hot-path batched coalescing
+  `write-behind`, `staged`+`inflight` overlay preventing stale reads/resurrection,
+  `load-on-miss` with `--max-memory` enforcement, eager/lazy startup `loadAll` after WAL
+  recovery, and graceful shutdown flush) configurable via `[map_stores.<name>]`,
+  `--map-store`, and `BONSAI_MAP_STORES` while keeping `MapGet` at 0 heap allocations on
+  cache hits (`crates/server/src/{map_store,config,bootstrap}.rs`,
+  `crates/store/src/{lib,shard}.rs`, `crates/server/tests/{mapstore_sql,zero_alloc,cli_config}.rs`).
+
 ---
 
 ## 5. Next up — prioritized
 
-Ordered by value ÷ effort, and by whether it's buildable + testable here (no external
-infra) vs. needs a live backend.
+Ordered by value ÷ effort, and by whether it needs a live external backend.
 
-**A. Larger / architectural (scope first).** Data-structure tail audit (ReplicatedMap /
-JCache-ICache edge ops / ReliableTopic); server-wired MapStore plugin loading; initial WAN
-full-state bootstrap + delta/compression.
+**A. Larger / architectural (scope first).** *Closed — all items shipped and tracked in §4 (Gaps 4, 5, and 7).*
 
 **B. Needs external infra (Docker-testable, like the JDBC/CDC connectors were).**
 LDAP/JAAS auth backends; live-cluster real Hazelcast-client CP conformance; more

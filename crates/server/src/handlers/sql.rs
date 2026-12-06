@@ -285,9 +285,23 @@ pub(super) fn handle_sql(
                     }
                     Some(rctx.finish_batch(codecs::sql::encode_void_response(), backup_items))
                 }
-                Ok(Statement::CreateJob(job)) => {
-                    crate::jobs::spawn(job);
-                    Some(vec![codecs::sql::encode_void_response()])
+                Ok(Statement::CreateJob(job)) => match crate::jobs::spawn(job) {
+                    Ok(()) => Some(vec![codecs::sql::encode_void_response()]),
+                    Err(err_msg) => Some(vec![error_response(
+                        42,
+                        "com.hazelcast.sql.HazelcastSqlException",
+                        &err_msg,
+                    )]),
+                },
+                Ok(Statement::DropJob { name, if_exists }) => {
+                    match crate::jobs::drop_job(&name, if_exists) {
+                        Ok(()) => Some(vec![codecs::sql::encode_void_response()]),
+                        Err(err_msg) => Some(vec![error_response(
+                            42,
+                            "com.hazelcast.sql.HazelcastSqlException",
+                            &err_msg,
+                        )]),
+                    }
                 }
                 Err(err_msg) => Some(vec![error_response(
                     42,

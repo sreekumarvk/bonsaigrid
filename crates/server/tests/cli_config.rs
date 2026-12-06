@@ -949,3 +949,262 @@ fn subprocess_logs_emit_valid_rfc3339_text_and_single_line_json() {
         );
     }
 }
+
+#[test]
+fn map_store_and_wan_options_toml_env_cli_precedence_and_validation() {
+    use server::config::CliAction;
+    use server::map_store::{InitialLoadMode, MapStoreKind, WriteMode};
+    use std::collections::HashMap;
+    use store::WanMergePolicy;
+
+    let parse_with = |args: &[&str], envs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let mut argv = vec!["bonsaigrid"];
+        argv.extend_from_slice(args);
+        match ServerConfig::parse_cli_from(argv, |k| map.get(k).cloned()).unwrap() {
+            CliAction::Run(cfg) => cfg,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    };
+
+    let dir = std::env::temp_dir().join(format!("bonsai-ms-wan-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("cfg.toml");
+    std::fs::write(
+        &toml_path,
+        r#"
+[wan]
+enabled = true
+merge_policy = "higher_hits"
+initial_sync = true
+compression = false
+delta_encoding = false
+
+[map_stores.orders]
+kind = "filesystem"
+path = "/tmp/toml-orders.jsonl"
+write_delay_ms = 250
+write_batch_size = 32
+write_coalescing = false
+load_on_miss = true
+initial_load_mode = "lazy"
+
+[map_stores.app/users-v1.0]
+kind = "postgres"
+conn_str = "host=127.0.0.1 dbname=bonsai"
+table = "app_users"
+write_mode = "write-behind"
+"#,
+    )
+    .unwrap();
+
+    // 1. TOML parsing + inferred write_mode / write_delay_ms
+    let toml_cfg = ServerConfig::from_toml_file(&toml_path).unwrap();
+    assert!(toml_cfg.wan.enabled);
+    assert_eq!(toml_cfg.wan.merge_policy, WanMergePolicy::HigherHits);
+    assert!(toml_cfg.wan.initial_sync);
+    assert!(!toml_cfg.wan.compression);
+    assert!(!toml_cfg.wan.delta_encoding);
+    assert!(toml_cfg.build_wan_config().unwrap().is_some());
+
+    assert_eq!(toml_cfg.map_stores.len(), 2);
+    let ms_orders = toml_cfg
+        .map_stores
+        .iter()
+        .find(|m| m.map_name == "orders")
+        .unwrap();
+    assert_eq!(ms_orders.kind, MapStoreKind::Filesystem);
+    assert_eq!(ms_orders.write_mode, WriteMode::WriteBehind);
+    assert_eq!(ms_orders.write_delay_ms, 250);
+    assert_eq!(ms_orders.write_batch_size, 32);
+    assert!(!ms_orders.write_coalescing);
+    assert_eq!(ms_orders.initial_load_mode, InitialLoadMode::Lazy);
+
+    let ms_users = toml_cfg
+        .map_stores
+        .iter()
+        .find(|m| m.map_name == "app/users-v1.0")
+        .unwrap();
+    assert_eq!(ms_users.kind, MapStoreKind::Postgres);
+    assert_eq!(ms_users.write_mode, WriteMode::WriteBehind);
+    assert_eq!(ms_users.write_delay_ms, 1000); // default when write_delay_ms omitted
+
+    // 2. Env overrides TOML, CLI overrides Env
+    let env_cfg = parse_with(
+        &["--config", toml_path.to_str().unwrap()],
+        &[
+            ("BONSAI_WAN_ENABLED", "false"),
+            ("BONSAI_WAN_MERGE_POLICY", "put_if_absent"),
+            ("BONSAI_WAN_INITIAL_SYNC", "0"),
+            ("BONSAI_WAN_COMPRESSION", "true"),
+            ("BONSAI_WAN_DELTA", "1"),
+            (
+                "BONSAI_MAP_STORES",
+                "orders:filesystem:/tmp/env-orders.jsonl,write_mode=write-through;sessions:fs:/tmp/env-sess.jsonl,write_delay_ms=150",
+            ),
+        ],
+    );
+    assert!(!env_cfg.wan.enabled);
+    assert_eq!(env_cfg.wan.merge_policy, WanMergePolicy::PutIfAbsent);
+    assert!(!env_cfg.wan.initial_sync);
+    assert!(env_cfg.wan.compression);
+    assert!(env_cfg.wan.delta_encoding);
+    assert_eq!(env_cfg.map_stores.len(), 3);
+    let env_orders = env_cfg
+        .map_stores
+        .iter()
+        .find(|m| m.map_name == "orders")
+        .unwrap();
+    assert_eq!(
+        env_orders.path,
+        Some(PathBuf::from("/tmp/env-orders.jsonl"))
+    );
+    assert_eq!(env_orders.write_mode, WriteMode::WriteThrough);
+
+    let cli_cfg = parse_with(
+        &[
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--wan-enabled",
+            "--wan-merge-policy",
+            "discard",
+            "--wan-initial-sync",
+            "true",
+            "--wan-compression",
+            "false",
+            "--wan-delta",
+            "false",
+            "--map-store",
+            "orders:jsonl:/tmp/cli-orders.jsonl,write_mode=write-behind,write_delay_ms=75",
+            "--map-store",
+            "extra:fs:/tmp/cli-extra.jsonl",
+        ],
+        &[
+            ("BONSAI_WAN_ENABLED", "false"),
+            ("BONSAI_WAN_MERGE_POLICY", "put_if_absent"),
+            (
+                "BONSAI_MAP_STORES",
+                "orders:filesystem:/tmp/env-orders.jsonl",
+            ),
+        ],
+    );
+    assert!(cli_cfg.wan.enabled);
+    assert_eq!(cli_cfg.wan.merge_policy, WanMergePolicy::Discard);
+    assert!(cli_cfg.wan.initial_sync);
+    assert!(!cli_cfg.wan.compression);
+    assert!(!cli_cfg.wan.delta_encoding);
+    assert_eq!(cli_cfg.map_stores.len(), 3);
+    let cli_orders = cli_cfg
+        .map_stores
+        .iter()
+        .find(|m| m.map_name == "orders")
+        .unwrap();
+    assert_eq!(
+        cli_orders.path,
+        Some(PathBuf::from("/tmp/cli-orders.jsonl"))
+    );
+    assert_eq!(cli_orders.write_delay_ms, 75);
+
+    // 3. Invalid TOML/Env/CLI fail fast with exit code 2 before binding ports
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    let bad_empty_name = dir.join("bad_empty_name.toml");
+    std::fs::write(&bad_empty_name, "[map_stores.]\nkind = \"filesystem\"\n").unwrap();
+    let bad_dup_sec = dir.join("bad_dup_sec.toml");
+    std::fs::write(
+        &bad_dup_sec,
+        "[map_stores.a]\nkind = \"filesystem\"\npath = \"/tmp/a\"\n[map_stores.a]\nkind = \"filesystem\"\npath = \"/tmp/b\"\n",
+    )
+    .unwrap();
+    let bad_unknown_key = dir.join("bad_unknown_key.toml");
+    std::fs::write(
+        &bad_unknown_key,
+        "[map_stores.a]\nkind = \"filesystem\"\npath = \"/tmp/a\"\nbogus = 1\n",
+    )
+    .unwrap();
+    let bad_missing_path = dir.join("bad_missing_path.toml");
+    std::fs::write(&bad_missing_path, "[map_stores.a]\nkind = \"filesystem\"\n").unwrap();
+    let bad_missing_conn = dir.join("bad_missing_conn.toml");
+    std::fs::write(&bad_missing_conn, "[map_stores.a]\nkind = \"postgres\"\n").unwrap();
+    let bad_contradict = dir.join("bad_contradict.toml");
+    std::fs::write(
+        &bad_contradict,
+        "[map_stores.a]\nkind = \"filesystem\"\npath = \"/tmp/a\"\nwrite_mode = \"write-through\"\nwrite_delay_ms = 50\n",
+    )
+    .unwrap();
+
+    for (args, envs) in [
+        (
+            vec!["--config".into(), bad_empty_name.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec!["--config".into(), bad_dup_sec.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec!["--config".into(), bad_unknown_key.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec!["--config".into(), bad_missing_path.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec!["--config".into(), bad_missing_conn.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec!["--config".into(), bad_contradict.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--map-store".into(),
+                "orders:filesystem:/tmp/a.jsonl,write_mode=write-behind,write_delay_ms=0".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--wan-merge-policy".into(),
+                "bogus_policy".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_MAP_STORES", "broken_spec")],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_WAN_COMPRESSION", "maybe")],
+        ),
+    ] {
+        let mut cmd = Command::new(BONSAI_BIN);
+        cmd.args(&args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for args={args:?}, got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    drop(occupied);
+    let _ = std::fs::remove_dir_all(&dir);
+}
