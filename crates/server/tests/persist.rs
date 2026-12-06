@@ -290,17 +290,12 @@ fn sync_gate_waits_for_both_fsync_and_replication() {
     let gate = SyncGate::new(2, 99, b"SYNC_REP_OK".to_vec(), b"SYNC_REP_ERR".to_vec());
     assert!(persister.defer_gate(gate.clone()));
 
-    // Wait for persistence thread to complete its party (`fsync` done) — reply
-    // must STILL be withheld until the replication party completes.
+    // Wait for persistence thread to complete its party (`fsync` done and
+    // `gate.complete()` called) — reply must STILL be withheld until the
+    // replication party completes.
     let recovered = Store::new();
-    let fsynced = wait_until(
-        || {
-            let tmp_s = Store::new();
-            persistence::recover(&dir, &tmp_s).is_ok() && tmp_s.get("m", b"k").is_some()
-        },
-        3,
-    );
-    assert!(fsynced, "WAL fsync completed");
+    let fsynced = wait_until(|| gate.remaining() == 1, 3);
+    assert!(fsynced, "WAL fsync completed its SyncGate party");
     assert!(
         broker.drain(99).is_empty(),
         "SyncGate must not deliver before second party completes"

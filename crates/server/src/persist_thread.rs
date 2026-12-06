@@ -74,6 +74,11 @@ impl SyncGate {
         })
     }
 
+    /// Remaining parties that have not yet called [`Self::complete`].
+    pub fn remaining(&self) -> u8 {
+        self.remaining.load(Ordering::Acquire)
+    }
+
     /// Attach an in-flight counter guard released once the final party completes.
     pub fn attach_inflight(&self, counter: &Arc<AtomicUsize>) {
         let mut g = self.inflight.lock().unwrap();
