@@ -1148,6 +1148,9 @@ fn maybe_arm_send(conns: &mut [Option<Conn>], id: usize, pending: &mut VecDeque<
     }
     if c.sendbuf.is_empty() {
         if c.out.is_empty() {
+            if c.close_after_flush {
+                start_close(conns, id, pending);
+            }
             return;
         }
         // Move queued bytes into the stable send buffer; `out` keeps taking
