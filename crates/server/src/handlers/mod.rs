@@ -22,7 +22,7 @@ mod txn_exec;
 pub use auth::{
     authenticate_async_payload, encode_auth_outcome, verify_auth_message, AuthCheck, AuthOutcome,
 };
-pub use mc::http_health;
+pub use mc::{http_health, http_health_with_state};
 
 use crate::events::EventBroker;
 use crate::member_thread::Replicator;
@@ -58,6 +58,9 @@ pub struct Member {
 pub struct Cfg {
     pub members: Vec<Member>,
     pub self_index: usize,
+    /// Optional explicit self member UUID (takes precedence over
+    /// `members[self_index]` during dynamic / placeholder bootstrap).
+    pub self_uuid: Option<(i64, i64)>,
     pub tpc_ports: Vec<i32>,
     /// Cluster name a client must present (the Hazelcast OSS auth gate).
     pub cluster_name: String,
@@ -65,6 +68,8 @@ pub struct Cfg {
     /// present — `security` takes precedence when it requires auth).
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Optional HTTP Bearer admin token (`BONSAI_ADMIN_TOKEN` / `--admin-token`).
+    pub admin_token: Option<String>,
     /// Authentication + authorization context. `open()` = no-auth (anonymous).
     pub security: std::sync::Arc<security::SecurityContext>,
     /// Present only when `BONSAI_PERSISTENCE=sync`: defers mutating replies until
@@ -113,6 +118,18 @@ pub(super) fn frame_at(msg: &[u8], off: usize) -> Option<(&[u8], usize)> {
         return None;
     }
     Some((&msg[hdr_end..end], end))
+}
+
+/// Zero-allocation fast path for `MapGet`. Exposed so multi-core reactors can
+/// execute it before checking any shared cluster view.
+#[inline]
+pub fn try_fast_get(
+    msg: &[u8],
+    store: &Store,
+    principal: &security::Principal,
+    out: &mut Vec<u8>,
+) -> bool {
+    map::try_fast_get(msg, store, principal, out)
 }
 
 /// Feed one complete request message; append framed reply bytes to `out`.

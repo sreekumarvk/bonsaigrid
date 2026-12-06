@@ -1,10 +1,11 @@
 # BonsaiGrid Quick Start
 
-Two quick starts in one place:
+Three quick starts in one place:
 
-- **[Part 1 — Use BonsaiGrid](#part-1--use-bonsaigrid-from-a-java-client)** — start a
-  server and talk to it from an unmodified Hazelcast Java client.
-- **[Part 2 — Benchmark BonsaiGrid](#part-2--benchmark-bonsaigrid)** — run the suites
+- **[Part 1 — Use BonsaiGrid from a Java client](#part-1--use-bonsaigrid-from-a-java-client)** — start a
+  server and talk to it from an unmodified Hazelcast Java client (and `bonsai-cli`).
+- **[Part 2 — Multi-Node Cluster (Docker Compose or Local)](#part-2--multi-node-cluster-docker-compose-or-local)** — spin up a 3-node cluster with `docker compose` or local processes.
+- **[Part 3 — Benchmark BonsaiGrid](#part-3--benchmark-bonsaigrid)** — run the suites
   and get one report page.
 
 For the full reference, see [README.md](README.md).
@@ -36,12 +37,35 @@ maximum performance.
 git clone https://github.com/sreekumarvk/bonsaigrid.git
 cd bonsaigrid
 
-# 2. Compile and run the server in release mode for maximum performance
+# 2. Build and run the `bonsaigrid` server in release mode for maximum performance
 cargo run --release -p server
+# Or load a strict TOML config file:
+# cargo run --release -p server -- --config bonsaigrid.example.toml
 ```
+
+(`cargo build --release -p server` produces both `target/release/bonsaigrid` and the backwards-compatible `target/release/server` binary.)
 
 You should see output indicating the server is listening on `127.0.0.1:5701`. Leave
 this terminal open.
+
+### 2b. Try `bonsai-cli` (optional, no JVM required)
+
+In another terminal, build and use `bonsai-cli` to inspect the server, run map operations, or execute SQL:
+
+```bash
+cargo build --release -p bonsai-cli
+./target/release/bonsai-cli status --addr 127.0.0.1:5701
+./target/release/bonsai-cli set capitals France Paris
+./target/release/bonsai-cli get capitals France
+./target/release/bonsai-cli sql "SELECT * FROM capitals"
+./target/release/bonsai-cli repl
+```
+
+Need PBKDF2 credentials for `BONSAI_SECURITY_CONFIG`? Generate them directly with:
+
+```bash
+./target/release/bonsai-cli hash-password --username alice --admin --password-stdin <<< "s3cr3t"
+```
 
 ### 3. Create the Java application
 
@@ -155,7 +179,62 @@ BonsaiGrid server over the network.
 
 ---
 
-## Part 2 — Benchmark BonsaiGrid
+## Part 2 — Multi-Node Cluster (Docker Compose or Local)
+
+### Option A — 3-node cluster with Docker Compose
+
+`docker-compose.yml` starts a minimal 3-node cluster (`bonsai-1`, `bonsai-2`, `bonsai-3` on host ports `5701`, `5702`, `5703`, with `BONSAI_CORES=2` and `BONSAI_QUORUM=2`):
+
+```bash
+docker compose up -d
+docker compose ps
+./target/release/bonsai-cli status --addr 127.0.0.1:5701
+./target/release/bonsai-cli set demo k1 v1
+./target/release/bonsai-cli get demo k1 --addr 127.0.0.1:5702
+```
+
+To also start Prometheus (`http://localhost:9090`) scraping all three nodes' `/metrics`, enable the opt-in `observability` profile:
+
+```bash
+docker compose --profile observability up -d
+```
+
+Stop the cluster cleanly (`SIGTERM` drains requests, broadcasts `Msg::Leave`, and flushes WAL/snapshots):
+
+```bash
+docker compose down
+```
+
+### Option B — 3-node multi-core cluster on localhost
+
+When running multiple nodes on the **same host** with `--peers` and `--cores > 1`, give each process a **distinct `--tpc-base-port`** so per-core TPC listeners (`tpc_base_port .. tpc_base_port + cores - 1`) do not collide:
+
+```bash
+cargo build --release -p server -p bonsai-cli
+
+./target/release/bonsaigrid \
+  --advertise-host 127.0.0.1 --client-port 5701 --member-port 7701 \
+  --tpc-base-port 12000 --cores 2 --quorum 2 \
+  --peers 127.0.0.1:5701,127.0.0.1:5702,127.0.0.1:5703 &
+
+./target/release/bonsaigrid \
+  --advertise-host 127.0.0.1 --client-port 5702 --member-port 7702 \
+  --tpc-base-port 12100 --cores 2 --quorum 2 \
+  --peers 127.0.0.1:5701,127.0.0.1:5702,127.0.0.1:5703 &
+
+./target/release/bonsaigrid \
+  --advertise-host 127.0.0.1 --client-port 5703 --member-port 7703 \
+  --tpc-base-port 12200 --cores 2 --quorum 2 \
+  --peers 127.0.0.1:5701,127.0.0.1:5702,127.0.0.1:5703 &
+
+./target/release/bonsai-cli status --addr 127.0.0.1:5701
+```
+
+(Legacy `BONSAI_MEMBERS=3 BONSAI_MEMBER_INDEX=0|1|2` also continues to work out of the box.)
+
+---
+
+## Part 3 — Benchmark BonsaiGrid
 
 The two-minute version. For the full reference see the
 [Benchmarks](README.md#benchmarks) section of the README.

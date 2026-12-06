@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bonsaigrid-config
+  labels:
+    app.kubernetes.io/name: bonsaigrid
+data:
+  bonsaigrid.toml: |
+    [server]
+    bind_host = "0.0.0.0"
+    client_port = 5701
+    member_port = 7701
+    tpc_base_port = 12000
+    cores = 2
+    shutdown_drain_ms = 5000
+    shutdown_wan_timeout_ms = 5000
+
+    [cluster]
+    name = "bonsaigrid"
+    members = 3
+    peers = []
+    discover_wait_ms = 5000
+    discover_interval_ms = 2000
+    backups = 1
+    quorum = 2
+    hb_interval_ms = 500
+    hb_timeout_ms = 3000
+    merge_policy = "LatestUpdate"
+
+    [persistence]
+    mode = "async"
+    dir = "/var/lib/bonsaigrid"
+    flush_ms = 10
+    snapshot_mb = 64
+
+    [security]
+    tls_mode = "disabled"
+
+    [wan]
+    port = 7801

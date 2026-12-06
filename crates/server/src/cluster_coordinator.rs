@@ -36,6 +36,10 @@ pub struct Coordinator {
     /// Set on a joining member until the master admits it.
     pending_join: Option<MemberInfo>,
     joined: bool,
+    /// Set once graceful departure begins; suppresses Heartbeat and JoinRequest.
+    leaving: bool,
+    /// Round-robin cursor for JoinRequest target rotation across peers.
+    join_cursor: usize,
 }
 
 impl Coordinator {
@@ -65,6 +69,8 @@ impl Coordinator {
             last_hb_sent: 0,
             pending_join: None,
             joined: true,
+            leaving: false,
+            join_cursor: 0,
         }
     }
 
@@ -76,11 +82,96 @@ impl Coordinator {
         self.cluster.index_of_uuid(self.self_uuid)
     }
 
+    pub fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    pub fn is_joined(&self) -> bool {
+        self.joined
+    }
+
+    pub fn self_is_alive(&self) -> bool {
+        self.cluster
+            .index_of_uuid(self.self_uuid)
+            .is_some_and(|i| self.cluster.alive[i])
+    }
+
+    pub fn self_info(&self) -> Option<MemberInfo> {
+        self.pending_join
+            .clone()
+            .or_else(|| self.self_index().map(|i| self.cluster.members[i].clone()))
+    }
+
     /// Mark this member as a joiner that must request admission from the master.
     pub fn set_pending_join(&mut self, info: MemberInfo) {
         self.pending_join = Some(info);
         self.joined = false;
+        self.join_cursor = 0;
         self.last_seen.clear();
+    }
+
+    /// Rebase an isolated single-node cluster into a joiner targeting newly
+    /// discovered lower-IP seed peers. Resets `cluster.generation = 0` so the
+    /// remote master's `MemberView` (`generation >= 1`) is always accepted.
+    pub fn reset_to_join(&mut self, seed_peers: Vec<MemberInfo>, self_info: MemberInfo) -> bool {
+        if self.leaving || seed_peers.is_empty() {
+            return false;
+        }
+        if self.cluster.live_count() != 1 || (self.cluster.len() > 1 && self.joined) {
+            return false;
+        }
+        let n = seed_peers.len();
+        self.cluster.members = seed_peers;
+        self.cluster.alive = vec![true; n];
+        self.cluster.generation = 0;
+        self.max_peer_gen = 0;
+        self.set_pending_join(self_info);
+        true
+    }
+
+    /// Begin graceful departure: stop emitting heartbeats and join requests
+    /// (preventing in-flight heartbeats from reviving this node) and broadcast
+    /// `Msg::Leave` to all currently alive peers.
+    pub fn initiate_leave(&mut self, outbox: &mut Vec<(usize, Msg)>) -> Vec<usize> {
+        self.leaving = true;
+        self.pending_join = None;
+        let uuid = self.self_uuid;
+        let join_id = self.self_join_id();
+        let peers = self.alive_peer_indices();
+        for &i in &peers {
+            outbox.push((i, Msg::Leave { uuid, join_id }));
+        }
+        peers
+    }
+
+    /// Handle an inbound `Msg::Leave` from `uuid`. If this node is the current
+    /// master (or becomes the successor master because the previous master is
+    /// leaving), immediately tombstone `uuid`, broadcast `Msg::MemberView` to
+    /// remaining alive peers, and return restore-K migrations.
+    pub fn on_leave(&mut self, uuid: (i64, i64), outbox: &mut Vec<(usize, Msg)>) -> Change {
+        if self.leaving || !self.joined || uuid == self.self_uuid {
+            return Change::default();
+        }
+        let Some(idx) = self.cluster.index_of_uuid(uuid) else {
+            return Change::default();
+        };
+        if !self.cluster.alive[idx] {
+            return Change::default();
+        }
+        if self.master_after_removing(&[uuid]) != Some(self.self_uuid) {
+            return Change::default();
+        }
+        let old = self.cluster.clone();
+        let leaving_jid = self.cluster.members[idx].join_id;
+        if !self.cluster.remove_member_by_uuid(uuid) {
+            return Change::default();
+        }
+        self.last_seen.remove(&leaving_jid);
+        self.broadcast_view(outbox);
+        Change {
+            changed: true,
+            migrations: self.outgoing(&old),
+        }
     }
 
     fn self_join_id(&self) -> u64 {
@@ -163,6 +254,9 @@ impl Coordinator {
         generation: u64,
         outbox: &mut Vec<(usize, Msg)>,
     ) -> Change {
+        if self.leaving {
+            return Change::default();
+        }
         self.last_seen.insert(from_join_id, self.tick);
         self.max_peer_gen = self.max_peer_gen.max(generation);
 
@@ -170,21 +264,37 @@ impl Coordinator {
             return Change::default();
         };
         if self.cluster.alive[peer_idx] {
-            if generation < self.cluster.generation && self.is_master() {
-                outbox.push((
-                    peer_idx,
-                    Msg::MemberView {
-                        generation: self.cluster.generation,
-                        members: self.recs(),
-                    },
-                ));
+            if self.is_master() {
+                if generation > self.cluster.generation {
+                    // A peer is at a higher generation (e.g. it started earlier
+                    // and tombstoned us while we were offline). Advance master
+                    // generation above `max_peer_gen` and push our view so it converges.
+                    self.cluster.generation = self.max_peer_gen + 1;
+                    self.cluster.member_list_version += 1;
+                    self.cluster.partition_list_version += 1;
+                    outbox.push((
+                        peer_idx,
+                        Msg::MemberView {
+                            generation: self.cluster.generation,
+                            members: self.recs(),
+                        },
+                    ));
+                } else if generation < self.cluster.generation {
+                    outbox.push((
+                        peer_idx,
+                        Msg::MemberView {
+                            generation: self.cluster.generation,
+                            members: self.recs(),
+                        },
+                    ));
+                }
             }
             return Change::default();
         }
 
         // The sender is marked dead (tombstoned) in our view -> split-brain heal
-        // or restarted peer.
-        if self.is_master() && self.cluster.has_quorum() {
+        // or staggered/restarted peer.
+        if self.is_master() && (self.cluster.has_quorum() || self.self_join_id() < from_join_id) {
             let old = self.cluster.clone();
             let peer_uuid = self.cluster.members[peer_idx].uuid;
             if self
@@ -218,8 +328,8 @@ impl Coordinator {
     /// Master handling a JoinRequest: admit the member, broadcast the new view,
     /// and plan the migrations the join requires.
     pub fn on_join(&mut self, info: MemberInfo, outbox: &mut Vec<(usize, Msg)>) -> Change {
-        if !self.is_master() {
-            return Change::default(); // only the master admits members
+        if self.leaving || !self.is_master() {
+            return Change::default(); // only an active master admits members
         }
         let old = self.cluster.clone();
         let added = self.cluster.add_member(info).is_some();
@@ -232,6 +342,10 @@ impl Coordinator {
                     self.last_seen.insert(m.join_id, self.tick);
                 }
             }
+        } else if self.cluster.generation <= self.max_peer_gen {
+            self.cluster.generation = self.max_peer_gen + 1;
+            self.cluster.member_list_version += 1;
+            self.cluster.partition_list_version += 1;
         }
         // Always (re)broadcast the current view so a joiner recovers a lost view by
         // re-requesting; only an actual admission plans migrations.
@@ -298,7 +412,12 @@ impl Coordinator {
             }
         }
         if let Some(self_idx) = self.cluster.index_of_uuid(self.self_uuid) {
-            if self.cluster.alive[self_idx] {
+            if self.leaving {
+                if !self.cluster.alive[self_idx] {
+                    self.joined = false;
+                }
+                self.pending_join = None;
+            } else if self.cluster.alive[self_idx] {
                 self.joined = true;
                 self.pending_join = None;
             } else {
@@ -306,6 +425,7 @@ impl Coordinator {
                 // ask the master to re-admit us.
                 self.joined = false;
                 self.pending_join = Some(self.cluster.members[self_idx].clone());
+                self.join_cursor = 0;
             }
         }
         Change {
@@ -316,6 +436,10 @@ impl Coordinator {
 
     pub fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> Change {
         self.tick += 1;
+
+        if self.leaving {
+            return Change::default();
+        }
 
         if self.tick - self.last_hb_sent >= self.hb_interval {
             self.last_hb_sent = self.tick;
@@ -332,12 +456,17 @@ impl Coordinator {
                     },
                 ));
             }
-            // A joiner (or recently-exiled member) asks the master to admit it.
+            // A joiner (or recently-exiled member) asks the master to admit it,
+            // rotating across alive peers in case the lowest-join_id peer is unreachable.
             if !self.joined {
-                if let (Some(info), Some(mi)) = (self.pending_join.clone(), self.cluster.master()) {
-                    if self.cluster.members[mi].uuid != self.self_uuid {
+                if let Some(info) = self.pending_join.clone() {
+                    let mut candidates = self.alive_peer_indices();
+                    candidates.sort_by_key(|&i| self.cluster.members[i].join_id);
+                    if !candidates.is_empty() {
+                        let target = candidates[self.join_cursor % candidates.len()];
+                        self.join_cursor = self.join_cursor.wrapping_add(1);
                         outbox.push((
-                            mi,
+                            target,
                             Msg::JoinRequest {
                                 uuid: info.uuid,
                                 host: info.host,
@@ -598,5 +727,336 @@ mod tests {
         assert!(ch2.changed);
         assert_eq!(c2.cluster.live_count(), 3);
         assert!(c2.joined);
+    }
+
+    #[test]
+    fn initiate_leave_stops_heartbeats_and_join_requests_and_broadcasts_leave() {
+        let cluster = Cluster::new(vec![m(0), m(1), m(2)], 1, 2);
+        let mut co = Coordinator::new(cluster, (1, 2), 2, 10);
+        co.set_pending_join(m(1));
+
+        let mut outbox = Vec::new();
+        let peers = co.initiate_leave(&mut outbox);
+        assert_eq!(peers, vec![0, 2]);
+        assert!(co.is_leaving());
+        assert_eq!(outbox.len(), 2);
+        assert!(outbox.iter().all(|(_, msg)| matches!(
+            msg,
+            Msg::Leave {
+                uuid: (1, 2),
+                join_id: 1
+            }
+        )));
+
+        outbox.clear();
+        for _ in 0..20 {
+            let ch = co.on_tick(&mut outbox);
+            assert!(!ch.changed);
+        }
+        assert!(
+            outbox.is_empty(),
+            "leaving node must emit zero Heartbeat or JoinRequest messages"
+        );
+    }
+
+    #[test]
+    fn on_leave_master_tombstones_immediately_and_plans_migrations() {
+        let cluster = Cluster::new(vec![m(0), m(1), m(2)], 1, 2);
+        let mut master = Coordinator::new(cluster, (1, 1), 5, 100);
+        let mut outbox = Vec::new();
+
+        let ch = master.on_leave((1, 3), &mut outbox);
+        assert!(ch.changed);
+        assert!(!master.cluster.alive[2], "leaving member 2 tombstoned");
+        assert_eq!(master.cluster.live_count(), 2);
+        assert!(
+            !ch.migrations.is_empty(),
+            "restore-K migrations must be scheduled when a member leaves"
+        );
+        let views: Vec<_> = outbox
+            .iter()
+            .filter(|(_, msg)| matches!(msg, Msg::MemberView { .. }))
+            .collect();
+        assert_eq!(views.len(), 1, "only remaining alive peer 1 notified");
+        assert_eq!(views[0].0, 1);
+    }
+
+    #[test]
+    fn on_leave_when_master_leaves_successor_promotes_and_broadcasts() {
+        let cluster = Cluster::new(vec![m(0), m(1), m(2)], 1, 2);
+        let mut member1 = Coordinator::new(cluster.clone(), (1, 2), 5, 100);
+        let mut member2 = Coordinator::new(cluster, (1, 3), 5, 100);
+
+        let mut out2 = Vec::new();
+        let ch2 = member2.on_leave((1, 1), &mut out2);
+        assert!(
+            !ch2.changed && out2.is_empty(),
+            "non-successor member 2 must defer to successor master 1"
+        );
+
+        let mut out1 = Vec::new();
+        let ch1 = member1.on_leave((1, 1), &mut out1);
+        assert!(ch1.changed, "successor master 1 must immediately promote");
+        assert!(!member1.cluster.alive[0]);
+        assert_eq!(
+            member1
+                .cluster
+                .master()
+                .map(|i| member1.cluster.members[i].uuid),
+            Some((1, 2))
+        );
+        assert!(
+            !ch1.migrations.is_empty(),
+            "successor master must schedule restore-K migrations"
+        );
+        let view_to_2 = out1
+            .iter()
+            .find_map(|(to, msg)| {
+                if *to == 2 {
+                    if let Msg::MemberView {
+                        generation,
+                        members,
+                    } = msg
+                    {
+                        return Some((*generation, members.clone()));
+                    }
+                }
+                None
+            })
+            .expect("successor master broadcasts MemberView to member 2");
+        assert!(member2.on_view(view_to_2.0, view_to_2.1).changed);
+        assert_eq!(member2.cluster.live_count(), 2);
+    }
+
+    #[test]
+    fn on_view_while_leaving_does_not_rearm_pending_join() {
+        let cluster = Cluster::new(vec![m(0), m(1)], 1, 1);
+        let mut leaving_co = Coordinator::new(cluster, (1, 2), 2, 10);
+        let mut outbox = Vec::new();
+        leaving_co.initiate_leave(&mut outbox);
+        outbox.clear();
+
+        let view = vec![
+            MemberRec {
+                uuid: (1, 1),
+                host: "127.0.0.1".into(),
+                client_port: 5701,
+                member_port: 7701,
+                join_id: 0,
+                alive: true,
+            },
+            MemberRec {
+                uuid: (1, 2),
+                host: "127.0.0.1".into(),
+                client_port: 5702,
+                member_port: 7702,
+                join_id: 1,
+                alive: false,
+            },
+        ];
+        assert!(leaving_co.on_view(5, view).changed);
+        assert!(!leaving_co.self_is_alive());
+        for _ in 0..10 {
+            leaving_co.on_tick(&mut outbox);
+        }
+        assert!(
+            outbox.is_empty(),
+            "excluded leaving member must NOT re-arm JoinRequest"
+        );
+    }
+
+    #[test]
+    fn join_request_rotates_across_multiple_peers() {
+        let p0 = MemberInfo::new((0, 0), "10.0.0.1".into(), 5701, 7701, 0);
+        let p1 = MemberInfo::new((0, 1), "10.0.0.2".into(), 5701, 7701, 1);
+        let p2 = MemberInfo::new((0, 2), "10.0.0.3".into(), 5701, 7701, 2);
+        let self_info = MemberInfo::new((9, 9), "10.0.0.4".into(), 5701, 7701, 0);
+
+        let mut cluster = Cluster::new(vec![p0, p1, p2], 1, 2);
+        cluster.generation = 0;
+        let mut co = Coordinator::new(cluster, (9, 9), 2, 20);
+        co.set_pending_join(self_info);
+
+        let mut outbox = Vec::new();
+        for _ in 0..6 {
+            co.on_tick(&mut outbox);
+        }
+        let targets: Vec<usize> = outbox
+            .iter()
+            .filter_map(|(to, msg)| matches!(msg, Msg::JoinRequest { .. }).then_some(*to))
+            .collect();
+        assert_eq!(targets, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reset_to_join_rebases_generation_zero_for_discovered_lower_ip_peer() {
+        let self_info = MemberInfo::new((9, 2), "10.0.0.2".into(), 5701, 7701, 0);
+        let single = Cluster::new(vec![self_info.clone()], 1, 1);
+        assert_eq!(single.generation, 1);
+
+        let mut co = Coordinator::new(single, (9, 2), 2, 20);
+        let seed = MemberInfo::new((0, 0), "10.0.0.1".into(), 5701, 7701, 0);
+        assert!(co.reset_to_join(vec![seed.clone()], self_info.clone()));
+        assert_eq!(co.cluster.generation, 0);
+        assert!(!co.is_joined());
+
+        let mut outbox = Vec::new();
+        for _ in 0..3 {
+            co.on_tick(&mut outbox);
+        }
+        assert!(outbox
+            .iter()
+            .any(|(to, msg)| *to == 0 && matches!(msg, Msg::JoinRequest { uuid: (9, 2), .. })));
+
+        // Master's MemberView at generation 1 must be accepted despite node previously being at gen 1!
+        let view = vec![
+            MemberRec {
+                uuid: (9, 1),
+                host: "10.0.0.1".into(),
+                client_port: 5701,
+                member_port: 7701,
+                join_id: 0,
+                alive: true,
+            },
+            MemberRec {
+                uuid: (9, 2),
+                host: "10.0.0.2".into(),
+                client_port: 5701,
+                member_port: 7701,
+                join_id: 1,
+                alive: true,
+            },
+        ];
+        assert!(co.on_view(1, view).changed);
+        assert!(co.is_joined());
+        assert_eq!(co.cluster.live_count(), 2);
+    }
+
+    #[test]
+    fn staggered_startup_past_hb_timeout_converges_both_orders_under_majority_quorum() {
+        // Case A: node 0 starts first, tombstones node 1 (quorum=2, live=1), then node 1 starts.
+        let base = Cluster::new(vec![m(0), m(1)], 1, 2);
+        let mut c0 = Coordinator::new(base.clone(), (1, 1), 2, 5);
+        let mut out0 = Vec::new();
+        for _ in 0..8 {
+            c0.on_tick(&mut out0);
+        }
+        assert_eq!(c0.cluster.live_count(), 1);
+        assert_eq!(c0.cluster.generation, 2);
+        out0.clear();
+
+        let mut c1 = Coordinator::new(base.clone(), (1, 2), 2, 5);
+        let mut out1 = Vec::new();
+        for _ in 0..6 {
+            c0.on_tick(&mut out0);
+            c1.on_tick(&mut out1);
+            for (to, msg) in out1.drain(..) {
+                if to == 0 {
+                    match msg {
+                        Msg::Heartbeat {
+                            from_join_id,
+                            generation,
+                        } => {
+                            c0.on_heartbeat_msg(from_join_id, generation, &mut out0);
+                        }
+                        Msg::JoinRequest {
+                            uuid,
+                            host,
+                            client_port,
+                            member_port,
+                        } => {
+                            c0.on_join(
+                                MemberInfo::new(uuid, host, client_port, member_port, 0),
+                                &mut out0,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (to, msg) in out0.drain(..) {
+                if to == 1 {
+                    match msg {
+                        Msg::Heartbeat {
+                            from_join_id,
+                            generation,
+                        } => {
+                            c1.on_heartbeat_msg(from_join_id, generation, &mut out1);
+                        }
+                        Msg::MemberView {
+                            generation,
+                            members,
+                        } => {
+                            c1.on_view(generation, members);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(c0.cluster.live_count(), 2);
+        assert_eq!(c1.cluster.live_count(), 2);
+
+        // Case B: node 1 starts first, tombstones node 0 (quorum=2, live=1), then node 0 starts.
+        let mut d1 = Coordinator::new(base.clone(), (1, 2), 2, 5);
+        let mut dout1 = Vec::new();
+        for _ in 0..8 {
+            d1.on_tick(&mut dout1);
+        }
+        assert_eq!(d1.cluster.live_count(), 1);
+        assert_eq!(d1.cluster.generation, 2);
+        dout1.clear();
+
+        let mut d0 = Coordinator::new(base, (1, 1), 2, 5);
+        let mut dout0 = Vec::new();
+        for _ in 0..6 {
+            d0.on_tick(&mut dout0);
+            d1.on_tick(&mut dout1);
+            for (to, msg) in dout1.drain(..) {
+                if to == 0 {
+                    match msg {
+                        Msg::Heartbeat {
+                            from_join_id,
+                            generation,
+                        } => {
+                            d0.on_heartbeat_msg(from_join_id, generation, &mut dout0);
+                        }
+                        Msg::JoinRequest {
+                            uuid,
+                            host,
+                            client_port,
+                            member_port,
+                        } => {
+                            d0.on_join(
+                                MemberInfo::new(uuid, host, client_port, member_port, 0),
+                                &mut dout0,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (to, msg) in dout0.drain(..) {
+                if to == 1 {
+                    match msg {
+                        Msg::Heartbeat {
+                            from_join_id,
+                            generation,
+                        } => {
+                            d1.on_heartbeat_msg(from_join_id, generation, &mut dout1);
+                        }
+                        Msg::MemberView {
+                            generation,
+                            members,
+                        } => {
+                            d1.on_view(generation, members);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(d0.cluster.live_count(), 2);
+        assert_eq!(d1.cluster.live_count(), 2);
     }
 }

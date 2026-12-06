@@ -24,12 +24,7 @@ pub(super) fn handle_client_infra(
                 return Some(invalid_arg_response("Invalid schema payload"));
             };
             schemas.put(schema);
-            let self_uuid = cfg
-                .members
-                .get(cfg.self_index)
-                .or_else(|| cfg.members.first())
-                .map(|m| m.uuid)
-                .unwrap_or((1, 1));
+            let self_uuid = cfg.resolved_self_uuid();
             Some(vec![codecs::schema::encode_uuid_list_response(
                 OP_CLIENT_SEND_SCHEMA + 1,
                 &[self_uuid],

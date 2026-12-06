@@ -17,13 +17,10 @@ is [`REQUIREMENTS.md`](REQUIREMENTS.md).
 
 ## Status
 
-The server speaks the **Hazelcast Open Client Protocol** (fixtures version 2.10) in
-two modes:
+The server speaks the **Hazelcast Open Client Protocol** (fixtures version 2.10) across:
 
-- **Single node** (default): thread-per-core, io_uring, per-core TPC ports.
-- **Multi-node** (`BONSAI_MEMBERS=K`): K processes form a cluster; each owns
-  partitions `{p : p % K == index}`. A stock **smart** client routes each key to its
-  owner — verified by 1000 keys round-tripping across a 3-member cluster.
+- **Single node** (default): thread-per-core `io_uring`, per-core TPC ports (`12000..12000 + cores - 1`).
+- **Multi-host / Multi-core cluster** (`--peers` / `--discover-dns` / `BONSAI_MEMBERS=K`, with optional `BONSAI_CORES=N`): nodes form a cluster with explicit advertised hosts, DNS/Kubernetes headless-service discovery, or legacy local indexing, and each node can run `N` pinned `io_uring` reactor threads with per-core TPC ports. A stock **smart** client routes each key to its partition owner — verified by 1000 keys round-tripping across a 3-member cluster.
 
 All five major platform-parity gaps are **shipped** (see
 [`REQUIREMENTS.md`](REQUIREMENTS.md) for the box-by-box status and roadmap):
@@ -90,7 +87,8 @@ Server-side **partition computation** (MurmurHash3) matches the client exactly
 | `crates/codecs` | auth, cluster-view, map, CP, and nested member/partition codecs |
 | `crates/serialization` | compact serialization, schema service |
 | `crates/store` | single-node slab-backed opaque-blob map (`Data` never deserialized) + aux structures + HLL |
-| `crates/server` | reactor, handshake + dispatch, member thread, connectors (kafka/jdbc/cdc), memcache/RESP/REST |
+| `crates/server` | `bonsaigrid` / `server` binaries, config/discovery/shutdown, reactor, handshake + dispatch, member thread, connectors (kafka/jdbc/cdc), memcache/RESP/REST |
+| `crates/cli` | `bonsai-cli` interactive REPL, SQL, IMap CRUD, cluster health/members/metrics, and `hash-password` tool |
 | `crates/member` | member-to-member io_uring transport + replication |
 | `crates/spsc` | lock-free single-producer/single-consumer ring (cross-core + WAN capture) |
 | `crates/raft` | from-scratch Raft core + CP state machines |
@@ -114,16 +112,184 @@ Server-side **partition computation** (MurmurHash3) matches the client exactly
 cargo fmt --all --check                                 # formatting gate
 cargo clippy --workspace --all-targets -- -D warnings   # lint gate (zero warnings)
 cargo test --workspace                                  # unit + integration + golden-vector conformance
-cargo run -p server                                     # bind 127.0.0.1:5701
-cargo run --release -p server                           # release build (use this for anything performance-related)
+cargo run -p server                                     # runs `bonsaigrid` on 127.0.0.1:5701
+cargo run --release -p server -- --config bonsaigrid.example.toml
+cargo build --release -p server -p bonsai-cli           # builds target/release/{bonsaigrid,server,bonsai-cli}
 ```
 
-Common server env vars: `BONSAI_BIND_HOST` (default `127.0.0.1`), `BONSAI_MEMBERS`
-(cluster size), `BONSAI_CORES`, `BONSAI_CP=1` (CP subsystem),
-`BONSAI_PERSISTENCE=none|async|sync`, `BONSAI_TLS_MODE=disabled|permissive|required`,
-`BONSAI_TLS_CLIENT_CA`, `BONSAI_USER` / `BONSAI_PASS`, `BONSAI_SECURITY_CONFIG`,
-`BONSAI_AUTH_THREADS`, `BONSAI_WAN_PORT` (default `7801`), `BONSAI_WAN_TARGETS`,
-`BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`. See `REQUIREMENTS.md` and per-crate docs for the full set.
+Package `server` builds two identical server binaries: **`bonsaigrid`** (the `default-run` binary) and **`server`** (preserved for backwards compatibility with existing scripts, CI, and benchmark harnesses).
+
+---
+
+## Configuration & CLI (`bonsaigrid`)
+
+BonsaiGrid supports CLI flags, environment variables, and a strict TOML configuration file (`--config <PATH>` or `BONSAI_CONFIG=<PATH>`). A documented starting template is committed at [`bonsaigrid.example.toml`](bonsaigrid.example.toml).
+
+### Precedence and fail-fast validation
+
+- **Precedence (highest to lowest):** `CLI flags > Environment variables > TOML config file > Built-in defaults`.
+- **Empty optional env vars:** Empty or whitespace-only values on optional string/path/list/token env vars (such as `BONSAI_ADMIN_TOKEN=""`, `BONSAI_PEERS=""`, `BONSAI_DISCOVER_DNS=""`, `BONSAI_ADVERTISE_HOST=""`, `BONSAI_SECURITY_CONFIG=""`, `BONSAI_TLS_CLIENT_CA=""`, `BONSAI_CP_DIR=""`, `BONSAI_WAN_TARGETS=""`) are treated as **unset** so they do not override TOML settings.
+- **Fail-fast startup validation:** Unknown `[section]` names, unknown keys, duplicate keys/sections, TOML syntax or type mismatches, invalid CLI flags, bad port/core ranges, missing persistence directories, unreadable TLS/security files, or mutually exclusive `--peers` + `--discover-dns` fail immediately with exit code `2` before binding ports or spawning threads.
+
+### Utility flags
+
+- `-h`, `--help` — Print CLI help and exit `0`.
+- `-V`, `--version` — Print `bonsaigrid <version>` and exit `0`.
+- `-c`, `--config <PATH>` (`BONSAI_CONFIG`) — Load configuration from a TOML file.
+
+### Server, cluster, and subsystem options
+
+| CLI Flag | Env Var | TOML Key | Default / Notes |
+|---|---|---|---|
+| `--bind-host <HOST>` | `BONSAI_BIND_HOST` | `[server] bind_host` | `"127.0.0.1"` |
+| `--advertise-host <HOST>` | `BONSAI_ADVERTISE_HOST` | `[server] advertise_host` | `"127.0.0.1"` if bind=`0.0.0.0`, `"::1"` if bind=`::`, else `bind_host` |
+| `--client-port <PORT>` | `BONSAI_CLIENT_PORT` | `[server] client_port` | `5701` (or `5701 + member_index` in legacy `BONSAI_MEMBERS>1` mode) |
+| `--member-port <PORT>` | `BONSAI_MEMBER_PORT` | `[server] member_port` | `7701` (or `7701 + member_index` in legacy `BONSAI_MEMBERS>1` mode) |
+| `--tpc-base-port <PORT>` | `BONSAI_TPC_BASE_PORT` | `[server] tpc_base_port` | `12000` (or `12000 + member_index * 100` in legacy mode) |
+| `--cores <N>` | `BONSAI_CORES` | `[server] cores` | `1..=256`; single-node defaults to `min(cpus, 8)`, multi-node defaults to `1` |
+| `--shutdown-drain-ms <MS>` | `BONSAI_SHUTDOWN_DRAIN_MS` | `[server] shutdown_drain_ms` | `5000` |
+| `--shutdown-wan-timeout-ms <MS>` | `BONSAI_SHUTDOWN_WAN_TIMEOUT_MS` | `[server] shutdown_wan_timeout_ms` | `5000` |
+| `--verify-partition` | `BONSAI_VERIFY_PARTITION` | `[server] verify_partition` | `false` |
+| `--cluster-name <NAME>` | `BONSAI_CLUSTER` | `[cluster] name` | `"dev"` |
+| `--members <K>` | `BONSAI_MEMBERS` | `[cluster] members` | `1` |
+| `--member-index <I>` | `BONSAI_MEMBER_INDEX` | `[cluster] member_index` | `0` (auto-detected from `peers` + `advertise_host` when unset) |
+| `--peers <LIST>` | `BONSAI_PEERS` | `[cluster] peers` | Comma-separated (`host[:client_port[@member_port]]`) or TOML string array |
+| `--discover-dns <NAME>` | `BONSAI_DISCOVER_DNS` | `[cluster] discover_dns` | DNS / K8s headless service name (`host` or `host:port`) |
+| `--discover-wait-ms <MS>` | `BONSAI_DISCOVER_WAIT_MS` | `[cluster] discover_wait_ms` | `2000` |
+| `--discover-interval-ms <MS>` | `BONSAI_DISCOVER_INTERVAL_MS` | `[cluster] discover_interval_ms` | `2000` (`>= 100`) |
+| `--backups <K>` | `BONSAI_BACKUPS` | `[cluster] backups` | `1` (`0..=6`, effective `0` in single-node) |
+| `--quorum <Q>` | `BONSAI_QUORUM` | `[cluster] quorum` | Strict majority `(total / 2) + 1` |
+| `--hb-interval-ms <MS>` | `BONSAI_HB_INTERVAL_MS` | `[cluster] hb_interval_ms` | `500` |
+| `--hb-timeout-ms <MS>` | `BONSAI_HB_TIMEOUT_MS` | `[cluster] hb_timeout_ms` | `3000` (`> hb_interval_ms`) |
+| `--merge-policy <P>` | `BONSAI_MERGE` | `[cluster] merge_policy` | `"LatestUpdate"` or `"PutIfAbsent"` |
+| `--cp` / `--no-cp` | `BONSAI_CP` | `[cp] enabled` | `false` (`BONSAI_CP=1\|0\|true\|false`) |
+| `--cp-group-size <N>` | `BONSAI_CP_GROUP_SIZE` | `[cp] group_size` | Cluster size |
+| `--cp-dir <PATH>` | `BONSAI_CP_DIR` | `[cp] dir` | `<persistence.dir>/cp/member-<index>` if unset |
+| `--persistence <MODE>` | `BONSAI_PERSISTENCE` | `[persistence] mode` | `"none"`, `"async"`, or `"sync"` |
+| `--persistence-dir <PATH>` | `BONSAI_PERSISTENCE_DIR` | `[persistence] dir` | Required when `mode != "none"` |
+| `--persistence-flush-ms <MS>` | `BONSAI_PERSISTENCE_FLUSH_MS` | `[persistence] flush_ms` | `10` |
+| `--persistence-snapshot-mb <MB>` | `BONSAI_PERSISTENCE_SNAPSHOT_MB` | `[persistence] snapshot_mb` | `64` |
+| `--tls-mode <MODE>` | `BONSAI_TLS_MODE` | `[security] tls_mode` | `"disabled"`, `"permissive"`, or `"required"` |
+| `--tls-cert <PATH>` | `BONSAI_TLS_CERT` | `[security] tls_cert` | PEM cert chain (required when TLS enabled) |
+| `--tls-key <PATH>` | `BONSAI_TLS_KEY` | `[security] tls_key` | PEM private key (required when TLS enabled) |
+| `--tls-ca <PATH>` | `BONSAI_TLS_CA` | `[security] tls_ca` | PEM CA bundle (required for multi-node member mTLS) |
+| `--tls-client-ca <PATH>` | `BONSAI_TLS_CLIENT_CA` | `[security] tls_client_ca` | Client cert auth CA bundle |
+| `--security-config <PATH>` | `BONSAI_SECURITY_CONFIG` | `[security] config` | JSON RBAC policy file |
+| `--auth-threads <N>` | `BONSAI_AUTH_THREADS` | `[security] auth_threads` | `4` (`1..=256`) |
+| `--user <USER>` | `BONSAI_USER` | `[security] user` | Optional basic-auth user (`pass` required if set) |
+| `--pass <PASS>` | `BONSAI_PASS` | `[security] pass` | Optional basic-auth password |
+| `--admin-token <TOKEN>` | `BONSAI_ADMIN_TOKEN` | `[security] admin_token` | Bearer token for HTTP `POST /cluster/promote` |
+| `--wan-port <PORT>` | `BONSAI_WAN_PORT` | `[wan] port` | `7801` |
+| `--wan-targets <LIST>` | `BONSAI_WAN_TARGETS` | `[wan] targets` | Comma-separated or TOML array of `host:port` |
+| `--wan-dir <PATH>` | `BONSAI_WAN_DIR` | `[wan] dir` | `"./wan-data"` |
+| `--wan-batch <N>` | `BONSAI_WAN_BATCH` | `[wan] batch` | `256` |
+| `--wan-queue-mb <MB>` | `BONSAI_WAN_QUEUE_MB` | `[wan] queue_mb` | `256` |
+| `--wan-backpressure <MODE>` | `BONSAI_WAN_BACKPRESSURE` | `[wan] backpressure` | `"throw"` or `"drop-oldest"` |
+| `--wan-poll-ms <MS>` | `BONSAI_WAN_POLL_MS` | `[wan] poll_ms` | `50` |
+| `--wan-tls <MODE>` | `BONSAI_WAN_TLS` | `[wan] tls_mode` | `"disabled"`, `"permissive"`, or `"required"` |
+| `--wan-tls-cert <PATH>` | `BONSAI_WAN_TLS_CERT` | `[wan] tls_cert` | Falls back to `[security] tls_cert` |
+| `--wan-tls-key <PATH>` | `BONSAI_WAN_TLS_KEY` | `[wan] tls_key` | Falls back to `[security] tls_key` |
+| `--wan-tls-ca <PATH>` | `BONSAI_WAN_TLS_CA` | `[wan] tls_ca` | Falls back to `[security] tls_ca` |
+| `--wan-token <TOKEN>` | `BONSAI_WAN_TOKEN` | `[wan] token` | Optional shared WAN auth token |
+
+---
+
+## Multi-Host & Multi-Core Clustering
+
+BonsaiGrid supports four cluster formation modes:
+
+1. **Explicit Peer List (`--peers` / `BONSAI_PEERS`):**
+   - Bind on `0.0.0.0` while advertising a reachable hostname or IP with `--advertise-host` / `BONSAI_ADVERTISE_HOST`.
+   - Specify peers as `host`, `host:client_port`, or `host:client_port@member_port` (IPv6 as `[addr]:port[@mport]`). When all peers share the same `client_port` (multi-host deployments), `member_port` defaults to `--member-port` (`7701`). When peers use distinct `client_port` values on one host, `member_port` is inferred as `member_port + (peer_client_port - client_port)`.
+   - Self identity is resolved from `--member-index`, or automatically by matching `(advertise_host, client_port)` against `--peers`. A node not listed in `--peers` boots as a dynamic joiner against the listed seed peers.
+2. **DNS / Kubernetes Headless-Service Discovery (`--discover-dns` / `BONSAI_DISCOVER_DNS`):**
+   - Resolves the DNS target up to `--discover-wait-ms` (and periodically re-resolves every `--discover-interval-ms` in the background without blocking the `io_uring` loop).
+   - The lowest-IP peer boots as initial master; higher-IP peers send `JoinRequest` across lower-IP peers and automatically converge even if pods/containers start out of order or restart on new pod IPs.
+   - `discover_dns` and non-empty `peers` are mutually exclusive.
+3. **Legacy Local Static Cluster (`BONSAI_MEMBERS=K` + `BONSAI_MEMBER_INDEX=i`):**
+   - Preserved for local test scripts and harnesses: `K` nodes on `advertise_host` using `5701 + i` (client), `7701 + i` (member), and `12000 + i * 100` (TPC base when `--cores > 1` or `--tpc-base-port` is set).
+4. **Single-Node (default):** `members = 1`, no `peers`, no `discover_dns`.
+
+### Multi-core clustering (`BONSAI_CORES=N` / `--cores N`)
+
+Any multi-node member can run `N` pinned `io_uring` reactor threads (`--cores N` / `BONSAI_CORES=N`), each binding `SO_REUSEPORT` on `client_port` and its dedicated TPC port `tpc_base_port + core_index` (`12000..12000 + N - 1` by default). Cross-reactor replication fans in lock-free via per-worker SPSC rings while keeping the zero-allocation `MapGet` hot path lock-free.
+
+> **Localhost multi-node with `--cores > 1`:** When running multiple cluster nodes on the **same host** using `--peers` with `--cores > 1`, pass a **distinct `--tpc-base-port` per process** (for example `--tpc-base-port 12000`, `12100`, `12200`), because `tpc_base_port` defaults to `12000` for every node in explicit-peers mode.
+
+---
+
+## Graceful Shutdown
+
+On `SIGTERM` or `SIGINT`, BonsaiGrid runs an ordered shutdown sequence without waiting for the 3-second heartbeat timeout:
+
+1. **Mark draining (`503`):** `/hazelcast/health/ready` immediately returns `503 NOT READY`, `/hazelcast/health/node-state` returns `SHUTTING_DOWN`, `/hazelcast/health/cluster-safe` returns `FALSE`, and `/hazelcast/health` returns HTTP `503`.
+2. **Drain client reactors:** Stop accepting new connections, drain in-flight buffered/deferred requests (closing idle keepalive connections once in-flight ops finish, bounded by `--shutdown-drain-ms`), and join all reactor threads.
+3. **Clean cluster departure:** Broadcast `Msg::Leave` to cluster peers and wait for acknowledgement / view removal (so peers tombstone the node and trigger restore-K migrations immediately instead of waiting for `hb_timeout_ms`).
+4. **Flush persistence:** If persistence is enabled, drain remaining WAL records, `fsync`, and write a final CRC-verified snapshot.
+5. **Drain WAN:** If WAN replication is enabled, stop the inbound WAN listener and drain/ship pending outbound batches to reachable targets (bounded by `--shutdown-wan-timeout-ms`), leaving any unacked records durable in `WanQueue`.
+6. **Exit `0`.**
+
+---
+
+## `bonsai-cli`
+
+`bonsai-cli` (`crates/cli`) is an interactive SQL/IMap REPL and operator CLI speaking both the Hazelcast CP2 binary protocol (with smart partition routing) and HTTP health/metrics endpoints:
+
+```bash
+cargo build --release -p bonsai-cli
+./target/release/bonsai-cli --help
+```
+
+### Common usage
+
+```bash
+# Cluster health, members, Prometheus metrics, and combined status
+bonsai-cli status --addr 127.0.0.1:5701
+bonsai-cli health --addr 127.0.0.1:5701 --json
+bonsai-cli members --addr 127.0.0.1:5701
+bonsai-cli metrics --addr 127.0.0.1:5701
+
+# Key/value operations (smart-routed to the partition owner)
+bonsai-cli set capitals France Paris
+bonsai-cli set users u1 '{"role":"admin"}' --raw-json --ttl-ms 60000
+bonsai-cli get capitals France
+bonsai-cli del capitals France
+
+# One-shot SQL or interactive REPL (`sql` with no query or `repl`)
+bonsai-cli sql "SELECT * FROM capitals"
+bonsai-cli repl
+
+# Generate PBKDF2-HMAC-SHA256 credential JSON for BONSAI_SECURITY_CONFIG
+bonsai-cli hash-password --username alice --admin --password-stdin <<< "s3cr3t"
+```
+
+- **Global options:** `-a/--addr` (`BONSAI_ADDR`, default `127.0.0.1:5701`), `-c/--cluster` (`BONSAI_CLUSTER`, default `dev`), `-u/--user` (`BONSAI_USER`), `-p/--password` (`BONSAI_PASS`), `--password-stdin`, `--tls` (`BONSAI_CLI_TLS`), `--tls-ca` (`BONSAI_TLS_CA`, defaults to `/etc/ssl/certs/ca-certificates.crt` when readable or fails fast with exit `2`), `--tls-cert` (`BONSAI_TLS_CERT`), `--tls-key` (`BONSAI_TLS_KEY`), `--tls-server-name`, `--timeout-ms` (default `5000`), `--json`.
+- **REPL commands:** `<SQL>`, `GET <map> <key>`, `SET <map> <key> <value>`, `DEL <map> <key>`, `\health`, `\members`, `\metrics`, `\status`, `\h` / `help`, `\q` / `exit` / `quit`.
+- **Exit codes:** `0` success (and healthy for `health`/`status`), `1` server/auth/SQL/unhealthy-health error, `2` CLI usage/validation error, `3` connection/TLS/I/O error.
+
+---
+
+## Container, Compose, Kubernetes & Release Packaging
+
+### Docker & Docker Compose
+
+- **`Dockerfile`**: Multi-stage `rust:1.96-bookworm` -> `debian:bookworm-slim` image running as non-root `bonsai` (`uid/gid 10001`), bundling `bonsaigrid`, `server`, `bonsai-cli`, and `/etc/bonsaigrid/bonsaigrid.toml.example`, exposing `5701`, `7701`, `7801`, and `12000-12007`.
+- **`docker-compose.yml`**: Minimal 3-node cluster (`bonsai-1`, `bonsai-2`, `bonsai-3` on host ports `5701`, `5702`, `5703`, with `BONSAI_CORES=2`, `BONSAI_QUORUM=2`, `seccomp:unconfined` for `io_uring`, and `bonsai-cli health` healthchecks).
+- **Opt-in observability:** Start Prometheus (`:9090`, scraping `bonsai-{1,2,3}:5701/metrics` via `deploy/observability/prometheus.yml`) with the `observability` profile:
+
+```bash
+docker compose up -d                                # minimal 3-node cluster
+docker compose --profile observability up -d        # 3-node cluster + Prometheus
+docker compose down
+```
+
+### Kubernetes (`deploy/k8s/`)
+
+Manifests under [`deploy/k8s/`](deploy/k8s/README.md) deploy a 3-replica `StatefulSet` (`bonsaigrid`), headless `Service` (`bonsaigrid-headless` with `publishNotReadyAddresses: true` for `BONSAI_DISCOVER_DNS`), client `ClusterIP` `Service` (`bonsaigrid`), and `ConfigMap` (`bonsaigrid-config` with `peers = []`). See [`deploy/k8s/README.md`](deploy/k8s/README.md) for `io_uring` `seccompProfile` (`Unconfined` or custom `Localhost` profile) and TLS/mTLS secret setup.
+
+### Releases (`.github/workflows/release.yml`)
+
+Tagged releases (`v*`) build and test `x86_64-unknown-linux-gnu` (`amd64`) and `aarch64-unknown-linux-gnu` (`arm64`), packaging `bonsaigrid-<tag>-linux-<arch>.tar.gz` (containing `bonsaigrid`, `server`, `bonsai-cli`, `bonsaigrid.example.toml`, and `README.md`) plus `.sha256` checksums as GitHub Release assets.
 
 ### Secret scanning
 

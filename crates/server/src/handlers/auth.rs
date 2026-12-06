@@ -96,15 +96,26 @@ impl Cfg {
                 port: 5701,
             }],
             self_index: 0,
+            self_uuid: None,
             tpc_ports: Vec::new(),
             cluster_name: "dev".into(),
             username: None,
             password: None,
+            admin_token: None,
             security: Arc::new(security::SecurityContext::open()),
             sync_persister: None,
             verify_partition: std::env::var_os("BONSAI_VERIFY_PARTITION").is_some(),
             tpc_token: generate_tpc_token(),
         }
+    }
+
+    /// Resolve this member's UUID: prefers explicit `self_uuid`, then
+    /// `members[self_index]`, then `members.first()`, then `(1, 1)`.
+    pub fn resolved_self_uuid(&self) -> (i64, i64) {
+        self.self_uuid
+            .or_else(|| self.members.get(self.self_index).map(|m| m.uuid))
+            .or_else(|| self.members.first().map(|m| m.uuid))
+            .unwrap_or((1, 1))
     }
 
     /// True if clients must authenticate before running operations.
@@ -400,20 +411,20 @@ fn auth_response_for(req_type: i32, cfg: &Cfg, cluster: &Cluster, status: u8) ->
 
     let mem = cluster.member_tuples();
     let parts = cluster.partition_table();
-    let my_uuid = cfg
-        .members
-        .get(cfg.self_index)
-        .or_else(|| cfg.members.first())
-        .map(|m| m.uuid)
-        .unwrap_or((1, 1));
-    let me = cluster
+    let my_uuid = cfg.resolved_self_uuid();
+    let cfg_self = cfg
         .members
         .iter()
         .find(|m| m.uuid == my_uuid)
-        .or_else(|| cluster.members.first());
+        .or_else(|| cfg.members.get(cfg.self_index))
+        .or_else(|| cfg.members.first());
+    let me = cluster.members.iter().find(|m| m.uuid == my_uuid);
     let (me_uuid, me_host, me_port) = match me {
         Some(m) => (m.uuid, m.host.as_str(), m.client_port),
-        None => (my_uuid, "127.0.0.1", 5701),
+        None => match cfg_self {
+            Some(m) => (my_uuid, m.host.as_str(), m.port),
+            None => (my_uuid, "127.0.0.1", 5701),
+        },
     };
     let tpc = if cfg.tpc_ports.is_empty() {
         (None, None)

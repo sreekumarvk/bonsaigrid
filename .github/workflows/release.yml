@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name for artifact naming (defaults to ref name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: amd64
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Load Linux kTLS kernel module if available
+        run: sudo modprobe tls || true
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --target "${{ matrix.target }}" -p server -p bonsai-cli
+
+      - name: Package release tarball and SHA-256 checksum
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          PKG_NAME="bonsaigrid-${TAG}-linux-${ARCH}"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          mkdir -p "${STAGE_DIR}/${PKG_NAME}"
+          cp "target/${TARGET}/release/bonsaigrid" "${STAGE_DIR}/${PKG_NAME}/bonsaigrid"
+          cp "target/${TARGET}/release/server" "${STAGE_DIR}/${PKG_NAME}/server"
+          cp "target/${TARGET}/release/bonsai-cli" "${STAGE_DIR}/${PKG_NAME}/bonsai-cli"
+          cp "bonsaigrid.example.toml" "${STAGE_DIR}/${PKG_NAME}/bonsaigrid.example.toml"
+          cp "README.md" "${STAGE_DIR}/${PKG_NAME}/README.md"
+          if [ -f "LICENSE" ]; then
+            cp "LICENSE" "${STAGE_DIR}/${PKG_NAME}/LICENSE"
+          fi
+
+          mkdir -p dist
+          tar -C "${STAGE_DIR}" -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd dist
+            sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+          )
+          ls -lh dist/
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.tar.gz.sha256

@@ -9,10 +9,27 @@ use persistence::record::{encode_aux_state, encode_map_clear, encode_map_put, en
 use persistence::{snapshot, wal::WalSegment};
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::{Store, WalSink};
+
+/// RAII guard incrementing a shared in-flight counter on construction and
+/// decrementing it with `Release` ordering on drop.
+pub struct PersistInflightGuard(Arc<AtomicUsize>);
+
+impl PersistInflightGuard {
+    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for PersistInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 thread_local! {
     /// Per-thread count of WAL records pushed by this thread's `Persister`.
@@ -39,6 +56,7 @@ pub struct SyncGate {
     failed: AtomicBool,
     conn_id: u64,
     payloads: Mutex<Option<GatePayloads>>,
+    inflight: Mutex<Option<PersistInflightGuard>>,
 }
 
 impl SyncGate {
@@ -52,7 +70,16 @@ impl SyncGate {
                 err_reply: (!err_reply.is_empty()).then_some(err_reply),
                 has_override: false,
             })),
+            inflight: Mutex::new(None),
         })
+    }
+
+    /// Attach an in-flight counter guard released once the final party completes.
+    pub fn attach_inflight(&self, counter: &Arc<AtomicUsize>) {
+        let mut g = self.inflight.lock().unwrap();
+        if g.is_none() {
+            *g = Some(PersistInflightGuard::new(counter));
+        }
     }
 
     /// Signal completion of one party (`ok = true` on success, `false` on I/O or
@@ -82,6 +109,7 @@ impl SyncGate {
                 };
                 b.enqueue(self.conn_id, bytes);
             }
+            drop(self.inflight.lock().unwrap().take());
         }
     }
 }
@@ -97,10 +125,13 @@ pub enum PersistJob {
         conn_id: u64,
         reply: Vec<u8>,
         err_reply: Vec<u8>,
+        inflight: Option<PersistInflightGuard>,
     },
     /// Coordinated sync + replication barrier notified after preceding `Record`s
     /// have been `fsync`'d to disk.
     SyncGate(Arc<SyncGate>),
+    /// Flush remaining queued records/waiters, write a final snapshot, and exit.
+    Shutdown(std::sync::mpsc::SyncSender<()>),
 }
 
 /// The store-side durability sink: encodes each mutation into a framed record and
@@ -111,6 +142,7 @@ pub struct Persister {
     tx: spsc::MpscProducer<PersistJob>,
     dropped_records: Arc<AtomicU64>,
     sync_mode: bool,
+    inflight_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl Persister {
@@ -129,11 +161,19 @@ impl Persister {
             tx,
             dropped_records: Arc::new(AtomicU64::new(0)),
             sync_mode: false,
+            inflight_counter: None,
         }
     }
 
     pub fn with_sync_mode(mut self, sync: bool) -> Persister {
         self.sync_mode = sync;
+        self
+    }
+
+    /// Attach an optional shared counter tracking deferred `SyncAck`/`SyncGate`
+    /// operations across graceful shutdown.
+    pub fn with_inflight_counter(mut self, inflight: Option<Arc<AtomicUsize>>) -> Persister {
+        self.inflight_counter = inflight;
         self
     }
 
@@ -168,16 +208,52 @@ impl Persister {
         reply: Vec<u8>,
         err_reply: Vec<u8>,
     ) -> bool {
+        let inflight = self
+            .inflight_counter
+            .as_ref()
+            .map(PersistInflightGuard::new);
         self.push_with_backoff(PersistJob::SyncAck {
             conn_id,
             reply,
             err_reply,
+            inflight,
         })
     }
 
     /// Queue a [`SyncGate`] fence after preceding WAL records on this thread.
     pub fn defer_gate(&self, gate: Arc<SyncGate>) -> bool {
+        if let Some(counter) = self.inflight_counter.as_ref() {
+            gate.attach_inflight(counter);
+        }
         self.push_with_backoff(PersistJob::SyncGate(gate))
+    }
+
+    /// Request graceful shutdown of the persistence thread, flushing all queued
+    /// records/waiters and writing a final CRC-verified snapshot before returning.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_timeout(Duration::from_secs(30));
+    }
+
+    /// Like [`Self::shutdown`], bounded by `timeout`. Returns `true` if the
+    /// persistence thread acknowledged completion before `timeout` elapsed.
+    pub fn shutdown_timeout(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let deadline = Instant::now() + timeout;
+        let mut job = PersistJob::Shutdown(ack_tx);
+        loop {
+            match self.tx.push(job) {
+                Ok(()) => break,
+                Err(returned) => {
+                    job = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(rem).is_ok()
     }
 
     fn push_with_backoff(&self, mut job: PersistJob) -> bool {
@@ -245,6 +321,7 @@ enum Waiter {
         conn_id: u64,
         reply: Vec<u8>,
         err_reply: Vec<u8>,
+        inflight: Option<PersistInflightGuard>,
     },
     Gate(Arc<SyncGate>),
 }
@@ -292,6 +369,7 @@ fn deliver_waiters(waiters: &mut Vec<Waiter>, ok: bool, broker: Option<&EventBro
                 conn_id,
                 reply,
                 err_reply,
+                inflight,
             } => {
                 if let Some(b) = broker {
                     let msg = if ok {
@@ -303,6 +381,7 @@ fn deliver_waiters(waiters: &mut Vec<Waiter>, ok: bool, broker: Option<&EventBro
                     };
                     b.enqueue(conn_id, msg);
                 }
+                drop(inflight);
             }
             Waiter::Gate(gate) => {
                 gate.complete(ok, None, broker);
@@ -351,6 +430,7 @@ pub fn spawn_persistence_with_broker(
         let mut batch_err = false;
         let mut last_flush = Instant::now();
         let mut waiters: Vec<Waiter> = Vec::new();
+        let mut shutdown_acks: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
 
         loop {
             // Drain everything available into the current segment.
@@ -368,18 +448,77 @@ pub fn spawn_persistence_with_broker(
                         conn_id,
                         reply,
                         err_reply,
+                        inflight,
                     } => {
                         waiters.push(Waiter::Ack {
                             conn_id,
                             reply,
                             err_reply,
+                            inflight,
                         });
                     }
                     PersistJob::SyncGate(gate) => {
                         waiters.push(Waiter::Gate(gate));
                     }
+                    PersistJob::Shutdown(ack_tx) => {
+                        shutdown_acks.push(ack_tx);
+                    }
                 }
                 drained = true;
+            }
+
+            if !shutdown_acks.is_empty() {
+                if dirty {
+                    if let Err(e) = seg.fsync() {
+                        eprintln!("persistence: shutdown WAL fsync failed: {e}");
+                        batch_err = true;
+                    }
+                }
+                let ok = !batch_err;
+                deliver_waiters(&mut waiters, ok, broker.as_deref());
+
+                let old = seg.path().to_path_buf();
+                let new_gen = generation + 1;
+                let rolled = match WalSegment::open(
+                    &dir.join(format!("{}{new_gen}", persistence::WAL_PREFIX)),
+                ) {
+                    Ok(s) => {
+                        seg = s;
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("persistence: cannot roll WAL on shutdown: {e}");
+                        false
+                    }
+                };
+                if rolled {
+                    let snap = dir.join(format!("{}{new_gen}", persistence::SNAPSHOT_PREFIX));
+                    match snapshot::write_snapshot(&snap, &store) {
+                        Ok(()) => {
+                            if let Err(e) = std::fs::remove_file(&old) {
+                                eprintln!(
+                                    "persistence: cannot remove old WAL {}: {e}",
+                                    old.display()
+                                );
+                            }
+                            if let Err(e) = persistence::prune_below(&dir, new_gen) {
+                                eprintln!("persistence: prune_below({new_gen}) failed: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "persistence: shutdown snapshot {} failed ({e}); keeping old WAL {}",
+                                snap.display(),
+                                old.display()
+                            );
+                        }
+                    }
+                }
+                drop(seg);
+                for ack_tx in shutdown_acks.drain(..) {
+                    let _ = ack_tx.send(());
+                }
+                return;
             }
 
             // Group-commit fsync: flush immediately when any SyncAck/SyncGate
@@ -496,11 +635,13 @@ mod tests {
                 conn_id: 21,
                 reply: b"OK".to_vec(),
                 err_reply: b"EXPLICIT_IO_ERR".to_vec(),
+                inflight: None,
             },
             Waiter::Ack {
                 conn_id: 22,
                 reply: vec![0u8; 20],
                 err_reply: Vec::new(),
+                inflight: None,
             },
         ];
         deliver_waiters(&mut waiters, false, Some(&broker));
@@ -534,5 +675,69 @@ mod tests {
         sp.map_put(3, 0, "m", b"c", b"3");
         assert_eq!(sp.dropped_records(), 1);
         assert_eq!(Persister::thread_dropped_count(), d1 + 1);
+    }
+
+    #[test]
+    fn shutdown_flushes_wal_writes_final_snapshot_and_recovers_all_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonsai-persist-unit-shutdown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(Store::new());
+        let broker = Arc::new(EventBroker::new((1, 1)));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let (persister, rx) = Persister::sync_channel(4096);
+        let persister = Arc::new(persister.with_inflight_counter(Some(inflight.clone())));
+        store.set_wal_sink(persister.clone());
+
+        // Huge flush interval + huge snapshot threshold so neither fires before shutdown().
+        let handle = spawn_persistence_with_broker(
+            dir.clone(),
+            store.clone(),
+            rx,
+            60_000,
+            1024 * 1024 * 1024,
+            Some(broker.clone()),
+        );
+
+        for i in 0..50 {
+            store.put(
+                "m",
+                format!("key-{i}").into_bytes(),
+                format!("val-{i}").into_bytes(),
+            );
+        }
+        assert!(persister.defer_until_fsync(77, b"FINAL_ACK".to_vec()));
+        assert_eq!(inflight.load(Ordering::Acquire), 1);
+
+        persister.shutdown();
+        handle.join().unwrap();
+
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+        assert_eq!(broker.drain(77), vec![b"FINAL_ACK".to_vec()]);
+
+        let snaps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("snapshot."))
+            .collect();
+        assert_eq!(snaps.len(), 1, "expected final snapshot on shutdown");
+        assert!(
+            !dir.join("wal.1").exists(),
+            "superseded wal.1 should be pruned after final snapshot"
+        );
+
+        let recovered = Store::new();
+        persistence::recover(&dir, &recovered).unwrap();
+        for i in 0..50 {
+            assert_eq!(
+                recovered.get("m", format!("key-{i}").as_bytes()),
+                Some(format!("val-{i}").into_bytes())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

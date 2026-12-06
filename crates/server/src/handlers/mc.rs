@@ -9,14 +9,26 @@ use store::Store;
 /// Hazelcast REST health endpoints (served on the main port via protocol
 /// detection). Returns `(status, content-type, body)`.
 pub fn http_health(path: &str, cluster_size: usize) -> (u16, &'static str, String) {
+    http_health_with_state(path, cluster_size, false)
+}
+
+/// Hazelcast REST health endpoints with explicit draining state (`draining = true`
+/// during graceful shutdown). Returns `(status, content-type, body)`.
+pub fn http_health_with_state(
+    path: &str,
+    cluster_size: usize,
+    draining: bool,
+) -> (u16, &'static str, String) {
     let text = "text/plain";
-    let node_state = if cluster_size > 0 {
+    let node_state = if draining {
+        "SHUTTING_DOWN"
+    } else if cluster_size > 0 {
         "ACTIVE"
     } else {
         "PASSIVE"
     };
     let cluster_state = if cluster_size > 0 { "ACTIVE" } else { "FROZEN" };
-    let cluster_safe = cluster_size > 0;
+    let cluster_safe = !draining && cluster_size > 0;
     let safe_str = if cluster_safe { "TRUE" } else { "FALSE" };
     match path {
         "/hazelcast/health/node-state" => (200, text, node_state.into()),
@@ -25,19 +37,22 @@ pub fn http_health(path: &str, cluster_size: usize) -> (u16, &'static str, Strin
         "/hazelcast/health/migration-queue-size" => (200, text, "0".into()),
         "/hazelcast/health/cluster-size" => (200, text, cluster_size.to_string()),
         "/hazelcast/health/ready" => {
-            if cluster_size > 0 {
+            if !draining && cluster_size > 0 {
                 (200, text, String::new())
             } else {
                 (503, text, "NOT READY".into())
             }
         }
-        "/hazelcast/health" | "/hazelcast/health/" => (
-            200,
-            "application/json",
-            format!(
-                "{{\"nodeState\":\"{node_state}\",\"clusterState\":\"{cluster_state}\",\"clusterSafe\":{cluster_safe},\"migrationQueueSize\":0,\"clusterSize\":{cluster_size}}}"
-            ),
-        ),
+        "/hazelcast/health" | "/hazelcast/health/" => {
+            let status = if draining { 503 } else { 200 };
+            (
+                status,
+                "application/json",
+                format!(
+                    "{{\"nodeState\":\"{node_state}\",\"clusterState\":\"{cluster_state}\",\"clusterSafe\":{cluster_safe},\"migrationQueueSize\":0,\"clusterSize\":{cluster_size}}}"
+                ),
+            )
+        }
         _ => (404, text, "Not Found".into()),
     }
 }
@@ -68,16 +83,14 @@ pub(super) fn handle_mc(
 ) -> Option<Vec<Vec<Frame>>> {
     match msg_type {
         OP_MC_GET_TIMED_MEMBER_STATE => {
+            let my_uuid = cfg.resolved_self_uuid();
             let cfg_self = cfg
-                .members
-                .get(cfg.self_index)
-                .or_else(|| cfg.members.first());
-            let my_uuid = cfg_self.map(|m| m.uuid).unwrap_or((1, 1));
-            let me = cluster
                 .members
                 .iter()
                 .find(|m| m.uuid == my_uuid)
-                .or_else(|| cluster.members.first());
+                .or_else(|| cfg.members.get(cfg.self_index))
+                .or_else(|| cfg.members.first());
+            let me = cluster.members.iter().find(|m| m.uuid == my_uuid);
             let (host, port) = match me {
                 Some(m) => (m.host.as_str(), m.client_port),
                 None => match cfg_self {
@@ -116,5 +129,42 @@ pub(super) fn handle_mc(
             Some(vec![mc::encode_get_timed_member_state_response(&json)])
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_health_with_state_reports_draining_and_preserves_active() {
+        assert_eq!(
+            http_health_with_state("/hazelcast/health/ready", 3, false),
+            (200, "text/plain", String::new())
+        );
+        assert_eq!(
+            http_health_with_state("/hazelcast/health/ready", 3, true),
+            (503, "text/plain", "NOT READY".to_string())
+        );
+        assert_eq!(
+            http_health_with_state("/hazelcast/health/node-state", 3, true),
+            (200, "text/plain", "SHUTTING_DOWN".to_string())
+        );
+        assert_eq!(
+            http_health_with_state("/hazelcast/health/cluster-safe", 3, true),
+            (200, "text/plain", "FALSE".to_string())
+        );
+        let (status, ctype, body) = http_health_with_state("/hazelcast/health", 3, true);
+        assert_eq!(status, 503);
+        assert_eq!(ctype, "application/json");
+        assert!(body.contains("\"nodeState\":\"SHUTTING_DOWN\""));
+        assert!(body.contains("\"clusterSafe\":false"));
+        assert!(body.contains("\"clusterSize\":3"));
+
+        let (ok_status, ok_ctype, ok_body) = http_health("/hazelcast/health", 2);
+        assert_eq!(ok_status, 200);
+        assert_eq!(ok_ctype, "application/json");
+        assert!(ok_body.contains("\"nodeState\":\"ACTIVE\""));
+        assert!(ok_body.contains("\"clusterSafe\":true"));
     }
 }

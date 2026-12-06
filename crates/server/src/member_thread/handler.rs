@@ -1,8 +1,12 @@
 use crate::cluster_coordinator::Coordinator;
 use crate::events::EventBroker;
 use crate::member_thread::cp_driver::{CpReplySpec, CpState};
-use crate::member_thread::migration_driver::MigrationState;
-use crate::member_thread::replicator::{ClusterEvent, MemberJob};
+use crate::member_thread::migration_driver::{
+    start_dns_resolver, DnsResolverHandle, MigrationState,
+};
+use crate::member_thread::replicator::{
+    ClusterEvent, InflightGuard, MemberJob, MemberJobRx, SharedCluster,
+};
 use crate::member_thread::sql_scatter::{
     encode_partial_err, encode_partial_ok, Gather, JoinBucket, JoinGather, JoinMeta, SqlJoinReq,
     SqlJoinShuffleArgs,
@@ -14,20 +18,25 @@ use member::transport::{Handler, Peers};
 use member::wire::Msg;
 use raft::cp::CpGroup;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use store::Store;
 
 /// ~5 s at the transport's 1 ms tick: a write whose backups never ack expires
 /// with a `TimeoutException` rather than wedging or falsely succeeding.
 const ACK_TIMEOUT_TICKS: u32 = 5000;
+const LEAVE_TIMEOUT: Duration = Duration::from_millis(200);
+const LEAVE_FLUSH_GRACE: Duration = Duration::from_millis(25);
 
 pub(crate) struct MemberHandler {
     pub(super) store: Arc<Store>,
     pub(super) broker: Arc<EventBroker>,
-    rx: spsc::Consumer<MemberJob>,
+    rx: MemberJobRx,
     pub(super) coord: Coordinator,
     pending: Pending,
     sync_gates: HashMap<u64, Arc<SyncGate>>,
@@ -51,8 +60,27 @@ pub(crate) struct MemberHandler {
     /// In-flight distributed-SQL JOIN shuffle buckets on this member, by (coordinator_idx, req_id).
     pub(super) join_buckets: HashMap<(usize, u64), JoinBucket>,
     pub(super) next_req: u64,
+    /// Optional shared cluster snapshot updated on every view change.
+    pub(super) shared_cluster: Option<Arc<SharedCluster>>,
+    /// Optional in-flight operation counter for graceful shutdown draining.
+    inflight_ops: Option<Arc<AtomicUsize>>,
+    inflight_pending: HashMap<u64, InflightGuard>,
+    inflight_cp: HashMap<(u64, i64), InflightGuard>,
+    inflight_sql: HashMap<(u64, i64), InflightGuard>,
+    /// Off-thread DNS hostname resolver worker handle (None in deterministic sims).
+    pub(super) dns_resolver: Option<DnsResolverHandle>,
+    dns_tick: u64,
+    leaving: bool,
+    was_alive_at_leave: bool,
+    leave_done: Option<SyncSender<()>>,
+    leave_deadline: Option<Instant>,
+    leave_flushed_at: Option<Instant>,
+    leave_had_peers: bool,
+    leave_tick_count: u32,
+    outbound_idle: bool,
 }
 
+#[cfg(test)]
 pub(crate) struct MemberHandlerArgs {
     pub(crate) store: Arc<Store>,
     pub(crate) broker: Arc<EventBroker>,
@@ -64,10 +92,26 @@ pub(crate) struct MemberHandlerArgs {
     pub(crate) self_index: usize,
 }
 
+pub(crate) struct MemberHandlerOpts {
+    pub(crate) store: Arc<Store>,
+    pub(crate) broker: Arc<EventBroker>,
+    pub(crate) rx: MemberJobRx,
+    pub(crate) coord: Coordinator,
+    pub(crate) events: spsc::Producer<ClusterEvent>,
+    pub(crate) merge_latest: bool,
+    pub(crate) peers: Peers,
+    pub(crate) self_index: usize,
+    pub(crate) shared_cluster: Option<Arc<SharedCluster>>,
+    pub(crate) inflight_ops: Option<Arc<AtomicUsize>>,
+    pub(crate) prefer_ipv6: bool,
+    pub(crate) spawn_dns_resolver: bool,
+}
+
 impl MemberHandler {
-    /// Assemble a handler from its collaborators. Shared by the production
-    /// [`super::spawn`] path and the deterministic simulation harness (`sim`), so both
-    /// exercise the identical state machine.
+    /// Assemble a handler from its collaborators. Shared by the deterministic
+    /// simulation harness (`sim`) and unit tests, exercising the identical
+    /// state machine.
+    #[cfg(test)]
     pub(crate) fn new(args: MemberHandlerArgs) -> MemberHandler {
         let MemberHandlerArgs {
             store,
@@ -79,8 +123,40 @@ impl MemberHandler {
             peers,
             self_index,
         } = args;
+        Self::new_with_opts(MemberHandlerOpts {
+            store,
+            broker,
+            rx: MemberJobRx::Spsc(rx),
+            coord,
+            events,
+            merge_latest,
+            peers,
+            self_index,
+            shared_cluster: None,
+            inflight_ops: None,
+            prefer_ipv6: false,
+            spawn_dns_resolver: false,
+        })
+    }
+
+    pub(crate) fn new_with_opts(opts: MemberHandlerOpts) -> MemberHandler {
+        let MemberHandlerOpts {
+            store,
+            broker,
+            rx,
+            coord,
+            events,
+            merge_latest,
+            peers,
+            self_index,
+            shared_cluster,
+            inflight_ops,
+            prefer_ipv6,
+            spawn_dns_resolver,
+        } = opts;
         let resolved_idx = coord.self_index().unwrap_or(self_index);
-        MemberHandler {
+        let dns_resolver = spawn_dns_resolver.then(|| start_dns_resolver(prefer_ipv6));
+        let handler = MemberHandler {
             store,
             broker,
             rx,
@@ -98,7 +174,24 @@ impl MemberHandler {
             join_gathers: HashMap::new(),
             join_buckets: HashMap::new(),
             next_req: 1,
-        }
+            shared_cluster,
+            inflight_ops,
+            inflight_pending: HashMap::new(),
+            inflight_cp: HashMap::new(),
+            inflight_sql: HashMap::new(),
+            dns_resolver,
+            dns_tick: 0,
+            leaving: false,
+            was_alive_at_leave: false,
+            leave_done: None,
+            leave_deadline: None,
+            leave_flushed_at: None,
+            leave_had_peers: false,
+            leave_tick_count: 0,
+            outbound_idle: false,
+        };
+        handler.sync_peers();
+        handler
     }
 
     /// Resolve the current member index via UUID (falling back to startup index
@@ -135,6 +228,52 @@ impl MemberHandler {
     pub(crate) fn cluster(&self) -> &crate::membership::Cluster {
         &self.coord.cluster
     }
+
+    fn ensure_inflight(&self, existing: Option<InflightGuard>) -> Option<InflightGuard> {
+        existing.or_else(|| {
+            self.inflight_ops
+                .as_ref()
+                .map(|c| InflightGuard::new(Arc::clone(c)))
+        })
+    }
+
+    fn prune_inflight_cp(&mut self) {
+        if self.inflight_cp.is_empty() {
+            return;
+        }
+        let Some(cp) = self.cp.as_ref() else {
+            self.inflight_cp.clear();
+            return;
+        };
+        if cp.pending.is_empty() {
+            self.inflight_cp.clear();
+            return;
+        }
+        let active: HashSet<(u64, i64)> = cp
+            .pending
+            .values()
+            .map(|&(conn, corr, ..)| (conn, corr))
+            .collect();
+        self.inflight_cp.retain(|k, _| active.contains(k));
+    }
+
+    fn prune_inflight_sql(&mut self) {
+        if self.inflight_sql.is_empty() {
+            return;
+        }
+        if self.gathers.is_empty() && self.join_gathers.is_empty() {
+            self.inflight_sql.clear();
+            return;
+        }
+        let mut active = HashSet::with_capacity(self.gathers.len() + self.join_gathers.len());
+        for g in self.gathers.values() {
+            active.insert((g.conn_id, g.correlation));
+        }
+        for g in self.join_gathers.values() {
+            active.insert((g.conn_id, g.correlation));
+        }
+        self.inflight_sql.retain(|k, _| active.contains(k));
+    }
 }
 
 impl Handler for MemberHandler {
@@ -151,6 +290,7 @@ impl Handler for MemberHandler {
                     } else {
                         self.broker.enqueue(conn, resp);
                     }
+                    self.inflight_pending.remove(&op_id);
                 }
             }
             Msg::Heartbeat {
@@ -177,6 +317,10 @@ impl Handler for MemberHandler {
             } => {
                 let info = MemberInfo::new(uuid, host, client_port, member_port, 0);
                 let ch = self.coord.on_join(info, outbox);
+                self.apply_change(ch, outbox);
+            }
+            Msg::Leave { uuid, join_id: _ } => {
+                let ch = self.coord.on_leave(uuid, outbox);
                 self.apply_change(ch, outbox);
             }
             Msg::MigrateChunk {
@@ -272,6 +416,7 @@ impl Handler for MemberHandler {
                 for (conn, bytes) in deliveries {
                     self.broker.enqueue(conn, bytes);
                 }
+                self.prune_inflight_cp();
             }
             Msg::SqlScatter { req_id, sql } => {
                 // Peer role: run the query over primary partitions only; always reply
@@ -284,6 +429,7 @@ impl Handler for MemberHandler {
             }
             Msg::SqlPartial { req_id, payload } => {
                 self.on_sql_partial(req_id, payload);
+                self.prune_inflight_sql();
             }
             Msg::SqlJoinScatter {
                 req_id,
@@ -333,14 +479,30 @@ impl Handler for MemberHandler {
             }
             Msg::SqlJoinResult { req_id, payload } => {
                 self.on_sql_join_result(req_id, payload);
+                self.prune_inflight_sql();
             }
             Msg::MigrateStart { .. } | Msg::Hello { .. } => {}
         }
     }
 
+    fn on_outbound_idle(&mut self, idle: bool) {
+        self.outbound_idle = idle;
+    }
+
+    fn wants_flush(&self) -> bool {
+        self.leaving
+    }
+
     fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> bool {
-        while let Some(job) = self.rx.pop() {
-            match job {
+        self.poll_resolved_peers();
+
+        while let Some(mut raw_job) = self.rx.pop() {
+            let mut inflight = None;
+            while let MemberJob::Tracked { job, guard } = raw_job {
+                inflight = inflight.or(Some(guard));
+                raw_job = *job;
+            }
+            match raw_job {
                 MemberJob::Replicate {
                     partition,
                     op_id,
@@ -349,6 +511,7 @@ impl Handler for MemberHandler {
                     response,
                     sync_gate,
                 } => {
+                    let guard = self.ensure_inflight(inflight);
                     let backups = self.coord.cluster.backups_of(partition);
                     if backups.is_empty() {
                         if let Some(gate) = sync_gate {
@@ -371,6 +534,8 @@ impl Handler for MemberHandler {
                             } else {
                                 self.broker.enqueue(conn, resp);
                             }
+                        } else if let Some(g) = guard {
+                            self.inflight_pending.insert(op_id, g);
                         }
                     }
                 }
@@ -390,7 +555,11 @@ impl Handler for MemberHandler {
                     kind,
                     command,
                 } => {
+                    let guard = self.ensure_inflight(inflight);
                     if let Some(cp) = self.cp.as_mut() {
+                        if let Some(g) = guard {
+                            self.inflight_cp.insert((conn_id, correlation), g);
+                        }
                         cp.submit_to(
                             &group,
                             CpReplySpec {
@@ -409,7 +578,12 @@ impl Handler for MemberHandler {
                     correlation,
                     sql,
                 } => {
+                    let guard = self.ensure_inflight(inflight);
+                    if let Some(g) = guard {
+                        self.inflight_sql.insert((conn_id, correlation), g);
+                    }
                     self.start_sql_scatter(conn_id, correlation, sql, outbox);
+                    self.prune_inflight_sql();
                 }
                 MemberJob::SqlJoin {
                     conn_id,
@@ -420,6 +594,10 @@ impl Handler for MemberHandler {
                     left_is_json,
                     right_is_json,
                 } => {
+                    let guard = self.ensure_inflight(inflight);
+                    if let Some(g) = guard {
+                        self.inflight_sql.insert((conn_id, correlation), g);
+                    }
                     self.start_sql_join(
                         SqlJoinReq {
                             conn_id,
@@ -434,16 +612,40 @@ impl Handler for MemberHandler {
                         },
                         outbox,
                     );
+                    self.prune_inflight_sql();
                 }
+                MemberJob::GracefulLeave(done_tx) => {
+                    if self.leaving {
+                        let _ = done_tx.try_send(());
+                    } else {
+                        self.was_alive_at_leave = self.coord.self_is_alive();
+                        let peers = self.coord.initiate_leave(outbox);
+                        self.leaving = true;
+                        self.leave_done = Some(done_tx);
+                        self.leave_deadline = Some(Instant::now() + LEAVE_TIMEOUT);
+                        self.leave_flushed_at = None;
+                        self.leave_had_peers = !peers.is_empty();
+                        self.leave_tick_count = 0;
+                    }
+                }
+                MemberJob::ResolvedPeers(resolved) => {
+                    self.apply_resolved_peers(resolved);
+                }
+                MemberJob::DiscoveredPeers(discovered) => {
+                    self.apply_discovered_peers(discovered);
+                }
+                MemberJob::Tracked { .. } => {}
             }
         }
         self.sweep_sql_timeouts();
+        self.prune_inflight_sql();
         for (op_id, conn, timeout_err) in self.pending.sweep_expired_with_ids(ACK_TIMEOUT_TICKS) {
             if let Some(gate) = self.sync_gates.remove(&op_id) {
                 gate.complete(false, Some(timeout_err), Some(&self.broker));
             } else {
                 self.broker.enqueue(conn, timeout_err);
             }
+            self.inflight_pending.remove(&op_id);
         }
         self.tick_migrations(outbox);
         // Drive the CP subsystem's clock and flush any committed client replies.
@@ -456,8 +658,39 @@ impl Handler for MemberHandler {
         for (conn, bytes) in cp_deliveries {
             self.broker.enqueue(conn, bytes);
         }
+        self.prune_inflight_cp();
+
+        self.dns_tick = self.dns_tick.wrapping_add(1);
+        if !self.leaving
+            && self.dns_resolver.is_some()
+            && ((self.dns_tick.is_multiple_of(250) && self.has_unresolved_hostnames())
+                || (self.dns_tick.is_multiple_of(2000) && self.has_any_hostnames()))
+        {
+            self.sync_peers();
+        }
+
         let ch = self.coord.on_tick(outbox);
         self.apply_change(ch, outbox);
+
+        if self.leaving {
+            self.leave_tick_count = self.leave_tick_count.saturating_add(1);
+            let view_excluded = self.was_alive_at_leave && !self.coord.self_is_alive();
+            let deadline_hit = self.leave_deadline.is_some_and(|d| Instant::now() >= d);
+            let flushed_grace = if !self.leave_had_peers {
+                true
+            } else if self.leave_tick_count >= 2 && self.outbound_idle {
+                let flushed_at = *self.leave_flushed_at.get_or_insert_with(Instant::now);
+                flushed_at.elapsed() >= LEAVE_FLUSH_GRACE
+            } else {
+                false
+            };
+            if view_excluded || deadline_hit || flushed_grace {
+                if let Some(tx) = self.leave_done.take() {
+                    let _ = tx.try_send(());
+                }
+                return false;
+            }
+        }
         true
     }
 }

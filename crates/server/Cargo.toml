@@ -2,6 +2,15 @@
 name = "server"
 edition.workspace = true
 version.workspace = true
+default-run = "bonsaigrid"
+
+[[bin]]
+name = "bonsaigrid"
+path = "src/main.rs"
+
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
 
 [dependencies]
 protocol = { path = "../protocol" }
@@ -16,6 +25,7 @@ security = { path = "../security" }
 persistence = { path = "../persistence" }
 raft = { path = "../raft" }
 wan = { path = "../wan" }
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 io-uring = "0.6"
 libc = "0.2"
 socket2 = { version = "0.5", features = ["all"] }

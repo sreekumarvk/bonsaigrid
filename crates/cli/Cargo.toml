@@ -1,0 +1,23 @@
+[package]
+name = "bonsai-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bonsai-cli"
+path = "src/main.rs"
+
+[dependencies]
+protocol = { path = "../protocol" }
+codecs = { path = "../codecs" }
+serialization = { path = "../serialization" }
+security = { path = "../security" }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-pemfile = "2"
+getrandom = "0.2"
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

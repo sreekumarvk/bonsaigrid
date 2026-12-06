@@ -1,0 +1,96 @@
+services:
+  bonsai-1:
+    build: .
+    container_name: bonsai-1
+    hostname: bonsai-1
+    # io_uring syscalls require unconfined seccomp (or a custom profile allowing io_uring_*).
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      BONSAI_BIND_HOST: "0.0.0.0"
+      BONSAI_ADVERTISE_HOST: "bonsai-1"
+      BONSAI_PEERS: "bonsai-1:5701,bonsai-2:5701,bonsai-3:5701"
+      BONSAI_CORES: "2"
+      BONSAI_BACKUPS: "1"
+      BONSAI_QUORUM: "2"
+    ports:
+      - "5701:5701"
+    healthcheck:
+      test: ["CMD", "bonsai-cli", "health", "--addr", "127.0.0.1:5701"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    stop_grace_period: 15s
+    networks:
+      - bonsaigrid
+
+  bonsai-2:
+    build: .
+    container_name: bonsai-2
+    hostname: bonsai-2
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      BONSAI_BIND_HOST: "0.0.0.0"
+      BONSAI_ADVERTISE_HOST: "bonsai-2"
+      BONSAI_PEERS: "bonsai-1:5701,bonsai-2:5701,bonsai-3:5701"
+      BONSAI_CORES: "2"
+      BONSAI_BACKUPS: "1"
+      BONSAI_QUORUM: "2"
+    ports:
+      - "5702:5701"
+    healthcheck:
+      test: ["CMD", "bonsai-cli", "health", "--addr", "127.0.0.1:5701"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    stop_grace_period: 15s
+    networks:
+      - bonsaigrid
+
+  bonsai-3:
+    build: .
+    container_name: bonsai-3
+    hostname: bonsai-3
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      BONSAI_BIND_HOST: "0.0.0.0"
+      BONSAI_ADVERTISE_HOST: "bonsai-3"
+      BONSAI_PEERS: "bonsai-1:5701,bonsai-2:5701,bonsai-3:5701"
+      BONSAI_CORES: "2"
+      BONSAI_BACKUPS: "1"
+      BONSAI_QUORUM: "2"
+    ports:
+      - "5703:5701"
+    healthcheck:
+      test: ["CMD", "bonsai-cli", "health", "--addr", "127.0.0.1:5701"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    stop_grace_period: 15s
+    networks:
+      - bonsaigrid
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: bonsai-prometheus
+    profiles:
+      - observability
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - bonsai-1
+      - bonsai-2
+      - bonsai-3
+    networks:
+      - bonsaigrid
+
+networks:
+  bonsaigrid:
+    driver: bridge

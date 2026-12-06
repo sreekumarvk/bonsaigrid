@@ -27,6 +27,32 @@ fn cp_unavailable(corr: i64) -> Vec<Vec<Frame>> {
     vec![e]
 }
 
+fn cp_queue_saturated(corr: i64) -> Vec<Vec<Frame>> {
+    let mut e = error_response(
+        42,
+        "com.hazelcast.cp.exception.CPSubsystemException",
+        "CP subsystem queue saturated",
+    );
+    set_correlation_id(&mut e, corr);
+    vec![e]
+}
+
+fn submit_cp_or_err(
+    rep: &Replicator,
+    group: &str,
+    conn_id: u64,
+    corr: i64,
+    resp_type: i32,
+    kind: crate::member_thread::ReplyKind,
+    command: Vec<u8>,
+) -> Vec<Vec<Frame>> {
+    if rep.submit_cp(group, conn_id, corr, resp_type, kind, command) {
+        vec![] // deferred: delivered after lease-read or Raft commit
+    } else {
+        cp_queue_saturated(corr)
+    }
+}
+
 /// Dispatch an AtomicLong CP request (linearizable reads served via `has_read_lease`
 /// in `cp_driver` when leader holds a valid lease; writes replicate via Raft).
 fn cp_atomiclong(
@@ -56,8 +82,15 @@ fn cp_atomiclong(
         Op::CompareAndSet(e, u) => (AlOp::CompareAndSet(e, u), ReplyKind::Bool),
     };
     let command = raft::cp::al_command(&dec.name, &op);
-    rep.submit_cp(&cp_group_name(req), conn_id, corr, resp_type, kind, command);
-    vec![] // deferred: delivered after lease-read or Raft commit
+    submit_cp_or_err(
+        rep,
+        &cp_group_name(req),
+        conn_id,
+        corr,
+        resp_type,
+        kind,
+        command,
+    )
 }
 
 fn cp_cpmap(
@@ -87,15 +120,15 @@ fn cp_cpmap(
         R::CompareAndSet(k, e, n) => (MapOp::CompareAndSet(k, e, n), ReplyKind::Bool),
         R::PutIfAbsent(k, v) => (MapOp::PutIfAbsent(k, v), ReplyKind::Data),
     };
-    rep.submit_cp(
+    submit_cp_or_err(
+        rep,
         &cp_group_name(req),
         conn_id,
         corr,
         resp_type,
         kind,
         raft::cp::cm_command(&dec.name, &op),
-    );
-    vec![]
+    )
 }
 
 fn cp_atomicref(
@@ -124,8 +157,15 @@ fn cp_atomicref(
         ArReq::Contains { value } => (ArOp::Contains(value), ReplyKind::Bool),
     };
     let command = raft::cp::ar_command(&dec.name, &op);
-    rep.submit_cp(&cp_group_name(req), conn_id, corr, resp_type, kind, command);
-    vec![]
+    submit_cp_or_err(
+        rep,
+        &cp_group_name(req),
+        conn_id,
+        corr,
+        resp_type,
+        kind,
+        command,
+    )
 }
 
 fn cp_counter(
@@ -198,8 +238,15 @@ fn cp_counter(
             ReplyKind::Int,
         ),
     };
-    rep.submit_cp(&cp_group_name(req), conn_id, corr, resp_type, kind, command);
-    vec![]
+    submit_cp_or_err(
+        rep,
+        &cp_group_name(req),
+        conn_id,
+        corr,
+        resp_type,
+        kind,
+        command,
+    )
 }
 
 fn cp_fencedlock(
@@ -228,8 +275,15 @@ fn cp_fencedlock(
         FlReq::GetLockOwnershipState => (FlOp::GetLockOwnershipState, ReplyKind::LockOwnership),
     };
     let command = raft::cp::fl_command(&dec.name, &op);
-    rep.submit_cp(&cp_group_name(req), conn_id, corr, resp_type, kind, command);
-    vec![]
+    submit_cp_or_err(
+        rep,
+        &cp_group_name(req),
+        conn_id,
+        corr,
+        resp_type,
+        kind,
+        command,
+    )
 }
 
 fn cp_session(
@@ -256,15 +310,15 @@ fn cp_session(
         R::Heartbeat(id) => (SessOp::Heartbeat(id), ReplyKind::Void),
         R::GenerateThreadId => (SessOp::GenerateThreadId, ReplyKind::Long),
     };
-    rep.submit_cp(
+    submit_cp_or_err(
+        rep,
         &cp_group_name(req),
         conn_id,
         corr,
         resp_type,
         kind,
         raft::cp::sess_command(&op),
-    );
-    vec![]
+    )
 }
 
 pub(super) fn handle_cp(

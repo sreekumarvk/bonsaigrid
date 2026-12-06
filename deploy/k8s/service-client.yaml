@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: bonsaigrid
+  labels:
+    app.kubernetes.io/name: bonsaigrid
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: bonsaigrid
+  ports:
+    - name: client
+      port: 5701
+      targetPort: 5701
+      protocol: TCP

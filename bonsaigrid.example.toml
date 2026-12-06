@@ -1,0 +1,149 @@
+# BonsaiGrid Server Configuration Example
+#
+# Precedence (highest to lowest):
+#   1. CLI flags (--client-port, --cores, ...)
+#   2. Environment variables (BONSAI_CLIENT_PORT, BONSAI_CORES, ...)
+#   3. This TOML file (--config / BONSAI_CONFIG)
+#   4. Built-in defaults
+#
+# All section names and keys are strictly validated at startup; unknown keys,
+# duplicate keys, type mismatches, or invalid values exit with code 2.
+
+[server]
+# Address/interface to bind client, HTTP health/metrics, and member listeners.
+bind_host = "127.0.0.1"
+
+# Address advertised to clients and peer members.
+# When unset or empty, defaults to "127.0.0.1" if bind_host is "0.0.0.0",
+# "::1" if bind_host is "::", or bind_host otherwise.
+# advertise_host = "node-1.bonsaigrid.internal"
+
+# Client protocol (Hazelcast CP2, Memcache, RESP, HTTP health/metrics) port.
+client_port = 5701
+
+# Internal member-to-member mesh port.
+member_port = 7701
+
+# Starting port for thread-per-core (TPC) listeners (tpc_base_port .. tpc_base_port + cores - 1).
+tpc_base_port = 12000
+
+# Number of pinned io_uring reactor cores (1..=256).
+# Defaults: min(detected_cpus, 8) for single-node; 1 for multi-node unless set.
+# cores = 4
+
+# Graceful shutdown client drain timeout and WAN flush timeout (ms, >= 1).
+shutdown_drain_ms = 5000
+shutdown_wan_timeout_ms = 5000
+
+# Verify partition ownership on MapPut hot path (false by default).
+verify_partition = false
+
+[cluster]
+# Logical cluster name clients must present during authentication.
+name = "dev"
+
+# Expected bootstrap cluster size (>= 1).
+members = 1
+
+# Explicit zero-based member index (optional; auto-detected from peers/advertise_host if unset).
+# member_index = 0
+
+# Explicit peer list: entries formatted as "host", "host:client_port",
+# or "host:client_port@member_port" (IPv6 as "[addr]:port[@mport]").
+# Mutually exclusive with discover_dns.
+peers = []
+
+# DNS / Kubernetes headless Service name for peer discovery ("host" or "host:port").
+# Mutually exclusive with non-empty peers.
+discover_dns = ""
+
+# Startup wait for DNS peers (ms) and background DNS refresh interval (ms, >= 100).
+discover_wait_ms = 2000
+discover_interval_ms = 2000
+
+# Synchronous backup replica count per partition (0..=6; effective 0 in single-node).
+backups = 1
+
+# Minimum live members required to accept writes (>= 1).
+# Defaults to strict majority: (total / 2) + 1.
+# quorum = 2
+
+# Heartbeat interval (ms, >= 1) and failure-detection timeout (ms, > hb_interval_ms).
+hb_interval_ms = 500
+hb_timeout_ms = 3000
+
+# Split-brain heal merge policy: "LatestUpdate" or "PutIfAbsent".
+merge_policy = "LatestUpdate"
+
+[cp]
+# Enable Raft-backed CP Subsystem (AtomicLong, AtomicReference, CountDownLatch, Semaphore, FencedLock).
+enabled = false
+
+# Raft group size (>= 1; defaults to cluster size).
+# group_size = 3
+
+# Durable Raft log directory (defaults to <persistence.dir>/cp/member-<index> if unset).
+# dir = "/var/lib/bonsaigrid/cp"
+
+[persistence]
+# Hot Restart WAL + snapshot durability mode: "none", "async", or "sync".
+mode = "none"
+
+# Directory for WAL segments and snapshots (required when mode != "none").
+# dir = "/var/lib/bonsaigrid/data"
+
+# Async WAL fsync interval (ms, >= 1) and snapshot rotation threshold (MiB, >= 1).
+flush_ms = 10
+snapshot_mb = 64
+
+[security]
+# TLS 1.3 mode for client & member listeners: "disabled", "permissive", or "required".
+tls_mode = "disabled"
+
+# PEM certificate chain, private key, and CA bundle paths (required when tls_mode != "disabled").
+# tls_cert = "/etc/bonsaigrid/tls/tls.crt"
+# tls_key = "/etc/bonsaigrid/tls/tls.key"
+# tls_ca = "/etc/bonsaigrid/tls/ca.crt"
+# tls_client_ca = "/etc/bonsaigrid/tls/client-ca.crt"
+
+# Optional RBAC security JSON policy file path.
+# config = "/etc/bonsaigrid/security.json"
+
+# Worker thread count for PBKDF2 / certificate auth offload (1..=256).
+auth_threads = 4
+
+# Optional single-user basic credentials (pass is required when user is set).
+# user = "bonsai"
+# pass = "change-me"
+
+# Optional Bearer token protecting HTTP POST /cluster/promote.
+# admin_token = "change-me-admin-token"
+
+[wan]
+# Inbound WAN replication listener port (1..=65535).
+port = 7801
+
+# Remote WAN cluster endpoints ("host:port"). Empty disables WAN replication.
+targets = []
+
+# Durable outbound WAN queue directory.
+dir = "./wan-data"
+
+# Outbound batch size (>= 1), queue bound in MiB (>= 1), and poll interval (ms, >= 1).
+batch = 256
+queue_mb = 256
+poll_ms = 50
+
+# Queue-full backpressure policy: "throw" or "drop-oldest".
+backpressure = "throw"
+
+# WAN link mTLS mode: "disabled", "permissive", or "required".
+tls_mode = "disabled"
+
+# WAN TLS PEM paths (fall back to [security] tls_cert / tls_key / tls_ca if unset).
+# tls_cert = "/etc/bonsaigrid/wan/tls.crt"
+# tls_key = "/etc/bonsaigrid/wan/tls.key"
+# tls_ca = "/etc/bonsaigrid/wan/tls.ca"
+
+# Optional shared authentication token for WAN connections.
+# token = "change-me-wan-token"

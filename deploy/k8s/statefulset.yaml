@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bonsaigrid
+  labels:
+    app.kubernetes.io/name: bonsaigrid
+spec:
+  serviceName: bonsaigrid-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  terminationGracePeriodSeconds: 30
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bonsaigrid
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bonsaigrid
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5701"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        fsGroup: 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        # io_uring syscalls require Unconfined or a custom seccomp profile permitting io_uring_*.
+        seccompProfile:
+          type: Unconfined
+      containers:
+        - name: bonsaigrid
+          image: bonsaigrid:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config
+            - /etc/bonsaigrid/bonsaigrid.toml
+          ports:
+            - name: client
+              containerPort: 5701
+              protocol: TCP
+            - name: member
+              containerPort: 7701
+              protocol: TCP
+            - name: wan
+              containerPort: 7801
+              protocol: TCP
+            - name: tpc-0
+              containerPort: 12000
+              protocol: TCP
+            - name: tpc-1
+              containerPort: 12001
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: BONSAI_BIND_HOST
+              value: "0.0.0.0"
+            - name: BONSAI_ADVERTISE_HOST
+              value: "$(POD_NAME).bonsaigrid-headless.$(POD_NAMESPACE).svc.cluster.local"
+            - name: BONSAI_DISCOVER_DNS
+              value: "bonsaigrid-headless.$(POD_NAMESPACE).svc.cluster.local"
+          readinessProbe:
+            httpGet:
+              path: /hazelcast/health/ready
+              port: 5701
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /hazelcast/health/node-state
+              port: 5701
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/bonsaigrid
+            - name: config
+              mountPath: /etc/bonsaigrid
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: bonsaigrid-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi

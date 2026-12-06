@@ -14,8 +14,9 @@ use protocol::frame::{message_len, UNFRAGMENTED};
 use security::tls::{Handshake, TlsAcceptor, TlsMode};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Per-connection transport-security state.
 enum ConnTls {
@@ -50,6 +51,7 @@ const ACCEPT_BASE: u64 = u64::MAX - 255;
 // Periodic timer used to flush cross-connection events even when a connection
 // has no socket activity of its own.
 const TIMEOUT_UD: u64 = ACCEPT_BASE - 1;
+const ACCEPT_CANCEL_UD: u64 = ACCEPT_BASE - 2;
 const EVENTFD_UD: u64 = ((ACCEPT_BASE - 8) & !OP_MASK) | OP_EVENTFD;
 
 const RECV_BUF: usize = 64 * 1024;
@@ -213,6 +215,9 @@ pub struct ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick> {
     pub tls: Option<TlsAcceptor>,
     pub broker: Option<Arc<EventBroker>>,
     pub auth_offload: Option<Box<dyn AuthOffload>>,
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
+    pub inflight_deferred: Option<Arc<AtomicUsize>>,
+    pub shutdown_drain_ms: u64,
 }
 
 impl<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>
@@ -246,6 +251,9 @@ where
             tls: None,
             broker: None,
             auth_offload: None,
+            shutdown_flag: None,
+            inflight_deferred: None,
+            shutdown_drain_ms: 5000,
         }
     }
 
@@ -261,6 +269,21 @@ where
 
     pub fn with_auth_offload(mut self, auth_offload: Option<Box<dyn AuthOffload>>) -> Self {
         self.auth_offload = auth_offload;
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown_flag: Option<Arc<AtomicBool>>) -> Self {
+        self.shutdown_flag = shutdown_flag;
+        self
+    }
+
+    pub fn with_inflight_counter(mut self, inflight: Option<Arc<AtomicUsize>>) -> Self {
+        self.inflight_deferred = inflight;
+        self
+    }
+
+    pub fn with_shutdown_drain_ms(mut self, drain_ms: u64) -> Self {
+        self.shutdown_drain_ms = drain_ms.max(1);
         self
     }
 }
@@ -420,6 +443,22 @@ impl Drop for WakeupGuard<'_> {
     }
 }
 
+fn conn_has_complete_request(c: &Conn) -> bool {
+    if c.acc.is_empty() {
+        return false;
+    }
+    match c.mode {
+        Mode::Unknown => false,
+        Mode::Binary => message_len(&c.acc).is_some(),
+        Mode::Http => find_subslice(&c.acc, b"\r\n\r\n").is_some(),
+        Mode::Memcache => matches!(
+            crate::memcache::frame(&c.acc),
+            crate::memcache::Frame::Have(_)
+        ),
+        Mode::Resp => matches!(crate::resp::frame(&c.acc), crate::resp::Frame::Have(_)),
+    }
+}
+
 /// Extended reactor entrypoint supporting HTTP `(method, path, auth_header)`,
 /// per-connection Memcache/RESP `(conn_id, peer_cert)` context, `EventBroker`
 /// `eventfd` wakeup, and off-reactor PBKDF2 `AuthOffload`.
@@ -437,11 +476,15 @@ where
     FTick: FnMut(),
 {
     let fds: Vec<RawFd> = listeners.iter().map(|l| l.as_raw_fd()).collect();
-    let mut ring = IoUring::new(4096)?;
+    // Declare connection storage before `ring` so `IoUring` drops first on forced exit.
     let mut conns: Vec<Option<Conn>> = Vec::new();
+    let mut retired_conns: Vec<Conn> = Vec::new();
+    let mut ring = IoUring::new(4096)?;
     let mut conn_slots: HashMap<u64, usize> = HashMap::new();
     let mut free: Vec<usize> = Vec::new();
     let mut pending: VecDeque<squeue::Entry> = VecDeque::new();
+    let mut accept_active = vec![true; fds.len()];
+    let mut accept_cancel_submitted = vec![false; fds.len()];
 
     let wake_efd = Arc::new(EventFd::new()?);
     if let Some(b) = cfg.broker.as_ref() {
@@ -471,9 +514,97 @@ where
     pending.push_back(opcode::Timeout::new(&tick).build().user_data(TIMEOUT_UD));
 
     let mut flush_events = false;
+    let mut draining = false;
+    let mut drain_deadline: Option<Instant> = None;
+
     loop {
+        if !draining
+            && cfg
+                .shutdown_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            draining = true;
+            drain_deadline =
+                Some(Instant::now() + Duration::from_millis(cfg.shutdown_drain_ms.max(1)));
+            for i in 0..fds.len() {
+                if accept_active[i] && !accept_cancel_submitted[i] {
+                    accept_cancel_submitted[i] = true;
+                    pending.push_back(
+                        opcode::AsyncCancel::new(ACCEPT_BASE + i as u64)
+                            .build()
+                            .user_data(ACCEPT_CANCEL_UD),
+                    );
+                }
+            }
+        }
+
+        if draining {
+            let deferred = cfg
+                .inflight_deferred
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Acquire));
+            if deferred == 0 && conn_slots.is_empty() {
+                let _ = flush(&mut ring, &mut pending);
+                let _ = ring.submit();
+                drop(ring);
+                drop(retired_conns);
+                return Ok(());
+            }
+            if drain_deadline.is_some_and(|d| Instant::now() >= d) {
+                for slot in conns.iter_mut() {
+                    if let Some(c) = slot.take() {
+                        conn_slots.remove(&c.conn_id);
+                        (cfg.on_close)(c.conn_id);
+                        unsafe { libc::close(c.fd) };
+                        retired_conns.push(c);
+                    }
+                }
+                drop(ring);
+                drop(retired_conns);
+                return Ok(());
+            }
+        }
+
         flush(&mut ring, &mut pending)?;
-        ring.submit_and_wait(1)?;
+        loop {
+            match ring.submit_and_wait(1) {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    let should_wake = (!draining
+                        && cfg
+                            .shutdown_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire)))
+                        || (draining && drain_deadline.is_some_and(|d| Instant::now() >= d));
+                    if should_wake {
+                        break;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if !draining
+            && cfg
+                .shutdown_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            draining = true;
+            drain_deadline =
+                Some(Instant::now() + Duration::from_millis(cfg.shutdown_drain_ms.max(1)));
+            for i in 0..fds.len() {
+                if accept_active[i] && !accept_cancel_submitted[i] {
+                    accept_cancel_submitted[i] = true;
+                    pending.push_back(
+                        opcode::AsyncCancel::new(ACCEPT_BASE + i as u64)
+                            .build()
+                            .user_data(ACCEPT_CANCEL_UD),
+                    );
+                }
+            }
+        }
 
         let cqes: Vec<(u64, i32, u32)> = ring
             .completion()
@@ -491,43 +622,56 @@ where
                 arm_eventfd(&wake_efd, &mut efd_buf, &mut pending);
                 continue;
             }
+            if ud == ACCEPT_CANCEL_UD {
+                continue;
+            }
             if ud >= ACCEPT_BASE {
                 let idx = (ud - ACCEPT_BASE) as usize;
-                // Multishot: only re-arm if the kernel won't keep delivering.
+                // Multishot: only re-arm if the kernel won't keep delivering and not draining.
                 if !io_uring::cqueue::more(flags) {
-                    pending.push_back(
-                        opcode::AcceptMulti::new(types::Fd(fds[idx]))
-                            .build()
-                            .user_data(ud),
-                    );
+                    if draining {
+                        if idx < accept_active.len() {
+                            accept_active[idx] = false;
+                        }
+                    } else {
+                        pending.push_back(
+                            opcode::AcceptMulti::new(types::Fd(fds[idx]))
+                                .build()
+                                .user_data(ud),
+                        );
+                    }
                 }
                 if res >= 0 {
                     let fd = res as RawFd;
-                    match initial_tls(&cfg.tls) {
-                        Ok(conn_tls) => {
-                            {
-                                let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-                                let _ = s.set_nodelay(true);
-                                let _ = s.into_raw_fd();
+                    if draining {
+                        unsafe { libc::close(fd) };
+                    } else {
+                        match initial_tls(&cfg.tls) {
+                            Ok(conn_tls) => {
+                                {
+                                    let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+                                    let _ = s.set_nodelay(true);
+                                    let _ = s.into_raw_fd();
+                                }
+                                let c = Conn::new(fd, conn_tls);
+                                let cid = c.conn_id;
+                                let id = match free.pop() {
+                                    Some(i) => {
+                                        conns[i] = Some(c);
+                                        i
+                                    }
+                                    None => {
+                                        conns.push(Some(c));
+                                        conns.len() - 1
+                                    }
+                                };
+                                conn_slots.insert(cid, id);
+                                arm_recv(&mut conns, id, &mut pending);
                             }
-                            let c = Conn::new(fd, conn_tls);
-                            let cid = c.conn_id;
-                            let id = match free.pop() {
-                                Some(i) => {
-                                    conns[i] = Some(c);
-                                    i
-                                }
-                                None => {
-                                    conns.push(Some(c));
-                                    conns.len() - 1
-                                }
-                            };
-                            conn_slots.insert(cid, id);
-                            arm_recv(&mut conns, id, &mut pending);
-                        }
-                        Err(_) => {
-                            // Fail closed: never fall back to plaintext under Required TLS.
-                            unsafe { libc::close(fd) };
+                            Err(_) => {
+                                // Fail closed: never fall back to plaintext under Required TLS.
+                                unsafe { libc::close(fd) };
+                            }
                         }
                     }
                 }
@@ -642,9 +786,12 @@ where
         }
 
         // On timer tick or eventfd wakeup, run on_tick and flush queued events.
+        let drain_broker_now = flush_events || draining;
         if flush_events {
             flush_events = false;
             (cfg.on_tick)();
+        }
+        if drain_broker_now {
             for id in 0..conns.len() {
                 let ready = matches!(
                     conns.get(id),
@@ -668,6 +815,50 @@ where
                 } else {
                     maybe_arm_send(&mut conns, id, &mut pending);
                 }
+            }
+        }
+
+        if draining {
+            let deferred = cfg
+                .inflight_deferred
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Acquire));
+            if deferred == 0 {
+                // Close idle keepalive connections promptly so they do not stall shutdown.
+                for id in 0..conns.len() {
+                    let idle = conns.get(id).and_then(|c| c.as_ref()).is_some_and(|c| {
+                        !c.closing
+                            && !c.auth_inflight
+                            && c.out.is_empty()
+                            && c.sendbuf.is_empty()
+                            && c.inflight_send == 0
+                            && !conn_has_complete_request(c)
+                    });
+                    if idle {
+                        start_close(&mut conns, id, &mut pending);
+                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    }
+                }
+            }
+            if deferred == 0 && conn_slots.is_empty() {
+                let _ = flush(&mut ring, &mut pending);
+                let _ = ring.submit();
+                drop(ring);
+                drop(retired_conns);
+                return Ok(());
+            }
+            if drain_deadline.is_some_and(|d| Instant::now() >= d) {
+                for slot in conns.iter_mut() {
+                    if let Some(c) = slot.take() {
+                        conn_slots.remove(&c.conn_id);
+                        (cfg.on_close)(c.conn_id);
+                        unsafe { libc::close(c.fd) };
+                        retired_conns.push(c);
+                    }
+                }
+                drop(ring);
+                drop(retired_conns);
+                return Ok(());
             }
         }
     }
@@ -700,6 +891,9 @@ fn flush(ring: &mut IoUring, pending: &mut VecDeque<squeue::Entry>) -> std::io::
         }
         if pushed == 0 {
             if let Err(err) = ring.submit() {
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.raw_os_error() == Some(libc::EBUSY) {
                     // Completion queue full: drain CQEs first on next loop turn.
                     break;
@@ -1787,5 +1981,140 @@ mod tests {
         assert_eq!(conns[0].as_ref().unwrap().acc, b"ECHO hi\r\n");
 
         conns[0].take();
+    }
+
+    fn framed_dummy_msg() -> Vec<u8> {
+        use protocol::fixed::write_i32_le;
+        use protocol::frame::{write_message, Frame, UNFRAGMENTED};
+        let mut c = vec![0u8; 24];
+        write_i32_le(&mut c, 0, 66048);
+        write_message(&[Frame {
+            flags: UNFRAGMENTED,
+            content: c,
+        }])
+    }
+
+    #[test]
+    fn run_ex_exits_cleanly_on_shutdown_with_idle_keepalive_fast_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = Arc::new(EventBroker::new((1, 1)));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicUsize::new(0));
+
+        let b_srv = broker.clone();
+        let sf_srv = shutdown_flag.clone();
+        let cl_srv = closed.clone();
+        let jh = std::thread::spawn(move || {
+            run_ex(
+                vec![listener],
+                ReactorConfig::new(
+                    |_msg, _cid, _pc, out| out.extend_from_slice(b"OK"),
+                    |_m, _p, _a| (404, "text/plain", "no".into()),
+                    |_cmd, _cid, _pc, _out| false,
+                    |_cmd, _cid, _pc, _out| false,
+                    |_cid, _out| {},
+                    move |_cid| {
+                        cl_srv.fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {},
+                )
+                .with_broker(Some(b_srv))
+                .with_shutdown(Some(sf_srv))
+                .with_shutdown_drain_ms(5000),
+            )
+        });
+
+        // Open an idle keepalive Binary connection and complete one request.
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sock.write_all(b"CP2").unwrap();
+        sock.write_all(&framed_dummy_msg()).unwrap();
+        sock.flush().unwrap();
+        let mut ack = [0u8; 2];
+        sock.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"OK");
+
+        // Trigger shutdown while the keepalive client remains connected and idle.
+        let start = Instant::now();
+        shutdown_flag.store(true, Ordering::Release);
+        broker.wake_reactors();
+
+        jh.join().unwrap().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "idle keepalive connection must not stall shutdown for 5000ms (elapsed {:?})",
+            start.elapsed()
+        );
+        assert_eq!(closed.load(Ordering::Relaxed), 1);
+
+        // Listener must no longer accept new connections and socket should see EOF.
+        let mut eof_buf = [0u8; 8];
+        assert_eq!(sock.read(&mut eof_buf).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn run_ex_drains_inflight_deferred_before_exiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = Arc::new(EventBroker::new((1, 1)));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let inflight = Arc::new(AtomicUsize::new(0));
+
+        let b_srv = broker.clone();
+        let b_disp = broker.clone();
+        let b_drain = broker.clone();
+        let sf_srv = shutdown_flag.clone();
+        let inf_srv = inflight.clone();
+        let inf_disp = inflight.clone();
+        let jh = std::thread::spawn(move || {
+            run_ex(
+                vec![listener],
+                ReactorConfig::new(
+                    move |_msg, cid, _pc, _out| {
+                        inf_disp.fetch_add(1, Ordering::Relaxed);
+                        let b = b_disp.clone();
+                        let inf = inf_disp.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(80));
+                            b.enqueue(cid, b"DEFERRED_DONE".to_vec());
+                            inf.fetch_sub(1, Ordering::Release);
+                        });
+                    },
+                    |_m, _p, _a| (404, "text/plain", "no".into()),
+                    |_cmd, _cid, _pc, _out| false,
+                    |_cmd, _cid, _pc, _out| false,
+                    move |cid, out| {
+                        for ev in b_drain.drain(cid) {
+                            out.extend_from_slice(&ev);
+                        }
+                    },
+                    |_cid| {},
+                    || {},
+                )
+                .with_broker(Some(b_srv))
+                .with_shutdown(Some(sf_srv))
+                .with_inflight_counter(Some(inf_srv))
+                .with_shutdown_drain_ms(5000),
+            )
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.write_all(b"CP2").unwrap();
+        sock.write_all(&framed_dummy_msg()).unwrap();
+        sock.flush().unwrap();
+
+        // Give the reactor a brief moment to accept & start the deferred op, then shut down.
+        std::thread::sleep(Duration::from_millis(20));
+        shutdown_flag.store(true, Ordering::Release);
+        broker.wake_reactors();
+
+        let mut got = Vec::new();
+        sock.read_to_end(&mut got).unwrap();
+        assert_eq!(&got, b"DEFERRED_DONE");
+
+        jh.join().unwrap().unwrap();
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
     }
 }

@@ -143,6 +143,8 @@ pub enum Msg {
     /// Distributed SQL JOIN Phase 3: shuffle target sends joined batch or error
     /// back to coordinator.
     SqlJoinResult { req_id: u64, payload: Vec<u8> },
+    /// A member is gracefully leaving the cluster.
+    Leave { uuid: (i64, i64), join_id: u64 },
 }
 
 const KIND_HELLO: u8 = 0;
@@ -167,6 +169,7 @@ const KIND_MIG_END_ACK: u8 = 18;
 const KIND_SQL_JOIN_SCATTER: u8 = 19;
 const KIND_SQL_JOIN_SHUFFLE: u8 = 20;
 const KIND_SQL_JOIN_RESULT: u8 = 21;
+const KIND_LEAVE: u8 = 22;
 
 fn put_values(out: &mut Vec<u8>, values: &[Vec<u8>]) {
     put_u32(out, values.len() as u32);
@@ -430,6 +433,11 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             put_u64(&mut body, *req_id);
             put_blob(&mut body, payload);
         }
+        Msg::Leave { uuid, join_id } => {
+            body.push(KIND_LEAVE);
+            put_uuid(&mut body, *uuid);
+            put_u64(&mut body, *join_id);
+        }
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     put_u32(&mut frame, body.len() as u32);
@@ -690,6 +698,10 @@ fn decode_body(kind: u8, r: &mut Reader<'_>) -> Option<Msg> {
             req_id: r.u64()?,
             payload: r.blob()?,
         },
+        KIND_LEAVE => Msg::Leave {
+            uuid: r.uuid()?,
+            join_id: r.u64()?,
+        },
         _ => return None,
     };
     Some(msg)
@@ -831,6 +843,10 @@ mod tests {
                 partition: 5,
                 entries: vec![("mm".into(), b"k".to_vec(), vec![b"a".to_vec()])],
             },
+            Msg::Leave {
+                uuid: (1, 2),
+                join_id: 3,
+            },
         ];
         for m in msgs {
             let b = encode(&m);
@@ -944,5 +960,14 @@ mod tests {
             try_decode(&join_res[..join_res.len() - 1]),
             Err(DecodeError::Incomplete)
         );
+
+        // Truncated Leave frame body (valid outer length, missing join_id).
+        let mut bad_leave = vec![0, 0, 0, 17, KIND_LEAVE];
+        bad_leave.extend_from_slice(&1i64.to_be_bytes());
+        bad_leave.extend_from_slice(&2i64.to_be_bytes());
+        assert!(matches!(
+            try_decode(&bad_leave),
+            Err(DecodeError::Malformed(_))
+        ));
     }
 }

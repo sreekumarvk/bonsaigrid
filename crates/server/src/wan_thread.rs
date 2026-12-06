@@ -9,9 +9,9 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use security::tls::{self, Handshake, MemberTls, TlsMode};
 use store::Store;
@@ -121,6 +121,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+fn read_retry_eintr(sock: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match (&*sock).read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
 struct WanStream {
     sock: TcpStream,
     hs: Option<Handshake>,
@@ -162,7 +171,7 @@ impl WanStream {
         }
 
         loop {
-            let n = (&sock).read(&mut tmp)?;
+            let n = read_retry_eintr(&sock, &mut tmp)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -211,7 +220,7 @@ impl Read for WanStream {
                 if hs.peer_closed() {
                     return Ok(0);
                 }
-                let n = self.sock.read(&mut tmp)?;
+                let n = read_retry_eintr(&self.sock, &mut tmp)?;
                 if n == 0 {
                     if hs.has_buffered_tls() {
                         return Err(io::Error::new(
@@ -243,7 +252,7 @@ impl Read for WanStream {
                 }
             }
         } else {
-            self.sock.read(buf)
+            read_retry_eintr(&self.sock, buf)
         }
     }
 }
@@ -259,7 +268,12 @@ impl Write for WanStream {
             (&self.sock).write_all(&cipher)?;
             Ok(buf.len())
         } else {
-            self.sock.write(buf)
+            loop {
+                match self.sock.write(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    res => return res,
+                }
+            }
         }
     }
 
@@ -298,15 +312,17 @@ fn read_frame_bounded(r: &mut impl Read, max_bytes: usize) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
-fn connect_target(
+fn connect_target_with_timeout(
     target: &str,
     tls: Option<&MemberTls>,
     token: Option<&str>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
 ) -> io::Result<WanStream> {
     let mut last_err = None;
     let mut stream_opt = None;
     for addr in target.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
             Ok(s) => {
                 stream_opt = Some(s);
                 break;
@@ -322,8 +338,8 @@ fn connect_target(
             }))
         }
     };
-    sock.set_read_timeout(Some(IO_TIMEOUT))?;
-    sock.set_write_timeout(Some(IO_TIMEOUT))?;
+    sock.set_read_timeout(Some(io_timeout))?;
+    sock.set_write_timeout(Some(io_timeout))?;
     let _ = sock.set_nodelay(true);
 
     let mut stream = match tls {
@@ -351,6 +367,14 @@ fn connect_target(
     Ok(stream)
 }
 
+fn connect_target(
+    target: &str,
+    tls: Option<&MemberTls>,
+    token: Option<&str>,
+) -> io::Result<WanStream> {
+    connect_target_with_timeout(target, tls, token, CONNECT_TIMEOUT, IO_TIMEOUT)
+}
+
 /// Ship one already-encoded `WanMsg::Batch` over a persistent pooled `WanStream`.
 fn ship_batch_on(stream: &mut WanStream, wire_bytes: &[u8]) -> io::Result<u64> {
     write_frame(stream, wire_bytes)?;
@@ -368,9 +392,41 @@ impl Drop for ConnGuard {
     }
 }
 
+/// Handle for requesting graceful shutdown of both inbound and outbound WAN threads.
+#[derive(Clone)]
+pub struct WanShutdownHandle {
+    stop: Arc<AtomicBool>,
+    inbound_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl WanShutdownHandle {
+    /// Signal the WAN inbound listener and outbound drain/ship loop to shut down.
+    pub fn request_shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once shutdown has been requested.
+    pub fn is_shutdown(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Join the inbound WAN listener thread if not already joined.
+    pub fn join_inbound(&self) {
+        if let Some(h) = self.inbound_handle.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Inbound listener: enforce bounded concurrency, optional TLS/auth, and apply
 /// each received batch via `WanConsumer`.
-fn inbound_loop(listen: u16, store: Arc<Store>, tls: Option<MemberTls>, token: Option<String>) {
+fn inbound_loop(
+    listen: u16,
+    store: Arc<Store>,
+    tls: Option<MemberTls>,
+    token: Option<String>,
+    stop: Arc<AtomicBool>,
+) {
     let l = match TcpListener::bind(("0.0.0.0", listen)) {
         Ok(l) => l,
         Err(e) => {
@@ -378,24 +434,54 @@ fn inbound_loop(listen: u16, store: Arc<Store>, tls: Option<MemberTls>, token: O
             return;
         }
     };
+    if let Err(e) = l.set_nonblocking(true) {
+        eprintln!("WAN inbound set_nonblocking failed: {e}");
+        return;
+    }
     let active = Arc::new(AtomicUsize::new(0));
     let consumer = Arc::new(Mutex::new(WanConsumer::new()));
-    for conn in l.incoming().flatten() {
-        let prev = active.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_INBOUND_WAN_CONNS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            drop(conn);
-            continue;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
         }
-        let guard = ConnGuard(active.clone());
-        let store = store.clone();
-        let consumer = consumer.clone();
-        let tls = tls.clone();
-        let token = token.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            handle_inbound(conn, store, consumer, tls, token);
-        });
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match l.accept() {
+                Ok((conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let prev = active.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_INBOUND_WAN_CONNS {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        drop(conn);
+                        continue;
+                    }
+                    let guard = ConnGuard(active.clone());
+                    let store = store.clone();
+                    let consumer = consumer.clone();
+                    let tls = tls.clone();
+                    let token = token.clone();
+                    std::thread::spawn(move || {
+                        let _guard = guard;
+                        handle_inbound(conn, store, consumer, tls, token);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pfd = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element `pollfd` referencing live listener `l`.
+        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
     }
 }
 
@@ -420,9 +506,12 @@ fn handle_inbound(
                 TlsMode::Required => true,
                 TlsMode::Permissive => {
                     let mut first = [0u8; 1];
-                    match sock.peek(&mut first) {
-                        Ok(1) => first[0] == 0x16,
-                        _ => return,
+                    loop {
+                        match sock.peek(&mut first) {
+                            Ok(1) => break first[0] == 0x16,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            _ => return,
+                        }
                     }
                 }
             };
@@ -473,23 +562,72 @@ fn handle_inbound(
     }
 }
 
+fn drain_rx_into_queue(
+    rx: &mut spsc::MpscConsumer<WanRecord>,
+    q: &mut WanQueue,
+    cfg: &WanConfig,
+) -> bool {
+    let mut appended = false;
+    while let Some(r) = rx.pop() {
+        if q.would_exceed(cfg.queue_bytes) {
+            match cfg.backpressure {
+                Backpressure::Throw => break,
+                Backpressure::DropOldest => {
+                    if let Err(e) = q.drop_oldest_for_limit(cfg.queue_bytes) {
+                        eprintln!("WAN drop_oldest failed: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        if let Err(e) = q.append_buffered(&r) {
+            eprintln!("WAN append failed: {e}");
+            break;
+        }
+        appended = true;
+    }
+    if appended {
+        if let Err(e) = q.sync() {
+            eprintln!("WAN sync failed: {e}");
+        }
+    }
+    appended
+}
+
 /// Spawn the WAN threads (inbound listener + outbound drain/ship). Owns all WAN
 /// disk under `dir` and the WAN sockets. Returns the outbound thread's handle.
 pub fn spawn_wan(
     dir: PathBuf,
     store: Arc<Store>,
-    mut rx: spsc::MpscConsumer<WanRecord>,
+    rx: spsc::MpscConsumer<WanRecord>,
     cfg: WanConfig,
 ) -> std::thread::JoinHandle<()> {
-    // Inbound listener (its own thread).
+    spawn_wan_with_shutdown(dir, store, rx, cfg, 5000).0
+}
+
+/// Spawn the WAN threads with a [`WanShutdownHandle`] for graceful bounded drain.
+pub fn spawn_wan_with_shutdown(
+    dir: PathBuf,
+    store: Arc<Store>,
+    mut rx: spsc::MpscConsumer<WanRecord>,
+    cfg: WanConfig,
+    shutdown_timeout_ms: u64,
+) -> (std::thread::JoinHandle<()>, WanShutdownHandle) {
+    let stop = Arc::new(AtomicBool::new(false));
     let in_store = store.clone();
     let listen = cfg.listen;
     let in_tls = cfg.tls.clone();
     let in_token = cfg.token.clone();
-    std::thread::spawn(move || inbound_loop(listen, in_store, in_tls, in_token));
+    let in_stop = stop.clone();
+    let inbound_jh =
+        std::thread::spawn(move || inbound_loop(listen, in_store, in_tls, in_token, in_stop));
+    let handle = WanShutdownHandle {
+        stop: stop.clone(),
+        inbound_handle: Arc::new(Mutex::new(Some(inbound_jh))),
+    };
 
     // Outbound drain + ship loop.
-    std::thread::spawn(move || {
+    let outbound_jh = std::thread::spawn(move || {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("WAN dir create {} failed: {e}", dir.display());
             return;
@@ -507,30 +645,7 @@ pub fn spawn_wan(
 
         loop {
             // Drain captured records into the durable queue, batching fsync per tick.
-            let mut appended = false;
-            while let Some(r) = rx.pop() {
-                if q.would_exceed(cfg.queue_bytes) {
-                    match cfg.backpressure {
-                        Backpressure::Throw => break,
-                        Backpressure::DropOldest => {
-                            if let Err(e) = q.drop_oldest_for_limit(cfg.queue_bytes) {
-                                eprintln!("WAN drop_oldest failed: {e}");
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Err(e) = q.append_buffered(&r) {
-                    eprintln!("WAN append failed: {e}");
-                    break;
-                }
-                appended = true;
-            }
-            if appended {
-                if let Err(e) = q.sync() {
-                    eprintln!("WAN sync failed: {e}");
-                }
-            }
+            drain_rx_into_queue(&mut rx, &mut q, &cfg);
 
             // Ship each target its own unacked tail over persistent pooled connections.
             let batch_limit = cfg.batch.max(1);
@@ -560,6 +675,12 @@ pub fn spawn_wan(
                             break;
                         }
                     }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
             }
 
@@ -567,9 +688,85 @@ pub fn spawn_wan(
             if let Err(e) = q.reclaim() {
                 eprintln!("WAN reclaim failed: {e}");
             }
+
+            if stop.load(Ordering::Acquire) {
+                let deadline = Instant::now() + Duration::from_millis(shutdown_timeout_ms.max(1));
+                loop {
+                    let appended = drain_rx_into_queue(&mut rx, &mut q, &cfg);
+                    let mut any_progress = false;
+                    for t in &cfg.targets {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let mut sent_up_to = q.target_acked(t);
+                        while let Some((up_to, wire_bytes)) =
+                            q.encode_batch_for(t, sent_up_to, batch_limit)
+                        {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let rem = deadline.saturating_duration_since(now);
+                            let io_t = rem.min(IO_TIMEOUT).max(Duration::from_millis(50));
+                            if !conns.contains_key(t) {
+                                let conn_t = rem.min(CONNECT_TIMEOUT);
+                                match connect_target_with_timeout(
+                                    t,
+                                    cfg.tls.as_ref(),
+                                    cfg.token.as_deref(),
+                                    conn_t,
+                                    io_t,
+                                ) {
+                                    Ok(s) => {
+                                        conns.insert(t.clone(), s);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let stream = conns.get_mut(t).unwrap();
+                            let _ = stream.sock.set_read_timeout(Some(io_t));
+                            let _ = stream.sock.set_write_timeout(Some(io_t));
+                            match ship_batch_on(stream, &wire_bytes) {
+                                Ok(acked_seq) => {
+                                    let _ = q.ack_target(t, acked_seq);
+                                    sent_up_to = sent_up_to.max(up_to);
+                                    any_progress = true;
+                                    if acked_seq < up_to {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    conns.remove(t);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Err(e) = q.reclaim() {
+                        eprintln!("WAN reclaim failed: {e}");
+                    }
+                    if !appended && q.is_empty() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return;
+                    }
+                    if !any_progress && !appended {
+                        let sleep_dur = Duration::from_millis(cfg.poll_ms.min(20))
+                            .min(deadline.saturating_duration_since(now));
+                        if !sleep_dur.is_zero() {
+                            std::thread::sleep(sleep_dur);
+                        }
+                    }
+                }
+            }
+
             std::thread::sleep(Duration::from_millis(cfg.poll_ms));
         }
-    })
+    });
+    (outbound_jh, handle)
 }
 
 #[cfg(test)]
@@ -729,5 +926,128 @@ mod tests {
             .with_force_userspace(true)
             .dial()
             .unwrap()
+    }
+
+    fn free_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn wan_shutdown_drains_and_ships_to_reachable_target() {
+        let dir = std::env::temp_dir().join(format!("bonsai-wan-unit-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pa = free_port();
+        let pb = free_port();
+
+        let store_b = Arc::new(Store::new());
+        let (_pub_b, rx_b) = wan::WanPublisher::channel(1024);
+        let (out_b, handle_b) = spawn_wan_with_shutdown(
+            dir.join("b"),
+            store_b.clone(),
+            rx_b,
+            WanConfig {
+                targets: Vec::new(),
+                listen: pb,
+                batch: 64,
+                queue_bytes: 16 * 1024 * 1024,
+                backpressure: Backpressure::Throw,
+                poll_ms: 20,
+                tls: None,
+                token: None,
+            },
+            2000,
+        );
+
+        std::thread::sleep(Duration::from_millis(80));
+
+        let store_a = Arc::new(Store::new());
+        let (pub_a, rx_a) = wan::WanPublisher::channel(1024);
+        store_a.set_wan_sink(Arc::new(pub_a));
+        let (out_a, handle_a) = spawn_wan_with_shutdown(
+            dir.join("a"),
+            store_a.clone(),
+            rx_a,
+            WanConfig {
+                targets: vec![format!("127.0.0.1:{pb}")],
+                listen: pa,
+                batch: 64,
+                queue_bytes: 16 * 1024 * 1024,
+                backpressure: Backpressure::Throw,
+                poll_ms: 500, // Long poll interval so shutdown wakes/drains explicitly.
+                tls: None,
+                token: None,
+            },
+            3000,
+        );
+
+        for i in 0..10 {
+            store_a.put(
+                "m",
+                format!("wk-{i}").into_bytes(),
+                format!("wv-{i}").into_bytes(),
+            );
+        }
+
+        handle_a.request_shutdown();
+        out_a.join().unwrap();
+        handle_a.join_inbound();
+
+        for i in 0..10 {
+            assert_eq!(
+                store_b.get("m", format!("wk-{i}").as_bytes()),
+                Some(format!("wv-{i}").into_bytes())
+            );
+        }
+
+        handle_b.request_shutdown();
+        out_b.join().unwrap();
+        handle_b.join_inbound();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_shutdown_bounds_timeout_and_preserves_unacked_records() {
+        let dir =
+            std::env::temp_dir().join(format!("bonsai-wan-unit-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pa = free_port();
+        let dead_port = free_port();
+
+        let store = Arc::new(Store::new());
+        let (pub_, rx) = wan::WanPublisher::channel(1024);
+        store.set_wan_sink(Arc::new(pub_));
+        let (out_jh, handle) = spawn_wan_with_shutdown(
+            dir.clone(),
+            store.clone(),
+            rx,
+            WanConfig {
+                targets: vec![format!("127.0.0.1:{dead_port}")],
+                listen: pa,
+                batch: 64,
+                queue_bytes: 16 * 1024 * 1024,
+                backpressure: Backpressure::Throw,
+                poll_ms: 20,
+                tls: None,
+                token: None,
+            },
+            120,
+        );
+
+        store.put("m", b"pending-k".to_vec(), b"pending-v".to_vec());
+        std::thread::sleep(Duration::from_millis(40));
+
+        let start = Instant::now();
+        handle.request_shutdown();
+        out_jh.join().unwrap();
+        handle.join_inbound();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "WAN shutdown must be bounded by shutdown_timeout_ms"
+        );
+
+        let q = WanQueue::open(&dir).unwrap();
+        assert_eq!(q.unacked_for(&format!("127.0.0.1:{dead_port}")).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

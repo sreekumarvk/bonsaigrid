@@ -67,11 +67,20 @@ pub trait Handler {
     /// Periodic ~1 ms tick. Push outgoing messages to `outbox`. Return `false` to
     /// stop the transport loop.
     fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> bool;
+    /// Optional notification called before each `on_tick`, indicating whether
+    /// all outbound connections have zero queued/in-flight send or connect bytes.
+    fn on_outbound_idle(&mut self, _idle: bool) {}
+    /// Optional hook: return `true` if `Transport::run` should drain remaining
+    /// outbound buffers before closing sockets when `on_tick` returns `false`.
+    fn wants_flush(&self) -> bool {
+        false
+    }
 }
 
 struct MConn {
     fd: RawFd,
     peer: Option<usize>,
+    remote_addr: Option<SocketAddr>,
     is_outbound: bool,
     rbuf: Box<[u8]>,
     acc: Vec<u8>,
@@ -101,6 +110,7 @@ impl MConn {
         MConn {
             fd,
             peer: None,
+            remote_addr: None,
             is_outbound,
             rbuf: vec![0u8; RECV_BUF].into_boxed_slice(),
             acc: Vec::with_capacity(4096),
@@ -188,17 +198,23 @@ impl Transport {
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(bind_addr)?;
-        let connect_host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else if host == "::" {
-            "::1"
+        let is_wildcard = bind_addr.ip().is_unspecified();
+        let connect_ip: std::net::IpAddr = if is_wildcard {
+            if bind_addr.is_ipv6() {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            }
         } else {
-            host.as_str()
+            bind_addr.ip()
         };
         let mut map = HashMap::new();
         for (i, p) in ports.iter().enumerate() {
-            if let Ok(addr) = format!("{connect_host}:{p}").parse() {
-                map.insert(i, addr);
+            if is_wildcard && i != self_index {
+                continue;
+            }
+            if let Ok(port_u16) = u16::try_from(*p) {
+                map.insert(i, SocketAddr::new(connect_ip, port_u16));
             }
         }
         Ok(Transport {
@@ -255,7 +271,7 @@ impl Transport {
 
         loop {
             flush(&mut ring, &mut pending)?;
-            ring.submit_and_wait(1)?;
+            submit_and_wait_retry(&mut ring, 1)?;
             let cqes: Vec<(u64, i32, u32)> = ring
                 .completion()
                 .map(|c| (c.user_data(), c.result(), c.flags()))
@@ -412,6 +428,19 @@ impl Transport {
                     }
                 }
 
+                let outbound_idle = pending.is_empty()
+                    && outbound.values().all(|&slot| {
+                        conns.get(slot).and_then(|c| c.as_ref()).is_none_or(|c| {
+                            c.closing
+                                || (c.inflight_connect == 0
+                                    && c.inflight_send == 0
+                                    && c.out.is_empty()
+                                    && c.sendbuf.is_empty()
+                                    && c.app_out.is_empty())
+                        })
+                    });
+                handler.on_outbound_idle(outbound_idle);
+
                 let cont = handler.on_tick(&mut outbox);
                 deliver(
                     &mut outbox,
@@ -426,12 +455,153 @@ impl Transport {
                     },
                 );
                 if !cont {
+                    if handler.wants_flush() {
+                        drain_outbound(
+                            &mut ring,
+                            &mut pending,
+                            &mut conns,
+                            &mut free,
+                            &mut outbound,
+                            &member_tls,
+                            Duration::from_millis(200),
+                        );
+                    }
                     drop(ring);
                     for c in conns.into_iter().flatten() {
                         unsafe { libc::close(c.fd) };
                     }
                     return Ok(());
                 }
+            }
+        }
+    }
+}
+
+const DRAIN_TIMEOUT_UD: u64 = u64::MAX - 3;
+
+fn outbound_has_pending(
+    conns: &[Option<MConn>],
+    outbound: &HashMap<usize, usize>,
+    pending: &VecDeque<squeue::Entry>,
+) -> bool {
+    if !pending.is_empty() {
+        return true;
+    }
+    outbound.values().any(|&slot| {
+        conns.get(slot).and_then(|c| c.as_ref()).is_some_and(|c| {
+            !c.closing
+                && (c.inflight_connect > 0
+                    || c.inflight_send > 0
+                    || !c.out.is_empty()
+                    || !c.sendbuf.is_empty()
+                    || !c.app_out.is_empty())
+        })
+    })
+}
+
+fn drain_outbound(
+    ring: &mut IoUring,
+    pending: &mut VecDeque<squeue::Entry>,
+    conns: &mut [Option<MConn>],
+    free: &mut Vec<usize>,
+    outbound: &mut HashMap<usize, usize>,
+    member_tls: &Option<MemberTls>,
+    max_wait: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    let step_ts = types::Timespec::new().sec(0).nsec(5_000_000);
+    while outbound_has_pending(conns, outbound, pending) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        pending.push_back(
+            opcode::Timeout::new(&step_ts)
+                .build()
+                .user_data(DRAIN_TIMEOUT_UD),
+        );
+        if flush(ring, pending).is_err() {
+            break;
+        }
+        if submit_and_wait_until(ring, 1, deadline).is_err() {
+            break;
+        }
+        let cqes: Vec<(u64, i32, u32)> = ring
+            .completion()
+            .map(|c| (c.user_data(), c.result(), c.flags()))
+            .collect();
+        for (ud, res, _flags) in cqes {
+            if ud == ACCEPT_UD || ud == TIMEOUT_UD || ud == DRAIN_TIMEOUT_UD {
+                continue;
+            }
+            let slot = (ud >> 3) as usize;
+            let op = ud & OP_MASK;
+            if conns.get(slot).and_then(|c| c.as_ref()).is_none() {
+                continue;
+            }
+            match op {
+                OP_CANCEL => maybe_reap(conns, free, outbound, slot),
+                OP_CONNECT => {
+                    {
+                        let c = conns[slot].as_mut().unwrap();
+                        c.inflight_connect = c.inflight_connect.saturating_sub(1);
+                        c.connect_deadline = None;
+                        c.connect_addr = None;
+                    }
+                    if conns[slot].as_ref().unwrap().closing {
+                        maybe_reap(conns, free, outbound, slot);
+                        continue;
+                    }
+                    if res < 0 {
+                        start_close(conns, slot, pending);
+                        maybe_reap(conns, free, outbound, slot);
+                    } else {
+                        arm_recv(conns, slot, pending);
+                        arm_send(conns, slot, pending);
+                    }
+                }
+                OP_SEND => {
+                    {
+                        let c = conns[slot].as_mut().unwrap();
+                        c.inflight_send = c.inflight_send.saturating_sub(1);
+                    }
+                    if conns[slot].as_ref().unwrap().closing {
+                        maybe_reap(conns, free, outbound, slot);
+                        continue;
+                    }
+                    on_send(conns, slot, res, pending);
+                    maybe_reap(conns, free, outbound, slot);
+                }
+                OP_RECV => {
+                    {
+                        let c = conns[slot].as_mut().unwrap();
+                        c.inflight_recv = c.inflight_recv.saturating_sub(1);
+                    }
+                    if conns[slot].as_ref().unwrap().closing {
+                        maybe_reap(conns, free, outbound, slot);
+                        continue;
+                    }
+                    if res <= 0 {
+                        start_close(conns, slot, pending);
+                        maybe_reap(conns, free, outbound, slot);
+                    } else {
+                        let _ = mtls_ingest(conns, slot, res as usize, pending, member_tls);
+                        if conns[slot].as_ref().is_some_and(|c| !c.closing) {
+                            arm_recv(conns, slot, pending);
+                        }
+                        maybe_reap(conns, free, outbound, slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let now = Instant::now();
+        for slot in 0..conns.len() {
+            let timed_out = conns[slot].as_ref().is_some_and(|c| {
+                !c.closing && c.inflight_connect > 0 && c.connect_deadline.is_some_and(|d| now >= d)
+            });
+            if timed_out {
+                start_close(conns, slot, pending);
+                maybe_reap(conns, free, outbound, slot);
             }
         }
     }
@@ -540,6 +710,30 @@ fn outbound_tls(t: &Option<MemberTls>) -> io::Result<MTls> {
     }
 }
 
+fn submit_and_wait_retry(ring: &mut IoUring, want: usize) -> io::Result<()> {
+    loop {
+        match ring.submit_and_wait(want) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn submit_and_wait_until(ring: &mut IoUring, want: usize, deadline: Instant) -> io::Result<()> {
+    loop {
+        match ring.submit_and_wait(want) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn flush(ring: &mut IoUring, pending: &mut VecDeque<squeue::Entry>) -> io::Result<()> {
     while !pending.is_empty() {
         let pushed = {
@@ -559,6 +753,9 @@ fn flush(ring: &mut IoUring, pending: &mut VecDeque<squeue::Entry>) -> io::Resul
         }
         if pushed == 0 {
             if let Err(err) = ring.submit() {
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.raw_os_error() == Some(libc::EBUSY) {
                     // Completion queue is full; drain CQEs first and retry next loop.
                     break;
@@ -910,18 +1107,20 @@ fn sockaddr_from_std(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen
 }
 
 fn ensure_outbound(dest: usize, ctx: &mut MeshCtx<'_>) -> Option<usize> {
+    let addr = *ctx.peers.borrow().get(&dest)?;
     if let Some(&slot) = ctx.outbound.get(&dest) {
-        if ctx
+        let reuse = ctx
             .conns
             .get(slot)
             .and_then(|c| c.as_ref())
-            .is_some_and(|c| !c.closing)
-        {
+            .is_some_and(|c| !c.closing && c.remote_addr == Some(addr));
+        if reuse {
             return Some(slot);
         }
+        start_close(ctx.conns, slot, ctx.pending);
+        maybe_reap(ctx.conns, ctx.free, ctx.outbound, slot);
         ctx.outbound.remove(&dest);
     }
-    let addr = *ctx.peers.borrow().get(&dest)?;
     let tls = outbound_tls(ctx.member_tls).ok()?;
     let domain = if addr.is_ipv4() {
         libc::AF_INET
@@ -956,6 +1155,7 @@ fn ensure_outbound(dest: usize, ctx: &mut MeshCtx<'_>) -> Option<usize> {
     {
         let c = ctx.conns[slot].as_mut().unwrap();
         c.peer = Some(dest);
+        c.remote_addr = Some(addr);
         c.connect_addr = Some(boxed_addr);
         c.inflight_connect = 1;
         c.connect_deadline = Some(Instant::now() + CONNECT_TIMEOUT);
@@ -1237,6 +1437,195 @@ mod tests {
         assert!(
             ok,
             "members must exchange messages over forced userspace mTLS"
+        );
+    }
+
+    #[test]
+    fn wildcard_bind_does_not_seed_loopback_for_remote_peers() {
+        let ports = [17861, 17862, 17863];
+        let t = Transport::bind_with_host(1, Some("0.0.0.0"), &ports).unwrap();
+        let peers = t.peers();
+        let p = peers.borrow();
+        assert_eq!(p.get(&1), Some(&"127.0.0.1:17862".parse().unwrap()));
+        assert!(!p.contains_key(&0), "remote peer 0 must remain unset");
+        assert!(!p.contains_key(&2), "remote peer 2 must remain unset");
+
+        // Regular numeric bind preserves seeding all indices for test compatibility.
+        let t_local = Transport::bind_with_host(0, Some("127.0.0.1"), &[17864, 17865]).unwrap();
+        let p_local = t_local.peers();
+        assert_eq!(p_local.borrow().len(), 2);
+    }
+
+    #[test]
+    fn ensure_outbound_replaces_connection_when_peer_addr_changes() {
+        struct RecvRecorder {
+            got: Arc<std::sync::Mutex<Vec<u64>>>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Handler for RecvRecorder {
+            fn on_msg(&mut self, _src: usize, msg: Msg, _outbox: &mut Vec<(usize, Msg)>) {
+                if let Msg::Ack { op_id } = msg {
+                    self.got.lock().unwrap().push(op_id);
+                }
+            }
+            fn on_tick(&mut self, _outbox: &mut Vec<(usize, Msg)>) -> bool {
+                !self.stop.load(SeqCst)
+            }
+        }
+        struct SenderHandler {
+            peers: Peers,
+            next_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+            step: Arc<AtomicUsize>,
+            sent_step: usize,
+            stop: Arc<AtomicBool>,
+        }
+        impl Handler for SenderHandler {
+            fn on_msg(&mut self, _src: usize, _msg: Msg, _outbox: &mut Vec<(usize, Msg)>) {}
+            fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> bool {
+                if let Some(addr) = self.next_addr.lock().unwrap().take() {
+                    self.peers.borrow_mut().insert(1, addr);
+                }
+                let s = self.step.load(SeqCst);
+                if s != self.sent_step {
+                    self.sent_step = s;
+                    outbox.push((1, Msg::Ack { op_id: s as u64 }));
+                }
+                !self.stop.load(SeqCst)
+            }
+        }
+
+        let got_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::new(AtomicBool::new(false));
+
+        let (ga, sa) = (got_a.clone(), stop_a.clone());
+        let ja = std::thread::spawn(move || {
+            let ta = Transport::bind_with_host(0, Some("127.0.0.1"), &[17871]).unwrap();
+            ta.run(RecvRecorder { got: ga, stop: sa }).unwrap();
+        });
+        let (gb, sb) = (got_b.clone(), stop_b.clone());
+        let jb = std::thread::spawn(move || {
+            let tb = Transport::bind_with_host(0, Some("127.0.0.1"), &[17872]).unwrap();
+            tb.run(RecvRecorder { got: gb, stop: sb }).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let next_addr = Arc::new(std::sync::Mutex::new(None));
+        let next_addr_c = next_addr.clone();
+        let step = Arc::new(AtomicUsize::new(1));
+        let step_c = step.clone();
+        let ss = stop_s.clone();
+        let js = std::thread::spawn(move || {
+            let ts = Transport::bind_with_host(0, Some("127.0.0.1"), &[17870, 17871]).unwrap();
+            let peers = ts.peers();
+            ts.run(SenderHandler {
+                peers,
+                next_addr: next_addr_c,
+                step: step_c,
+                sent_step: 0,
+                stop: ss,
+            })
+            .unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while got_a.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*got_a.lock().unwrap(), vec![1]);
+
+        // Update peer 1's SocketAddr to listener B and trigger another send.
+        *next_addr.lock().unwrap() = Some("127.0.0.1:17872".parse().unwrap());
+        step.store(2, SeqCst);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while got_b.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*got_b.lock().unwrap(), vec![2]);
+
+        stop_s.store(true, SeqCst);
+        stop_a.store(true, SeqCst);
+        stop_b.store(true, SeqCst);
+        js.join().unwrap();
+        ja.join().unwrap();
+        jb.join().unwrap();
+    }
+
+    #[test]
+    fn wants_flush_drains_final_frame_before_exit() {
+        struct FlushOnExit {
+            tick: usize,
+        }
+        impl Handler for FlushOnExit {
+            fn on_msg(&mut self, _src: usize, _msg: Msg, _outbox: &mut Vec<(usize, Msg)>) {}
+            fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> bool {
+                self.tick += 1;
+                if self.tick == 2 {
+                    outbox.push((
+                        1,
+                        Msg::Leave {
+                            uuid: (1, 1),
+                            join_id: 0,
+                        },
+                    ));
+                    return false;
+                }
+                true
+            }
+            fn wants_flush(&self) -> bool {
+                true
+            }
+        }
+        struct LeaveReceiver {
+            got_leave: Arc<AtomicBool>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Handler for LeaveReceiver {
+            fn on_msg(&mut self, _src: usize, msg: Msg, _outbox: &mut Vec<(usize, Msg)>) {
+                if matches!(
+                    msg,
+                    Msg::Leave {
+                        uuid: (1, 1),
+                        join_id: 0
+                    }
+                ) {
+                    self.got_leave.store(true, SeqCst);
+                }
+            }
+            fn on_tick(&mut self, _outbox: &mut Vec<(usize, Msg)>) -> bool {
+                !self.stop.load(SeqCst)
+            }
+        }
+
+        let ports = [17875, 17876];
+        let got_leave = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (gl, st) = (got_leave.clone(), stop.clone());
+        let j1 = std::thread::spawn(move || {
+            let t1 = Transport::bind(1, &ports).unwrap();
+            t1.run(LeaveReceiver {
+                got_leave: gl,
+                stop: st,
+            })
+            .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let t0 = Transport::bind(0, &ports).unwrap();
+        t0.run(FlushOnExit { tick: 0 }).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !got_leave.load(SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, SeqCst);
+        j1.join().unwrap();
+        assert!(
+            got_leave.load(SeqCst),
+            "wants_flush must flush Msg::Leave before Transport::run exits"
         );
     }
 }

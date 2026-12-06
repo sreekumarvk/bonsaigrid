@@ -174,8 +174,14 @@ pub(super) fn handle_sql(
                     let distributable = sel.join.is_none();
                     if distributable && cluster.len() > 1 {
                         if let Some(rep) = replicator {
-                            rep.scatter_sql(conn_id, corr, sql.clone());
-                            return Some(vec![]); // deferred: delivered after the gather
+                            if rep.scatter_sql(conn_id, corr, sql.clone()) {
+                                return Some(vec![]); // deferred: delivered after the gather
+                            }
+                            return Some(vec![error_response(
+                                42,
+                                "com.hazelcast.sql.HazelcastSqlException",
+                                "Distributed SQL queue saturated",
+                            )]);
                         }
                     }
                     let mapping = crate::catalog::get_mapping(&sel.map);

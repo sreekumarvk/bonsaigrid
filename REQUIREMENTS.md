@@ -46,11 +46,13 @@ These define the project's performance and concurrency architecture:
    off the `MapGet` read path.
 2. **Thread-per-core reactors + sharded store + lock-free SPSC fan-in.** N OS threads
    are pinned via `core_affinity`, each running an independent `io_uring` reactor loop
-   over `SO_REUSEPORT` main and per-core TPC ports (`12000 + i`). `Store` partitions
-   entries across N independently-locked shards (`Store::with_shards(cores)`) so
-   TPC-aligned clients experience near-zero lock contention while non-TPC connections
+   over `SO_REUSEPORT` main and per-core TPC ports (`tpc_base_port + i`, default `12000 + i`),
+   in both single-node and multi-node (`BONSAI_CORES=N`) modes. `Store` partitions
+   entries across N independently-locked shards (`Store::with_shards_seed(cores, self_index)`)
+   so TPC-aligned clients experience near-zero lock contention while non-TPC connections
    still serve any key safely. Cross-thread WAL, WAN, and member replication pipelines
-   use `crates/spsc` (`spsc::channel` and per-thread `spsc::mpsc_channel` fan-in).
+   use `crates/spsc` (`spsc::channel` and per-thread `spsc::mpsc_channel` fan-in), with
+   `SharedCluster` + per-core thread-local `Cluster` caches keeping `MapGet` lock-free.
 3. **Kernel-bypass socket I/O.** The client reactor (`crates/server/src/reactor.rs`)
    and member mesh (`crates/member/src/transport.rs`) run directly on Linux `io_uring`
    (the `io-uring` crate + `libc` `eventfd`/`AsyncCancel`/kTLS, NOT `tokio-uring`).
@@ -63,7 +65,7 @@ Primitives in use: `io-uring` (async socket engine), `core_affinity` (CPU pinnin
 external channel crates), `serialization::murmur3` (Hazelcast-compatible partition
 hashing), `rustls` + kernel TLS (`kTLS` AES-GCM) with userspace `rustls` record-framing
 fallback. See [README §Layout](README.md#layout)
-for the full 15-crate map.
+for the full 16-crate map (including `crates/cli`).
 
 ---
 
@@ -85,16 +87,25 @@ for the full 15-crate map.
 
 **Server-wired vs library-only / partial components:**
 
-- **Server-wired:** Hazelcast Open Client Protocol 2.10 (TCP + TPC + kTLS/userspace TLS), Memcached
-  ASCII, RESP2, REST health + `/metrics` + `POST /cluster/promote`, `Store` (IMap,
-  MultiMap, Queue, List, Set, Ringbuffer, PNCounter, Topic, FlakeId, HyperLogLog,
-  Locks, Cache, ReplicatedMap), Transactions (`TransactionService`), SQL (`SELECT`
-  incl. `OR`/`DISTINCT`/aggregates/distributed hash-shuffle joins/windowing/continuous streaming, `INSERT`,
-  `CREATE MAPPING`, `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
-  `InstallSnapshot`, `has_read_lease()`, 6 primitives + CP sessions), Persistence
+- **Server-wired:** `bonsaigrid` (`default-run`) and `server` (compat alias) binaries with
+  strict CLI/env/TOML configuration (`--help`, `--version`, `--config`,
+  `bonsaigrid.example.toml`, `CLI > env > TOML > defaults`, fail-fast exit `2`),
+  multi-host & multi-core clustering (`--advertise-host`, `--peers`, `--discover-dns`
+  K8s headless-service discovery, legacy `BONSAI_MEMBERS`/`BONSAI_MEMBER_INDEX`, and
+  `BONSAI_CORES=N` per-core TPC reactors), graceful `SIGTERM`/`SIGINT` shutdown
+  (`/hazelcast/health/ready` `503`, `InflightGuard` request drain, `Msg::Leave` clean
+  departure, WAL/snapshot flush, WAN batch drain), Hazelcast Open Client Protocol 2.10
+  (TCP + TPC + kTLS/userspace TLS), Memcached ASCII, RESP2, REST health + `/metrics` +
+  `POST /cluster/promote`, `Store` (IMap, MultiMap, Queue, List, Set, Ringbuffer,
+  PNCounter, Topic, FlakeId, HyperLogLog, Locks, Cache, ReplicatedMap), Transactions
+  (`TransactionService`), SQL (`SELECT` incl. `OR`/`DISTINCT`/aggregates/distributed
+  hash-shuffle joins/windowing/continuous streaming, `INSERT`, `CREATE MAPPING`,
+  `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`, `InstallSnapshot`,
+  `has_read_lease()`, 6 primitives + CP sessions), Persistence
   (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_PORT=7801`,
-  `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`), and Jet (`JetService` DAG
-  execution).
+  `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`), Jet (`JetService` DAG
+  execution), and operator tooling/packaging (`crates/cli` `bonsai-cli`, `Dockerfile`,
+  `docker-compose.yml`, `deploy/k8s/`, `.github/workflows/release.yml`).
 - **Connector / library scope:** `jdbc` (Postgres query loader), `cdc` (Postgres logical
   replication), `kafka` (`rskafka` connector), `jet::connectors` (`FileSource`,
   `SocketSource`, `SocketSink`), `jni` (`crates/jni` + `java/com/bonsaigrid/BonsaiGrid.java`
@@ -249,6 +260,16 @@ execute the serialized Java callables those APIs carry.
 - **Benchmark "slower than Memcached"** → a single-connection Go-client artifact; with a
   per-worker connection pool the server does ~580k ops/s (8 cores). See
   [README §Benchmarks](README.md#benchmarks).
+- **Multi-host & multi-core clustering** → `BONSAI_ADVERTISE_HOST`, `--peers`,
+  `--discover-dns` (off-thread DNS wait/refresh + dynamic `SocketAddr` update in
+  `crates/member/src/transport.rs`), and `BONSAI_CORES=N` multi-node TPC reactors via
+  `spsc::mpsc_channel` fan-in and `SharedCluster` (`crates/server/src/config.rs`,
+  `crates/server/src/discovery.rs`).
+- **Graceful shutdown failover delay** → `SIGTERM`/`SIGINT` (`crates/server/src/shutdown.rs`)
+  marks readiness `503`, drains in-flight deferred ops (`InflightGuard`), broadcasts
+  `Msg::Leave` (`crates/member/src/wire.rs`) for immediate peer removal without waiting
+  for `BONSAI_HB_TIMEOUT_MS`, flushes WAL + final snapshot, and drains outbound WAN
+  batches.
 
 ---
 

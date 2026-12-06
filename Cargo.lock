@@ -99,6 +99,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bonsai-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "codecs",
+ "getrandom 0.2.17",
+ "protocol",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "security",
+ "serde",
+ "serde_json",
+ "serialization",
+]
+
+[[package]]
 name = "bonsaigrid-jni"
 version = "0.0.0"
 dependencies = [
@@ -249,9 +266,9 @@ dependencies = [
 
 [[package]]
 name = "combine"
-version = "4.6.7"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
@@ -1483,6 +1500,7 @@ name = "server"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "clap",
  "codecs",
  "core_affinity",
  "io-uring",

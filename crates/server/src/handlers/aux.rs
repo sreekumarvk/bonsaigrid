@@ -55,12 +55,7 @@ pub(super) fn handle_aux(
     let store = rctx.store();
     let cfg = rctx.cfg();
     let broker = rctx.broker();
-    let self_uuid = cfg
-        .members
-        .get(cfg.self_index)
-        .or_else(|| cfg.members.first())
-        .map(|m| m.uuid)
-        .unwrap_or((1, 1));
+    let self_uuid = cfg.resolved_self_uuid();
     match msg_type {
         // ---- Topic (pub/sub) ----
         OP_TOPIC_PUBLISH => {
