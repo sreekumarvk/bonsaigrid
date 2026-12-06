@@ -34,39 +34,78 @@ fn ktls_encrypts_on_the_wire_and_decrypts_on_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
 
-    // Server thread: accept, handshake, enable kTLS, send a plaintext greeting.
-    let server = std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        let mut conn = ServerConnection::new(server_cfg).unwrap();
+    if tls::ktls_supported() {
+        // Server thread: accept, handshake, enable kTLS, send a plaintext greeting.
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut conn = ServerConnection::new(server_cfg).unwrap();
+            drive(&mut conn, &mut sock);
+            let fd = sock.as_raw_fd();
+            let secrets = conn.dangerous_extract_secrets().unwrap();
+            tls::enable_ktls(fd, secrets).expect("server kTLS");
+            // Plaintext to the app; the kernel encrypts it into a TLS record.
+            sock.write_all(b"hello over ktls").unwrap();
+            sock.flush().unwrap();
+            // Keep the socket open briefly so the client can read.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut conn = ClientConnection::new(client_cfg, name).unwrap();
         drive(&mut conn, &mut sock);
         let fd = sock.as_raw_fd();
         let secrets = conn.dangerous_extract_secrets().unwrap();
-        tls::enable_ktls(fd, secrets).expect("server kTLS");
-        // Plaintext to the app; the kernel encrypts it into a TLS record.
-        sock.write_all(b"hello over ktls").unwrap();
-        sock.flush().unwrap();
-        // Keep the socket open briefly so the client can read.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    });
+        tls::enable_ktls(fd, secrets).expect("client kTLS");
 
-    let mut sock = TcpStream::connect(addr).unwrap();
-    let name = ServerName::try_from("localhost").unwrap();
-    let mut conn = ClientConnection::new(client_cfg, name).unwrap();
-    drive(&mut conn, &mut sock);
-    let fd = sock.as_raw_fd();
-    let secrets = conn.dangerous_extract_secrets().unwrap();
-    tls::enable_ktls(fd, secrets).expect("client kTLS");
+        // The kernel decrypts the TLS record back to plaintext for the app.
+        let mut buf = [0u8; 64];
+        let n = sock.read(&mut buf).unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"hello over ktls",
+            "kTLS round-trip must return the exact plaintext (proves correct key/IV/seq handoff)"
+        );
 
-    // The kernel decrypts the TLS record back to plaintext for the app.
-    let mut buf = [0u8; 64];
-    let n = sock.read(&mut buf).unwrap();
-    assert_eq!(
-        &buf[..n],
-        b"hello over ktls",
-        "kTLS round-trip must return the exact plaintext (proves correct key/IV/seq handoff)"
-    );
+        server.join().unwrap();
+    } else {
+        // Kernel kTLS is unavailable: verify try_into_ktls returns Ok(Some(hs))
+        // non-destructively and run the encrypted roundtrip via Handshake.
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (hs_opt, _) = negotiate_fallback(
+                tls::Handshake::server(server_cfg).unwrap(),
+                &mut sock,
+                false,
+            );
+            let mut hs = hs_opt.expect("expected userspace fallback");
+            let mut cipher = Vec::new();
+            hs.encrypt(b"hello over ktls", &mut cipher).unwrap();
+            sock.write_all(&cipher).unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
 
-    server.join().unwrap();
+        let mut sock = TcpStream::connect(addr).unwrap();
+        let (hs_opt, mut got) = negotiate_fallback(
+            tls::Handshake::client(client_cfg, "localhost").unwrap(),
+            &mut sock,
+            true,
+        );
+        let mut hs = hs_opt.expect("expected userspace fallback");
+        let mut rbuf = [0u8; 4096];
+        while got.len() < b"hello over ktls".len() {
+            let n = sock.read(&mut rbuf).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for encrypted greeting");
+            let mut send = Vec::new();
+            hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+            if !send.is_empty() {
+                sock.write_all(&send).unwrap();
+            }
+        }
+        assert_eq!(got, b"hello over ktls");
+        server.join().unwrap();
+    }
 }
 
 /// Exercises the exact reactor-facing API: `ServerHandshake::pump` drives the
@@ -119,8 +158,17 @@ fn server_handshake_pump_then_ktls_reads_app_data() {
             }
             got.extend_from_slice(&plain);
             if ready {
-                hs.take().unwrap().into_ktls(fd).unwrap();
-                ktls_on = true;
+                let cur = hs.take().unwrap();
+                if tls::ktls_supported() {
+                    cur.into_ktls(fd).unwrap();
+                    ktls_on = true;
+                } else {
+                    let fallback = cur
+                        .try_into_ktls(fd)
+                        .unwrap()
+                        .expect("expected userspace fallback when kTLS is unsupported");
+                    hs = Some(fallback);
+                }
             }
         }
         assert_eq!(got, b"CP2hello", "server must recover the app plaintext");
@@ -139,13 +187,23 @@ fn server_handshake_pump_then_ktls_reads_app_data() {
     server.join().unwrap();
 }
 
-/// Drive one side of a member handshake to kTLS over a blocking socket.
-/// `prime` = emit the ClientHello first (the dialing/client side).
-fn negotiate(mut hs: tls::Handshake, sock: &mut TcpStream, prime: bool) {
+/// Drive one side of a member handshake to kTLS (when `tls::ktls_supported()`)
+/// or userspace fallback (`Ok(Some(hs))` from `try_into_ktls`) over a blocking
+/// socket, preserving any early application plaintext decrypted alongside the
+/// final handshake flight. `prime` = emit the ClientHello first (client side).
+fn negotiate(
+    mut hs: tls::Handshake,
+    sock: &mut TcpStream,
+    prime: bool,
+) -> (Option<tls::Handshake>, Vec<u8>) {
     let fd = sock.as_raw_fd();
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut early_plain = Vec::new();
     if prime {
         let (mut s, mut p) = (Vec::new(), Vec::new());
         hs.pump(&[], &mut s, &mut p).unwrap();
+        early_plain.extend_from_slice(&p);
         if !s.is_empty() {
             sock.write_all(&s).unwrap();
         }
@@ -156,12 +214,65 @@ fn negotiate(mut hs: tls::Handshake, sock: &mut TcpStream, prime: bool) {
         assert!(n > 0, "unexpected EOF during member handshake");
         let (mut s, mut p) = (Vec::new(), Vec::new());
         let ready = hs.pump(&rbuf[..n], &mut s, &mut p).unwrap();
+        early_plain.extend_from_slice(&p);
         if !s.is_empty() {
             sock.write_all(&s).unwrap();
         }
         if ready {
-            hs.into_ktls(fd).unwrap();
-            return;
+            if tls::ktls_supported() {
+                hs.into_ktls(fd).unwrap();
+                return (None, early_plain);
+            }
+            return (
+                Some(
+                    hs.try_into_ktls(fd)
+                        .unwrap()
+                        .expect("expected userspace fallback when kTLS is unsupported"),
+                ),
+                early_plain,
+            );
+        }
+    }
+}
+
+/// Drive a handshake to `try_into_ktls`, asserting that userspace fallback is
+/// returned (`Ok(Some(hs))`) and returning `(Some(hs), early_plain)` so any
+/// application bytes coalesced with the final handshake flight are preserved.
+fn negotiate_fallback(
+    mut hs: tls::Handshake,
+    sock: &mut TcpStream,
+    prime: bool,
+) -> (Option<tls::Handshake>, Vec<u8>) {
+    let fd = sock.as_raw_fd();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    sock.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut early_plain = Vec::new();
+    if prime {
+        let (mut s, mut p) = (Vec::new(), Vec::new());
+        hs.pump(&[], &mut s, &mut p).unwrap();
+        early_plain.extend_from_slice(&p);
+        if !s.is_empty() {
+            sock.write_all(&s).unwrap();
+        }
+    }
+    let mut rbuf = [0u8; 8192];
+    loop {
+        let n = sock.read(&mut rbuf).unwrap();
+        assert!(n > 0, "unexpected EOF during handshake");
+        let (mut s, mut p) = (Vec::new(), Vec::new());
+        let ready = hs.pump(&rbuf[..n], &mut s, &mut p).unwrap();
+        early_plain.extend_from_slice(&p);
+        if !s.is_empty() {
+            sock.write_all(&s).unwrap();
+        }
+        if ready {
+            let fallback = hs
+                .try_into_ktls(fd)
+                .unwrap()
+                .expect("expected userspace Handshake fallback");
+            return (Some(fallback), early_plain);
         }
     }
 }
@@ -190,19 +301,43 @@ fn member_mtls_handshake_and_exchange() {
 
     let server = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
-        negotiate(a.accept().unwrap(), &mut sock, false); // we are the TLS server
-        let mut buf = [0u8; 64];
-        let n = sock.read(&mut buf).unwrap();
-        assert_eq!(
-            &buf[..n],
-            b"PEER-MSG",
-            "server must decrypt the peer message"
-        );
+        match negotiate(a.accept().unwrap(), &mut sock, false) {
+            (None, mut got) => {
+                let mut buf = [0u8; 64];
+                while got.len() < b"PEER-MSG".len() {
+                    let n = sock.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF waiting for peer message");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(got, b"PEER-MSG", "server must decrypt the peer message");
+            }
+            (Some(mut hs), mut got) => {
+                let mut rbuf = [0u8; 4096];
+                while got.len() < b"PEER-MSG".len() {
+                    let n = sock.read(&mut rbuf).unwrap();
+                    assert!(n > 0, "unexpected EOF waiting for peer message");
+                    let mut send = Vec::new();
+                    hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+                    if !send.is_empty() {
+                        sock.write_all(&send).unwrap();
+                    }
+                }
+                assert_eq!(got, b"PEER-MSG", "server must decrypt the peer message");
+            }
+        }
     });
 
     let mut sock = TcpStream::connect(addr).unwrap();
-    negotiate(b.dial().unwrap(), &mut sock, true); // we dialed: TLS client, prime ClientHello
-    sock.write_all(b"PEER-MSG").unwrap();
+    match negotiate(b.dial().unwrap(), &mut sock, true) {
+        (None, _) => {
+            sock.write_all(b"PEER-MSG").unwrap();
+        }
+        (Some(mut hs), _) => {
+            let mut cipher = Vec::new();
+            hs.encrypt(b"PEER-MSG", &mut cipher).unwrap();
+            sock.write_all(&cipher).unwrap();
+        }
+    }
     sock.flush().unwrap();
     server.join().unwrap();
 }
@@ -231,7 +366,7 @@ fn try_negotiate(mut hs: tls::Handshake, sock: &mut TcpStream, prime: bool) -> b
                     return false;
                 }
                 if ready {
-                    return hs.into_ktls(fd).is_ok();
+                    return matches!(hs.try_into_ktls(fd), Ok(None | Some(_)));
                 }
             }
             Err(_) => return false,
@@ -273,6 +408,178 @@ fn member_without_trusted_cert_is_rejected() {
     );
     let _ = sock.write_all(b"PEER-MSG"); // best-effort; server must not accept it
     server.join().unwrap();
+}
+
+/// Unconditionally verifies the userspace TLS fallback path (`with_force_userspace(true)`
+/// -> `try_into_ktls` returning `Ok(Some(hs))` -> `Handshake::encrypt` + `Handshake::pump`)
+/// over a real loopback TCP socket pair, regardless of whether the host kernel loads `tls`.
+#[test]
+fn userspace_tls_fallback_encrypt_and_pump_roundtrip() {
+    let mtls = member_identity().with_force_userspace(true);
+    let (a, b) = (mtls.clone(), mtls);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let (hs_opt, mut got) = negotiate_fallback(a.accept().unwrap(), &mut sock, false);
+        let mut hs = hs_opt.expect("expected userspace fallback");
+        let mut rbuf = [0u8; 4096];
+        while got.len() < b"REQ-USERSPACE".len() {
+            let n = sock.read(&mut rbuf).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for userspace client payload");
+            let mut send = Vec::new();
+            hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+            if !send.is_empty() {
+                sock.write_all(&send).unwrap();
+            }
+        }
+        assert_eq!(got, b"REQ-USERSPACE");
+
+        let mut reply = Vec::new();
+        hs.encrypt(b"ACK-USERSPACE", &mut reply).unwrap();
+        sock.write_all(&reply).unwrap();
+        sock.flush().unwrap();
+    });
+
+    let mut sock = TcpStream::connect(addr).unwrap();
+    let (hs_opt, mut got) = negotiate_fallback(b.dial().unwrap(), &mut sock, true);
+    let mut hs = hs_opt.expect("expected userspace fallback");
+    let mut req = Vec::new();
+    hs.encrypt(b"REQ-USERSPACE", &mut req).unwrap();
+    sock.write_all(&req).unwrap();
+    sock.flush().unwrap();
+
+    let mut rbuf = [0u8; 4096];
+    while got.len() < b"ACK-USERSPACE".len() {
+        let n = sock.read(&mut rbuf).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for userspace server reply");
+        let mut send = Vec::new();
+        hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+        if !send.is_empty() {
+            sock.write_all(&send).unwrap();
+        }
+    }
+    assert_eq!(got, b"ACK-USERSPACE");
+    server.join().unwrap();
+
+    // Also verify TlsAcceptor::with_force_userspace(true) propagates into Handshake.
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let certs = tls::load_certs(ck.cert.pem().as_bytes()).unwrap();
+    let key = tls::load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for c in &certs {
+        roots.add(c.clone()).unwrap();
+    }
+    let acceptor = tls::TlsAcceptor::new(
+        tls::TlsMode::Required,
+        tls::server_config(certs, key, None).unwrap(),
+    )
+    .with_force_userspace(true);
+    let client_cfg = tls::client_config(roots, None).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let (hs_opt, _) = negotiate_fallback(acceptor.handshake().unwrap(), &mut sock, false);
+        let mut hs = hs_opt.expect("expected userspace fallback");
+        let mut out = Vec::new();
+        hs.encrypt(b"ACCEPTOR-USERSPACE", &mut out).unwrap();
+        sock.write_all(&out).unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+    let mut sock = TcpStream::connect(addr).unwrap();
+    let (cli_opt, mut got) = negotiate_fallback(
+        tls::Handshake::client(client_cfg, "localhost")
+            .unwrap()
+            .with_force_userspace(true),
+        &mut sock,
+        true,
+    );
+    let mut cli = cli_opt.expect("expected userspace fallback");
+    let mut rbuf = [0u8; 4096];
+    while got.len() < b"ACCEPTOR-USERSPACE".len() {
+        let n = sock.read(&mut rbuf).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for acceptor payload");
+        let mut send = Vec::new();
+        cli.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+        if !send.is_empty() {
+            sock.write_all(&send).unwrap();
+        }
+    }
+    assert_eq!(got, b"ACCEPTOR-USERSPACE");
+    server.join().unwrap();
+}
+
+/// Verifies that userspace TLS fallback handles records > 4,096 wire bytes
+/// (16 KiB payload) and payloads > 65,536 bytes (80 KiB payload) over a real
+/// loopback TCP socket pair without framing corruption, coalescing loss, or
+/// `WriteZero`.
+#[test]
+fn userspace_tls_fallback_large_payloads_roundtrip() {
+    let mtls = member_identity().with_force_userspace(true);
+    let (a, b) = (mtls.clone(), mtls);
+
+    for size in [16 * 1024usize, 80 * 1024usize] {
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let expected_srv = payload.clone();
+        let expected_cli = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let a2 = a.clone();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (hs_opt, mut got) = negotiate_fallback(a2.accept().unwrap(), &mut sock, false);
+            let mut hs = hs_opt.expect("expected userspace fallback");
+            let mut rbuf = [0u8; 64 * 1024];
+            while got.len() < expected_srv.len() {
+                let n = sock.read(&mut rbuf).unwrap();
+                assert!(n > 0, "unexpected EOF reading {size}-byte payload");
+                let mut send = Vec::new();
+                hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+                if !send.is_empty() {
+                    sock.write_all(&send).unwrap();
+                }
+            }
+            assert_eq!(
+                got, expected_srv,
+                "server decrypted payload mismatch ({size}B)"
+            );
+
+            let mut reply = Vec::new();
+            hs.encrypt(&expected_srv, &mut reply).unwrap();
+            sock.write_all(&reply).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        let (hs_opt, mut got) = negotiate_fallback(b.dial().unwrap(), &mut sock, true);
+        let mut hs = hs_opt.expect("expected userspace fallback");
+        let mut wire = Vec::new();
+        hs.encrypt(&payload, &mut wire).unwrap();
+        sock.write_all(&wire).unwrap();
+        sock.flush().unwrap();
+
+        let mut rbuf = [0u8; 64 * 1024];
+        while got.len() < expected_cli.len() {
+            let n = sock.read(&mut rbuf).unwrap();
+            assert!(n > 0, "unexpected EOF reading {size}-byte reply");
+            let mut send = Vec::new();
+            hs.pump(&rbuf[..n], &mut send, &mut got).unwrap();
+            if !send.is_empty() {
+                sock.write_all(&send).unwrap();
+            }
+        }
+        assert_eq!(
+            got, expected_cli,
+            "client decrypted reply mismatch ({size}B)"
+        );
+        server.join().unwrap();
+    }
 }
 
 /// Blocking handshake driver. Flushes outgoing flights with `write_tls` (never

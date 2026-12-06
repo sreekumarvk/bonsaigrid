@@ -61,7 +61,8 @@ These define the project's performance and concurrency architecture:
 Primitives in use: `io-uring` (async socket engine), `core_affinity` (CPU pinning),
 `crates/spsc` (from-scratch lock-free SPSC ring + per-thread SPSC MPSC fan-in, zero
 external channel crates), `serialization::murmur3` (Hazelcast-compatible partition
-hashing), `rustls` + kernel TLS (`kTLS` AES-GCM). See [README §Layout](README.md#layout)
+hashing), `rustls` + kernel TLS (`kTLS` AES-GCM) with userspace `rustls` record-framing
+fallback. See [README §Layout](README.md#layout)
 for the full 15-crate map.
 
 ---
@@ -84,11 +85,11 @@ for the full 15-crate map.
 
 **Server-wired vs library-only / partial components:**
 
-- **Server-wired:** Hazelcast Open Client Protocol 2.10 (TCP + TPC + kTLS), Memcached
+- **Server-wired:** Hazelcast Open Client Protocol 2.10 (TCP + TPC + kTLS/userspace TLS), Memcached
   ASCII, RESP2, REST health + `/metrics` + `POST /cluster/promote`, `Store` (IMap,
   MultiMap, Queue, List, Set, Ringbuffer, PNCounter, Topic, FlakeId, HyperLogLog,
   Locks, Cache, ReplicatedMap), Transactions (`TransactionService`), SQL (`SELECT`
-  incl. `OR`/`DISTINCT`/aggregates/joins/windowing/continuous streaming, `INSERT`,
+  incl. `OR`/`DISTINCT`/aggregates/distributed hash-shuffle joins/windowing/continuous streaming, `INSERT`,
   `CREATE MAPPING`, `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
   `InstallSnapshot`, `has_read_lease()`, 6 primitives + CP sessions), Persistence
   (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_PORT=7801`,
@@ -134,18 +135,20 @@ Hazelcast "Unified Real-Time Platform" diagram.
 | 2 | **CP Subsystem** (Raft) | ✅ shipped (6 primitives + sessions + InstallSnapshot + named subsets) | XL |
 | 3 | **Persistence / durable log** | ✅ shipped (async + sync deferred-ack) | L |
 | 4 | **Geo-replication / WAN** | ✅ shipped (active-active, IMap + structures) | L–XL |
-| 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + TUMBLE/HOP/SESSION + continuous SQL) | L |
+| 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + joins + TUMBLE/HOP/SESSION + continuous SQL) | L |
 
 ### Gap 1 — Security ✅
 RBAC (resource+action, Hazelcast-parity across all services + SQL table names),
 hashed-credential auth (`PBKDF2-HMAC-SHA256`, `MIN_PBKDF2_ITERATIONS = 100_000`,
-constant-time + off-reactor `AuthPool`) behind an `IdentityProvider` seam, client kTLS
-(userspace rustls handshake + kernel AES-GCM crypto; `disabled`/`permissive`/`required`
-fail-closed modes), member mTLS, **client-cert-as-principal** (ASN.1 Subject DN CN ->
-RBAC via `BONSAI_TLS_CLIENT_CA`), TPC token validation (`ClientTpcAuthentication`), and
-auth/RBAC enforcement on Memcached, RESP (`AUTH`/`-NOAUTH`/`-NOPERM`), and HTTP
-`POST /cluster/promote`.
-**Remaining:** LDAP/JAAS backends (needs a directory server). `crates/security`.
+constant-time + off-reactor `AuthPool`) behind an `IdentityProvider` seam, client/member/WAN
+TLS 1.3 (uses kernel TLS `kTLS` AES-GCM when available and automatically falls back to
+userspace `rustls` record framing when the Linux `tls` kernel module is unavailable,
+preserving `disabled`/`permissive`/`required` fail-closed semantics), member mTLS,
+**client-cert-as-principal** (ASN.1 Subject DN CN -> RBAC via `BONSAI_TLS_CLIENT_CA`),
+TPC token validation (`ClientTpcAuthentication`), and auth/RBAC enforcement on Memcached,
+RESP (`AUTH`/`-NOAUTH`/`-NOPERM`), and HTTP `POST /cluster/promote`.
+**Remaining:** LDAP/JAAS backends (needs a directory server). `crates/security`,
+`crates/member`, `crates/server`.
 
 ### Gap 2 — CP Subsystem (Raft) ✅
 From-scratch **Raft core** (election with the restriction, log replication with
@@ -195,16 +198,20 @@ bootstrap, delta/compression, dynamic topology, more merge policies.
 merged cluster-wide from primary-owned partitions; `COUNT(*)`/`COUNT(col)`/`SUM`/`AVG`/
 string & numeric `MIN`/`MAX`, `DISTINCT`, `OR` predicates, `GROUP BY`, windowed including
 cross-member `SESSION` interval merge, projected rows, **distributed `SELECT *`** with
-cross-shard schema alignment, and quorum/replicated `INSERT`). **Event-time windowing**
-(tumbling/sliding/session with watermark filter and interval coalescing), **SQL
-windowing** (`TUMBLE`/`HOP`/`SESSION`), **continuous SQL** (`SELECT STREAM ...` /
+cross-shard schema alignment, and quorum/replicated `INSERT`), and **distributed
+joins (network shuffle)** (`SELECT ... FROM left [INNER] JOIN right ON ...` across
+primary-owned partitions with deterministic hash shuffle over `member::Transport`,
+qualified `table.col`/alias disambiguation, `WHERE`/`DISTINCT`/`ORDER BY`/`LIMIT`,
+Compact + `json-flat`; `crates/query`, `crates/member`, `crates/server`). **Event-time
+windowing** (tumbling/sliding/session with watermark filter and interval coalescing),
+**SQL windowing** (`TUMBLE`/`HOP`/`SESSION`), **continuous SQL** (`SELECT STREAM ...` /
 `FROM STREAM(...)` with stateful `SqlQueryId` cursors, live mutation push, `SqlFetch`
 paging, and `SqlClose` teardown), **stateful stream-stream keyed join** (watermark/TTL
 eviction), and **Jet DAG executor** (`crates/jet/src/executor.rs`). **Connectors:**
 Kafka, file, **JDBC/PostgreSQL** (loads a query into an IMap as `HazelcastJsonValue`;
 Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
-**socket** source/sink. **Remaining:** distributed joins (network shuffle).
-`crates/jet`, `crates/query`, `crates/server/src/sql_stream.rs`.
+**socket** source/sink.
+`crates/jet`, `crates/query`, `crates/member`, `crates/server`.
 
 ---
 
@@ -213,10 +220,10 @@ Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
 Ordered by value ÷ effort, and by whether it's buildable + testable here (no external
 infra) vs. needs a live backend.
 
-**A. Larger / architectural (scope first).** Distributed joins (network shuffle);
-Management Center depth (remaining `MC*` ops); data-structure tail audit (ReplicatedMap /
-JCache-ICache edge ops / ReliableTopic); server-wired MapStore plugin loading; initial
-WAN full-state bootstrap + delta/compression.
+**A. Larger / architectural (scope first).** Management Center depth (remaining `MC*`
+ops); data-structure tail audit (ReplicatedMap / JCache-ICache edge ops /
+ReliableTopic); server-wired MapStore plugin loading; initial WAN full-state bootstrap +
+delta/compression.
 
 **B. Needs external infra (Docker-testable, like the JDBC/CDC connectors were).**
 LDAP/JAAS auth backends; live-cluster real Hazelcast-client CP conformance; more

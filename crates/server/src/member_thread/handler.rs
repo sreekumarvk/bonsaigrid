@@ -3,7 +3,10 @@ use crate::events::EventBroker;
 use crate::member_thread::cp_driver::{CpReplySpec, CpState};
 use crate::member_thread::migration_driver::MigrationState;
 use crate::member_thread::replicator::{ClusterEvent, MemberJob};
-use crate::member_thread::sql_scatter::{encode_partial_err, encode_partial_ok, Gather};
+use crate::member_thread::sql_scatter::{
+    encode_partial_err, encode_partial_ok, Gather, JoinBucket, JoinGather, JoinMeta, SqlJoinReq,
+    SqlJoinShuffleArgs,
+};
 use crate::membership::MemberInfo;
 use crate::persist_thread::SyncGate;
 use member::replication::{apply, Pending};
@@ -43,6 +46,10 @@ pub(crate) struct MemberHandler {
     pub(super) migrations: MigrationState,
     /// In-flight distributed-SQL gathers this member coordinates, by req_id.
     pub(super) gathers: HashMap<u64, Gather>,
+    /// In-flight distributed-SQL JOIN gathers this member coordinates, by req_id.
+    pub(super) join_gathers: HashMap<u64, JoinGather>,
+    /// In-flight distributed-SQL JOIN shuffle buckets on this member, by (coordinator_idx, req_id).
+    pub(super) join_buckets: HashMap<(usize, u64), JoinBucket>,
     pub(super) next_req: u64,
 }
 
@@ -88,6 +95,8 @@ impl MemberHandler {
             self_index: resolved_idx,
             migrations: MigrationState::default(),
             gathers: HashMap::new(),
+            join_gathers: HashMap::new(),
+            join_buckets: HashMap::new(),
             next_req: 1,
         }
     }
@@ -276,6 +285,55 @@ impl Handler for MemberHandler {
             Msg::SqlPartial { req_id, payload } => {
                 self.on_sql_partial(req_id, payload);
             }
+            Msg::SqlJoinScatter {
+                req_id,
+                coordinator,
+                sql,
+                targets,
+                left_key_col,
+                right_key_col,
+                left_is_json,
+                right_is_json,
+            } => {
+                self.on_sql_join_scatter(
+                    req_id,
+                    coordinator,
+                    sql,
+                    targets,
+                    JoinMeta {
+                        left_key_col,
+                        right_key_col,
+                        left_is_json,
+                        right_is_json,
+                    },
+                    outbox,
+                );
+            }
+            Msg::SqlJoinShuffle {
+                req_id,
+                coordinator,
+                expected_senders,
+                sql,
+                left_key_col: _,
+                right_key_col: _,
+                left_is_json: _,
+                right_is_json: _,
+                payload,
+            } => {
+                self.on_sql_join_shuffle(
+                    SqlJoinShuffleArgs {
+                        req_id,
+                        coordinator,
+                        expected_senders,
+                        sql,
+                        payload,
+                    },
+                    outbox,
+                );
+            }
+            Msg::SqlJoinResult { req_id, payload } => {
+                self.on_sql_join_result(req_id, payload);
+            }
             Msg::MigrateStart { .. } | Msg::Hello { .. } => {}
         }
     }
@@ -352,6 +410,30 @@ impl Handler for MemberHandler {
                     sql,
                 } => {
                     self.start_sql_scatter(conn_id, correlation, sql, outbox);
+                }
+                MemberJob::SqlJoin {
+                    conn_id,
+                    correlation,
+                    sql,
+                    left_key_col,
+                    right_key_col,
+                    left_is_json,
+                    right_is_json,
+                } => {
+                    self.start_sql_join(
+                        SqlJoinReq {
+                            conn_id,
+                            correlation,
+                            sql,
+                            meta: JoinMeta {
+                                left_key_col,
+                                right_key_col,
+                                left_is_json,
+                                right_is_json,
+                            },
+                        },
+                        outbox,
+                    );
                 }
             }
         }

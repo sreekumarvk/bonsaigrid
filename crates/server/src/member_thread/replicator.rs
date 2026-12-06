@@ -51,6 +51,16 @@ pub enum MemberJob {
         correlation: i64,
         sql: String,
     },
+    /// A distributed SQL JOIN query to scatter, hash-shuffle, and gather.
+    SqlJoin {
+        conn_id: u64,
+        correlation: i64,
+        sql: String,
+        left_key_col: String,
+        right_key_col: String,
+        left_is_json: bool,
+        right_is_json: bool,
+    },
 }
 
 /// Member → reactor signal: the coordinator changed the membership; the reactor
@@ -170,6 +180,30 @@ impl Replicator {
                 conn_id,
                 correlation,
                 sql,
+            })
+            .is_ok()
+    }
+
+    /// Scatter a distributed SQL JOIN query: the member thread coordinates a
+    /// 3-phase hash-shuffle across alive members and delivers the reply to `conn_id`.
+    pub fn scatter_sql_join(
+        &self,
+        conn_id: u64,
+        correlation: i64,
+        sql: String,
+        left: (String, bool),
+        right: (String, bool),
+    ) -> bool {
+        self.tx
+            .borrow_mut()
+            .push(MemberJob::SqlJoin {
+                conn_id,
+                correlation,
+                sql,
+                left_key_col: left.0,
+                right_key_col: right.0,
+                left_is_json: left.1,
+                right_is_json: right.1,
             })
             .is_ok()
     }

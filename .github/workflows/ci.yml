@@ -15,6 +15,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Load Linux kTLS kernel module if available
+        run: sudo modprobe tls || true
       - name: Workspace unit & integration tests
         run: cargo test --workspace
       - name: Wire correctness check (1000 keys)

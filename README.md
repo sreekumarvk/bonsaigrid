@@ -37,9 +37,11 @@ All five major platform-parity gaps are **shipped** (see
   Topic, Flake-ID, locks, CardinalityEstimator (HyperLogLog); entry listeners,
   transactions, entry processors.
 - **Security** — resource+action RBAC, hashed-credential auth (`PBKDF2-HMAC-SHA256`,
-  off-reactor `AuthPool`), client kTLS (AES-GCM, `disabled`/`permissive`/`required`
-  fail-closed), member mTLS, client-cert-as-principal, and auth/RBAC enforced across
-  Hazelcast binary (incl. TPC token), Memcached, RESP, and HTTP `POST /cluster/promote`.
+  off-reactor `AuthPool`), client/member/WAN TLS 1.3 (kernel TLS `kTLS` AES-GCM with
+  automatic userspace `rustls` record-framing fallback when the Linux `tls` module is
+  unavailable; `disabled`/`permissive`/`required` fail-closed), member mTLS,
+  client-cert-as-principal, and auth/RBAC enforced across Hazelcast binary (incl. TPC
+  token), Memcached, RESP, and HTTP `POST /cluster/promote`.
 - **Persistence** — WAL + CRC-verified snapshots + HLC-guarded crash recovery for IMap
   and every structure (`BONSAI_PERSISTENCE=none|async|sync`, non-blocking `sync`
   deferred-ack).
@@ -48,8 +50,10 @@ All five major platform-parity gaps are **shipped** (see
   FencedLock, CPMap, CP sessions, named CP groups.
 - **Streaming / SQL** — distributed scatter/gather SQL (`SELECT` incl. `OR`/`DISTINCT`/
   aggregates/`GROUP BY`/`ORDER BY`/`LIMIT`, `INSERT` replication, `CREATE MAPPING`,
-  `CREATE JOB`), event-time windowing, stream-stream joins, Jet DAG execution; Kafka,
-  JDBC, CDC, file, and socket connectors.
+  `CREATE JOB`), distributed hash-shuffle SQL joins (`SELECT ... FROM ... [INNER] JOIN ...
+  ON ...` across primary-owned partitions with `WHERE`/`DISTINCT`/`ORDER BY`/`LIMIT`),
+  event-time windowing, stream-stream joins, Jet DAG execution; Kafka, JDBC, CDC, file,
+  and socket connectors.
 - **Geo / WAN** — asynchronous active-active cross-cluster replication with HLC
   convergence, optional TLS/mTLS (`BONSAI_WAN_TLS`) and shared token (`BONSAI_WAN_TOKEN`),
   default inbound listener port `7801` (`BONSAI_WAN_PORT`).
@@ -90,7 +94,7 @@ Server-side **partition computation** (MurmurHash3) matches the client exactly
 | `crates/member` | member-to-member io_uring transport + replication |
 | `crates/spsc` | lock-free single-producer/single-consumer ring (cross-core + WAN capture) |
 | `crates/raft` | from-scratch Raft core + CP state machines |
-| `crates/security` | RBAC, identity providers, kTLS/mTLS |
+| `crates/security` | RBAC, identity providers, kTLS/userspace TLS, mTLS |
 | `crates/persistence` | WAL + snapshots + recovery |
 | `crates/wan` | geo/WAN outbound queue + publisher/consumer |
 | `crates/jet` | streaming operators, windowing, joins, source/sink connectors |

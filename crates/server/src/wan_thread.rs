@@ -123,6 +123,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 struct WanStream {
     sock: TcpStream,
+    hs: Option<Handshake>,
     pending_plain: Vec<u8>,
     plain_pos: usize,
 }
@@ -131,6 +132,7 @@ impl WanStream {
     fn plain(sock: TcpStream) -> Self {
         Self {
             sock,
+            hs: None,
             pending_plain: Vec::new(),
             plain_pos: 0,
         }
@@ -149,9 +151,10 @@ impl WanStream {
                 send.clear();
             }
             if done {
-                hs.into_ktls(sock.as_raw_fd())?;
+                let hs = hs.try_into_ktls(sock.as_raw_fd())?;
                 return Ok(Self {
                     sock,
+                    hs,
                     pending_plain: plain,
                     plain_pos: 0,
                 });
@@ -173,9 +176,10 @@ impl WanStream {
                 send.clear();
             }
             if done {
-                hs.into_ktls(sock.as_raw_fd())?;
+                let hs = hs.try_into_ktls(sock.as_raw_fd())?;
                 return Ok(Self {
                     sock,
+                    hs,
                     pending_plain: plain,
                     plain_pos: 0,
                 });
@@ -197,13 +201,66 @@ impl Read for WanStream {
             }
             return Ok(n);
         }
-        self.sock.read(buf)
+        if let Some(ref mut hs) = self.hs {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            let mut send = Vec::new();
+            loop {
+                if hs.peer_closed() {
+                    return Ok(0);
+                }
+                let n = self.sock.read(&mut tmp)?;
+                if n == 0 {
+                    if hs.has_buffered_tls() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated TLS record",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                hs.pump(&tmp[..n], &mut send, &mut self.pending_plain)?;
+                if !send.is_empty() {
+                    (&self.sock).write_all(&send)?;
+                    (&self.sock).flush()?;
+                    send.clear();
+                }
+                if !self.pending_plain.is_empty() {
+                    let avail = &self.pending_plain[self.plain_pos..];
+                    let copied = avail.len().min(buf.len());
+                    buf[..copied].copy_from_slice(&avail[..copied]);
+                    self.plain_pos += copied;
+                    if self.plain_pos == self.pending_plain.len() {
+                        self.pending_plain.clear();
+                        self.plain_pos = 0;
+                    }
+                    return Ok(copied);
+                }
+                if hs.peer_closed() {
+                    return Ok(0);
+                }
+            }
+        } else {
+            self.sock.read(buf)
+        }
     }
 }
 
 impl Write for WanStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sock.write(buf)
+        if let Some(ref mut hs) = self.hs {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut cipher = Vec::new();
+            hs.encrypt(buf, &mut cipher)?;
+            (&self.sock).write_all(&cipher)?;
+            Ok(buf.len())
+        } else {
+            self.sock.write(buf)
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -553,5 +610,124 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(!ct_eq(b"", b"a"));
+    }
+
+    #[test]
+    fn wan_stream_userspace_tls_roundtrip_close_notify_and_truncated_eof() {
+        let ck = rcgen::generate_simple_self_signed(vec![tls::MEMBER_SERVER_NAME.into()]).unwrap();
+        let certs = tls::load_certs(ck.cert.pem().as_bytes()).unwrap();
+        let key = tls::load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap();
+        let ca = tls::load_ca(ck.cert.pem().as_bytes()).unwrap();
+        let mtls = MemberTls::new(TlsMode::Required, certs.clone(), key, ca.clone())
+            .unwrap()
+            .with_force_userspace(true);
+
+        // 1) Framed roundtrip + partial pending_plain draining over forced userspace TLS.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mtls_srv = mtls.clone();
+        let srv_jh = std::thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            let mut stream =
+                WanStream::drive_handshake(sock, mtls_srv.accept().unwrap(), false).unwrap();
+            assert!(stream.hs.is_some());
+            let mut small = [0u8; 5];
+            let mut got = Vec::new();
+            while got.len() < 17 {
+                let n = stream.read(&mut small).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&small[..n]);
+            }
+            assert_eq!(&got, b"wan-payload-12345");
+            assert!(stream.pending_plain.is_empty());
+            assert_eq!(stream.plain_pos, 0);
+            write_frame(&mut stream, b"wan-ack").unwrap();
+        });
+
+        let cli_sock = TcpStream::connect(addr).unwrap();
+        let mut cli = WanStream::drive_handshake(cli_sock, mtls.dial().unwrap(), true).unwrap();
+        assert!(cli.hs.is_some());
+        cli.write_all(b"wan-payload-12345").unwrap();
+        cli.flush().unwrap();
+        let ack = read_frame_bounded(&mut cli, 64).unwrap();
+        assert_eq!(ack, b"wan-ack");
+        srv_jh.join().unwrap();
+
+        // 2) Clean TLS close_notify yields Ok(0) from WanStream::read.
+        let key2 = tls::load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap();
+        let client_cfg = tls::client_config(ca, Some((certs, key2))).unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let mtls_srv2 = mtls.clone();
+        let srv2 = std::thread::spawn(move || {
+            let (sock, _) = l2.accept().unwrap();
+            let mut stream =
+                WanStream::drive_handshake(sock, mtls_srv2.accept().unwrap(), false).unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"before-close");
+            let eof = stream.read(&mut buf).unwrap();
+            assert_eq!(eof, 0, "close_notify must return clean EOF (0)");
+        });
+        let mut cli_sock2 = TcpStream::connect(addr2).unwrap();
+        let mut rconn = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from(tls::MEMBER_SERVER_NAME).unwrap(),
+        )
+        .unwrap();
+        loop {
+            while rconn.wants_write() {
+                rconn.write_tls(&mut cli_sock2).unwrap();
+            }
+            if !rconn.is_handshaking() {
+                break;
+            }
+            rconn.read_tls(&mut cli_sock2).unwrap();
+            rconn.process_new_packets().unwrap();
+        }
+        rconn.writer().write_all(b"before-close").unwrap();
+        rconn.send_close_notify();
+        while rconn.wants_write() {
+            rconn.write_tls(&mut cli_sock2).unwrap();
+        }
+        cli_sock2.flush().unwrap();
+        srv2.join().unwrap();
+
+        // 3) Truncated TLS record followed by TCP EOF returns UnexpectedEof.
+        let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = l3.local_addr().unwrap();
+        let srv3 = std::thread::spawn(move || {
+            let (sock, _) = l3.accept().unwrap();
+            let mut stream =
+                WanStream::drive_handshake(sock, mtls.accept().unwrap(), false).unwrap();
+            stream.write_all(b"go").unwrap();
+            stream.flush().unwrap();
+            let mut buf = [0u8; 64];
+            let err = stream.read(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        });
+        let cli_sock3 = TcpStream::connect(addr3).unwrap();
+        let mut cli3 = WanStream::drive_handshake(cli_sock3, mtls_srv3_dial(&ck), true).unwrap();
+        let mut go = [0u8; 2];
+        cli3.read_exact(&mut go).unwrap();
+        assert_eq!(&go, b"go");
+        // Bypass cli3.write() to send an incomplete raw TLS record header/body.
+        (&cli3.sock)
+            .write_all(&[0x17, 0x03, 0x03, 0x00, 0x20, 0xde, 0xad])
+            .unwrap();
+        (&cli3.sock).flush().unwrap();
+        drop(cli3);
+        srv3.join().unwrap();
+    }
+
+    fn mtls_srv3_dial(ck: &rcgen::CertifiedKey) -> Handshake {
+        let certs = tls::load_certs(ck.cert.pem().as_bytes()).unwrap();
+        let key = tls::load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap();
+        let ca = tls::load_ca(ck.cert.pem().as_bytes()).unwrap();
+        MemberTls::new(TlsMode::Required, certs, key, ca)
+            .unwrap()
+            .with_force_userspace(true)
+            .dial()
+            .unwrap()
     }
 }

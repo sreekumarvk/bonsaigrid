@@ -754,7 +754,7 @@ fn run_multi_node(members: usize, self_index: usize) -> io::Result<()> {
         job_rx,
         ev_tx,
     );
-    let replicator = Rc::new(if backups > 0 || cp_enabled {
+    let replicator = Rc::new(if total > 1 || backups > 0 || cp_enabled {
         Some(server::member_thread::Replicator::new(job_tx, backups))
     } else {
         None

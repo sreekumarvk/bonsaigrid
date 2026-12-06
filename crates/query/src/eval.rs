@@ -124,18 +124,27 @@ impl CompiledPredicate {
                 field,
                 op,
                 value: pv,
-            } => eval_compare(&ex.extract(value, schemas, field), *op, pv),
+            } => eval_compare(
+                &ex.extract(value, schemas, &crate::sql::bare_col(field)),
+                *op,
+                pv,
+            ),
             Self::And(children) => children.iter().all(|c| c.matches(value, schemas, ex)),
             Self::Or(children) => children.iter().any(|c| c.matches(value, schemas, ex)),
             Self::Not(inner) => !inner.matches(value, schemas, ex),
-            Self::Between { field, from, to } => {
-                eval_between(&ex.extract(value, schemas, field), from, to)
-            }
+            Self::Between { field, from, to } => eval_between(
+                &ex.extract(value, schemas, &crate::sql::bare_col(field)),
+                from,
+                to,
+            ),
             Self::In { field, values } => {
-                let fv = ex.extract(value, schemas, field);
+                let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
                 values.iter().any(|v| fv.equals(v))
             }
-            Self::RegexMatch { field, regex } => match (ex.extract(value, schemas, field), regex) {
+            Self::RegexMatch { field, regex } => match (
+                ex.extract(value, schemas, &crate::sql::bare_col(field)),
+                regex,
+            ) {
                 (FieldValue::Str(s), Some(re)) => re.is_match(&s),
                 _ => false,
             },
@@ -146,6 +155,9 @@ impl CompiledPredicate {
 
     pub fn matches_fields(&self, fields: &[(String, FieldValue)]) -> bool {
         let get = |name: &str| {
+            if let Some((_, v)) = fields.iter().find(|(k, _)| k == name) {
+                return Some(v);
+            }
             let b = crate::sql::bare_col(name);
             fields.iter().find(|(k, _)| *k == b).map(|(_, v)| v)
         };
@@ -167,6 +179,82 @@ impl CompiledPredicate {
                 .map(|fv| values.iter().any(|v| fv.equals(v)))
                 .unwrap_or(false),
             Self::RegexMatch { field, regex } => match (get(field), regex) {
+                (Some(FieldValue::Str(s)), Some(re)) => re.is_match(s),
+                _ => false,
+            },
+            Self::True => true,
+            Self::False | Self::MatchNone => false,
+        }
+    }
+
+    pub fn matches_join(
+        &self,
+        left_tbl: &str,
+        left_alias: Option<&str>,
+        lf: &[(String, FieldValue)],
+        right_tbl: &str,
+        right_alias: Option<&str>,
+        rf: &[(String, FieldValue)],
+    ) -> bool {
+        match self {
+            Self::Compare {
+                field,
+                op,
+                value: pv,
+            } => crate::sql::lookup_join_field(
+                left_tbl,
+                left_alias,
+                lf,
+                right_tbl,
+                right_alias,
+                rf,
+                field,
+            )
+            .map(|fv| eval_compare(fv, *op, pv))
+            .unwrap_or(false),
+            Self::And(children) => children
+                .iter()
+                .all(|c| c.matches_join(left_tbl, left_alias, lf, right_tbl, right_alias, rf)),
+            Self::Or(children) => children
+                .iter()
+                .any(|c| c.matches_join(left_tbl, left_alias, lf, right_tbl, right_alias, rf)),
+            Self::Not(inner) => {
+                !inner.matches_join(left_tbl, left_alias, lf, right_tbl, right_alias, rf)
+            }
+            Self::Between { field, from, to } => crate::sql::lookup_join_field(
+                left_tbl,
+                left_alias,
+                lf,
+                right_tbl,
+                right_alias,
+                rf,
+                field,
+            )
+            .map(|fv| eval_between(fv, from, to))
+            .unwrap_or(false),
+            Self::In { field, values } => crate::sql::lookup_join_field(
+                left_tbl,
+                left_alias,
+                lf,
+                right_tbl,
+                right_alias,
+                rf,
+                field,
+            )
+            .map(|fv| values.iter().any(|v| fv.equals(v)))
+            .unwrap_or(false),
+            Self::RegexMatch { field, regex } => match (
+                crate::sql::lookup_join_field(
+                    left_tbl,
+                    left_alias,
+                    lf,
+                    right_tbl,
+                    right_alias,
+                    rf,
+                    field,
+                ),
+                regex,
+            ) {
                 (Some(FieldValue::Str(s)), Some(re)) => re.is_match(s),
                 _ => false,
             },
@@ -255,7 +343,7 @@ pub fn eval(
             op,
             value: pv,
         } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             match fv.compare(pv) {
                 Some(ord) => match op {
                     Op::Eq => ord == Ordering::Equal,
@@ -272,7 +360,7 @@ pub fn eval(
         Predicate::Or(children) => children.iter().any(|c| eval(c, value, schemas, ex)),
         Predicate::Not(inner) => !eval(inner, value, schemas, ex),
         Predicate::Between { field, from, to } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             match (fv.compare(from), fv.compare(to)) {
                 (Some(ord_from), Some(ord_to)) => {
                     ord_from != Ordering::Less && ord_to != Ordering::Greater
@@ -281,11 +369,11 @@ pub fn eval(
             }
         }
         Predicate::In { field, values } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             values.iter().any(|v| fv.equals(v))
         }
         Predicate::Like { field, expr } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             if let FieldValue::Str(s) = fv {
                 if let Some(re) = cached_regex(RegexKind::Like, expr) {
                     re.is_match(&s)
@@ -297,7 +385,7 @@ pub fn eval(
             }
         }
         Predicate::ILike { field, expr } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             if let FieldValue::Str(s) = fv {
                 if let Some(re) = cached_regex(RegexKind::ILike, expr) {
                     re.is_match(&s)
@@ -309,7 +397,7 @@ pub fn eval(
             }
         }
         Predicate::Regex { field, regex } => {
-            let fv = ex.extract(value, schemas, field);
+            let fv = ex.extract(value, schemas, &crate::sql::bare_col(field));
             if let FieldValue::Str(s) = fv {
                 if let Some(re) = cached_regex(RegexKind::Raw, regex) {
                     re.is_match(&s)
@@ -552,5 +640,53 @@ mod tests {
             regex: "[unclosed".into(),
         });
         assert!(!bad_re.matches(&v, &sc, &ex));
+    }
+
+    #[test]
+    fn qualified_predicates_work_for_single_table_and_fields() {
+        let sc = schemas();
+        let v = person_value();
+        let ex = CompactExtractor;
+
+        let p = Predicate::And(vec![
+            Predicate::Compare {
+                field: "people.age".into(),
+                op: Op::Gt,
+                value: FieldValue::I32(30),
+            },
+            Predicate::Like {
+                field: "people.name".into(),
+                expr: "al%".into(),
+            },
+        ]);
+        assert!(eval(&p, &v, &sc, &ex));
+        assert!(CompiledPredicate::compile(&p).matches(&v, &sc, &ex));
+
+        // matches_fields checks exact key first, then falls back to bare_col.
+        let fields = vec![
+            ("o.age".to_string(), FieldValue::I32(10)),
+            ("u.age".to_string(), FieldValue::I32(40)),
+            ("tier".to_string(), FieldValue::Str("gold".into())),
+        ];
+        let pred_o = CompiledPredicate::compile(&Predicate::Compare {
+            field: "o.age".into(),
+            op: Op::Gt,
+            value: FieldValue::I32(30),
+        });
+        assert!(!pred_o.matches_fields(&fields));
+
+        let pred_u = CompiledPredicate::compile(&Predicate::Compare {
+            field: "u.age".into(),
+            op: Op::Gt,
+            value: FieldValue::I32(30),
+        });
+        assert!(pred_u.matches_fields(&fields));
+
+        let pred_fallback = CompiledPredicate::compile(&Predicate::Compare {
+            field: "users.tier".into(),
+            op: Op::Eq,
+            value: FieldValue::Str("gold".into()),
+        });
+        assert!(pred_fallback.matches_fields(&fields));
     }
 }

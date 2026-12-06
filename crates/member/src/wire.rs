@@ -115,6 +115,34 @@ pub enum Msg {
     SqlScatter { req_id: u64, sql: String },
     /// Distributed SQL: a member's serialized partial aggregate for `req_id`.
     SqlPartial { req_id: u64, payload: Vec<u8> },
+    /// Distributed SQL JOIN Phase 1: coordinator scatters join metadata and
+    /// participant list to all alive cluster members.
+    SqlJoinScatter {
+        req_id: u64,
+        coordinator: u32,
+        sql: String,
+        targets: Vec<u32>,
+        left_key_col: String,
+        right_key_col: String,
+        left_is_json: bool,
+        right_is_json: bool,
+    },
+    /// Distributed SQL JOIN Phase 2: participant sends hash-partitioned
+    /// `(left_rows, right_rows)` bucket to target member.
+    SqlJoinShuffle {
+        req_id: u64,
+        coordinator: u32,
+        expected_senders: u32,
+        sql: String,
+        left_key_col: String,
+        right_key_col: String,
+        left_is_json: bool,
+        right_is_json: bool,
+        payload: Vec<u8>,
+    },
+    /// Distributed SQL JOIN Phase 3: shuffle target sends joined batch or error
+    /// back to coordinator.
+    SqlJoinResult { req_id: u64, payload: Vec<u8> },
 }
 
 const KIND_HELLO: u8 = 0;
@@ -136,6 +164,9 @@ const KIND_SQL_SCATTER: u8 = 15;
 const KIND_SQL_PARTIAL: u8 = 16;
 const KIND_MIG_CHUNK_ACK: u8 = 17;
 const KIND_MIG_END_ACK: u8 = 18;
+const KIND_SQL_JOIN_SCATTER: u8 = 19;
+const KIND_SQL_JOIN_SHUFFLE: u8 = 20;
+const KIND_SQL_JOIN_RESULT: u8 = 21;
 
 fn put_values(out: &mut Vec<u8>, values: &[Vec<u8>]) {
     put_u32(out, values.len() as u32);
@@ -346,6 +377,56 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
         }
         Msg::SqlPartial { req_id, payload } => {
             body.push(KIND_SQL_PARTIAL);
+            put_u64(&mut body, *req_id);
+            put_blob(&mut body, payload);
+        }
+        Msg::SqlJoinScatter {
+            req_id,
+            coordinator,
+            sql,
+            targets,
+            left_key_col,
+            right_key_col,
+            left_is_json,
+            right_is_json,
+        } => {
+            body.push(KIND_SQL_JOIN_SCATTER);
+            put_u64(&mut body, *req_id);
+            put_u32(&mut body, *coordinator);
+            put_blob(&mut body, sql.as_bytes());
+            put_u32(&mut body, targets.len() as u32);
+            for &t in targets {
+                put_u32(&mut body, t);
+            }
+            put_blob(&mut body, left_key_col.as_bytes());
+            put_blob(&mut body, right_key_col.as_bytes());
+            body.push(*left_is_json as u8);
+            body.push(*right_is_json as u8);
+        }
+        Msg::SqlJoinShuffle {
+            req_id,
+            coordinator,
+            expected_senders,
+            sql,
+            left_key_col,
+            right_key_col,
+            left_is_json,
+            right_is_json,
+            payload,
+        } => {
+            body.push(KIND_SQL_JOIN_SHUFFLE);
+            put_u64(&mut body, *req_id);
+            put_u32(&mut body, *coordinator);
+            put_u32(&mut body, *expected_senders);
+            put_blob(&mut body, sql.as_bytes());
+            put_blob(&mut body, left_key_col.as_bytes());
+            put_blob(&mut body, right_key_col.as_bytes());
+            body.push(*left_is_json as u8);
+            body.push(*right_is_json as u8);
+            put_blob(&mut body, payload);
+        }
+        Msg::SqlJoinResult { req_id, payload } => {
+            body.push(KIND_SQL_JOIN_RESULT);
             put_u64(&mut body, *req_id);
             put_blob(&mut body, payload);
         }
@@ -567,6 +648,48 @@ fn decode_body(kind: u8, r: &mut Reader<'_>) -> Option<Msg> {
             req_id: r.u64()?,
             payload: r.blob()?,
         },
+        KIND_SQL_JOIN_SCATTER => {
+            let req_id = r.u64()?;
+            let coordinator = r.u32()?;
+            let sql = r.string()?;
+            let count = r.u32()? as usize;
+            if count > r.remaining() / 4 {
+                return None;
+            }
+            let mut targets = Vec::with_capacity(count.min(MAX_VEC_PREALLOC));
+            for _ in 0..count {
+                targets.push(r.u32()?);
+            }
+            let left_key_col = r.string()?;
+            let right_key_col = r.string()?;
+            let left_is_json = r.u8()? != 0;
+            let right_is_json = r.u8()? != 0;
+            Msg::SqlJoinScatter {
+                req_id,
+                coordinator,
+                sql,
+                targets,
+                left_key_col,
+                right_key_col,
+                left_is_json,
+                right_is_json,
+            }
+        }
+        KIND_SQL_JOIN_SHUFFLE => Msg::SqlJoinShuffle {
+            req_id: r.u64()?,
+            coordinator: r.u32()?,
+            expected_senders: r.u32()?,
+            sql: r.string()?,
+            left_key_col: r.string()?,
+            right_key_col: r.string()?,
+            left_is_json: r.u8()? != 0,
+            right_is_json: r.u8()? != 0,
+            payload: r.blob()?,
+        },
+        KIND_SQL_JOIN_RESULT => Msg::SqlJoinResult {
+            req_id: r.u64()?,
+            payload: r.blob()?,
+        },
         _ => return None,
     };
     Some(msg)
@@ -596,6 +719,31 @@ mod tests {
             Msg::SqlPartial {
                 req_id: 9,
                 payload: b"partial-bytes".to_vec(),
+            },
+            Msg::SqlJoinScatter {
+                req_id: 11,
+                coordinator: 0,
+                sql: "SELECT o.id, u.name FROM orders o INNER JOIN users u ON o.uid = u.id".into(),
+                targets: vec![0, 1, 2],
+                left_key_col: "id".into(),
+                right_key_col: "__key".into(),
+                left_is_json: true,
+                right_is_json: false,
+            },
+            Msg::SqlJoinShuffle {
+                req_id: 11,
+                coordinator: 0,
+                expected_senders: 3,
+                sql: "SELECT o.id, u.name FROM orders o INNER JOIN users u ON o.uid = u.id".into(),
+                left_key_col: "id".into(),
+                right_key_col: "__key".into(),
+                left_is_json: true,
+                right_is_json: false,
+                payload: vec![1, 2, 3, 4],
+            },
+            Msg::SqlJoinResult {
+                req_id: 11,
+                payload: vec![0, 9, 8, 7],
             },
             Msg::Ack { op_id: 7 },
             Msg::BackupPut {
@@ -761,5 +909,40 @@ mod tests {
         valid[0..4].copy_from_slice(&new_len.to_be_bytes());
         valid.extend_from_slice(&[0xAA, 0xBB]);
         assert!(matches!(try_decode(&valid), Err(DecodeError::Malformed(_))));
+
+        // Huge target count in SqlJoinScatter (OOM guard).
+        let mut body = vec![KIND_SQL_JOIN_SCATTER];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        put_blob(&mut body, b"SELECT * FROM a JOIN b ON a.id = b.id");
+        body.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Invalid UTF-8 in SqlJoinShuffle key_col.
+        let mut body = vec![KIND_SQL_JOIN_SHUFFLE];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&2u32.to_be_bytes());
+        put_blob(&mut body, b"SELECT * FROM a JOIN b ON a.id = b.id");
+        put_blob(&mut body, &[0xFF, 0xFE]);
+        put_blob(&mut body, b"id");
+        body.push(0);
+        body.push(0);
+        put_blob(&mut body, b"");
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Truncated SqlJoinResult frame.
+        let join_res = encode(&Msg::SqlJoinResult {
+            req_id: 5,
+            payload: vec![1, 2, 3, 4],
+        });
+        assert_eq!(
+            try_decode(&join_res[..join_res.len() - 1]),
+            Err(DecodeError::Incomplete)
+        );
     }
 }

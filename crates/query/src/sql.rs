@@ -80,12 +80,14 @@ pub enum ColExpr {
     Max(String),
 }
 
-/// A join clause: `JOIN <right> ON <left_col> = <right_col>`.
+/// A join clause: `[INNER] JOIN <right> [[AS] <right_alias>] ON <left_col> = <right_col>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Join {
     pub right: String,
     pub left_col: String,
     pub right_col: String,
+    pub left_alias: Option<String>,
+    pub right_alias: Option<String>,
 }
 
 /// A windowing table function in the FROM clause. Simplified form of Hazelcast's
@@ -264,8 +266,21 @@ fn parse_select_body(t: &mut Tokenizer) -> Result<Select, String> {
     t.expect_keyword("from")?;
     let (map, window, from_stream) = parse_from_source(t)?;
     continuous |= from_stream;
-    let join = if t.keyword("join").is_some() {
+    let left_alias = parse_optional_alias(t)?;
+    if t.keyword("left").is_some()
+        || t.keyword("right").is_some()
+        || t.keyword("full").is_some()
+        || t.keyword("cross").is_some()
+    {
+        return Err("only INNER JOIN is supported".into());
+    }
+    let has_inner = t.keyword("inner").is_some();
+    let join = if has_inner || t.keyword("join").is_some() {
+        if has_inner {
+            t.expect_keyword("join")?;
+        }
         let right = t.ident()?;
+        let right_alias = parse_optional_alias(t)?;
         t.expect_keyword("on")?;
         let a = t.col_ref()?;
         if t.op() != Some(Op::Eq) {
@@ -273,11 +288,20 @@ fn parse_select_body(t: &mut Tokenizer) -> Result<Select, String> {
         }
         let b = t.col_ref()?;
         // Normalize: left col belongs to `map`, right col to `right`.
-        let (left_col, right_col) = split_join_cols(&map, &right, &a, &b);
+        let (left_col, right_col) = split_join_cols(
+            &map,
+            left_alias.as_deref(),
+            &right,
+            right_alias.as_deref(),
+            &a,
+            &b,
+        );
         Some(Join {
             right,
             left_col,
             right_col,
+            left_alias,
+            right_alias,
         })
     } else {
         None
@@ -395,12 +419,56 @@ fn parse_from_source(t: &mut Tokenizer) -> Result<(String, Option<WindowSpec>, b
     Ok((t.ident()?, None, false))
 }
 
+fn is_clause_keyword(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "inner"
+            | "join"
+            | "left"
+            | "right"
+            | "full"
+            | "cross"
+            | "where"
+            | "group"
+            | "order"
+            | "limit"
+            | "on"
+            | "having"
+    )
+}
+
+fn parse_optional_alias(t: &mut Tokenizer) -> Result<Option<String>, String> {
+    if t.keyword("as").is_some() {
+        return Ok(Some(t.ident()?));
+    }
+    let saved = t.i;
+    if let Ok(id) = t.ident() {
+        if !is_clause_keyword(&id) {
+            return Ok(Some(id));
+        }
+    }
+    t.i = saved;
+    Ok(None)
+}
+
 /// Given `a` and `b` from `ON a = b`, return (col-on-left, col-on-right) using the
-/// `table.` qualifier when present.
-fn split_join_cols(left: &str, right: &str, a: &str, b: &str) -> (String, String) {
+/// `table.` or `alias.` qualifier when present.
+fn split_join_cols(
+    left: &str,
+    left_alias: Option<&str>,
+    right: &str,
+    right_alias: Option<&str>,
+    a: &str,
+    b: &str,
+) -> (String, String) {
     let bare = |c: &str| c.rsplit('.').next().unwrap_or(c).to_string();
-    let on = |c: &str, tbl: &str| c.starts_with(&format!("{tbl}."));
-    if on(a, right) || on(b, left) {
+    let matches_side = |c: &str, tbl: &str, alias: Option<&str>| {
+        c.split_once('.')
+            .is_some_and(|(prefix, _)| prefix == tbl || alias.is_some_and(|al| prefix == al))
+    };
+    if (matches_side(a, right, right_alias) && !matches_side(a, left, left_alias))
+        || (matches_side(b, left, left_alias) && !matches_side(b, right, right_alias))
+    {
         (bare(b), bare(a))
     } else {
         (bare(a), bare(b))
@@ -551,7 +619,7 @@ fn parse_atom(t: &mut Tokenizer, depth: usize) -> Result<Predicate, String> {
         t.expect_symbol(")")?;
         return Ok(inner);
     }
-    let field = bare_col(&t.col_ref()?);
+    let field = t.col_ref()?;
     let op = t
         .op()
         .ok_or_else(|| "expected comparison operator".to_string())?;
@@ -953,6 +1021,113 @@ pub fn bare_col(c: &str) -> String {
 /// JOIN / streaming path, where rows are field maps rather than Compact blobs).
 pub fn eval_fields(pred: &Predicate, fields: &[(String, FieldValue)]) -> bool {
     CompiledPredicate::compile(pred).matches_fields(fields)
+}
+
+/// Look up `col_ref` (either qualified `tbl_or_alias.col` or unqualified `col`)
+/// across a joined `(lf, rf)` pair without cross-table shadowing.
+pub fn lookup_join_field<'a>(
+    left_tbl: &str,
+    left_alias: Option<&str>,
+    lf: &'a [(String, FieldValue)],
+    right_tbl: &str,
+    right_alias: Option<&str>,
+    rf: &'a [(String, FieldValue)],
+    col_ref: &str,
+) -> Option<&'a FieldValue> {
+    if let Some((tbl, col)) = col_ref.split_once('.') {
+        let is_left = tbl == left_tbl || left_alias.is_some_and(|a| tbl == a);
+        let is_right = tbl == right_tbl || right_alias.is_some_and(|a| tbl == a);
+        if is_left && !is_right {
+            return lf.iter().find(|(k, _)| k == col).map(|(_, v)| v);
+        }
+        if is_right && !is_left {
+            return rf.iter().find(|(k, _)| k == col).map(|(_, v)| v);
+        }
+        if is_left && is_right {
+            return lf
+                .iter()
+                .find(|(k, _)| k == col)
+                .or_else(|| rf.iter().find(|(k, _)| k == col))
+                .map(|(_, v)| v);
+        }
+        return None;
+    }
+    lf.iter()
+        .find(|(k, _)| k == col_ref)
+        .or_else(|| rf.iter().find(|(k, _)| k == col_ref))
+        .map(|(_, v)| v)
+}
+
+/// Evaluate a `Predicate` against a joined `(lf, rf)` pair using qualified
+/// table/alias disambiguation.
+pub fn eval_join_fields(
+    pred: &Predicate,
+    left_tbl: &str,
+    left_alias: Option<&str>,
+    lf: &[(String, FieldValue)],
+    right_tbl: &str,
+    right_alias: Option<&str>,
+    rf: &[(String, FieldValue)],
+) -> bool {
+    CompiledPredicate::compile(pred).matches_join(
+        left_tbl,
+        left_alias,
+        lf,
+        right_tbl,
+        right_alias,
+        rf,
+    )
+}
+
+/// Evaluate `select`'s WHERE and project its output columns against a joined
+/// `(lf, rf)` row pair without cross-table shadowing.
+pub fn project_join_row(
+    select: &Select,
+    left_tbl: &str,
+    left_alias: Option<&str>,
+    lf: &[(String, FieldValue)],
+    right_tbl: &str,
+    right_alias: Option<&str>,
+    rf: &[(String, FieldValue)],
+) -> Option<Vec<(String, FieldValue)>> {
+    if let Some(filter) = &select.filter {
+        if !eval_join_fields(filter, left_tbl, left_alias, lf, right_tbl, right_alias, rf) {
+            return None;
+        }
+    }
+    if select.star {
+        let left_ref = left_alias.unwrap_or(left_tbl);
+        let right_ref = right_alias.unwrap_or(right_tbl);
+        let mut out = Vec::with_capacity(lf.len() + rf.len());
+        for (k, v) in lf {
+            let name = if rf.iter().any(|(rk, _)| rk == k) {
+                format!("{left_ref}.{k}")
+            } else {
+                k.clone()
+            };
+            out.push((name, v.clone()));
+        }
+        for (k, v) in rf {
+            let name = if lf.iter().any(|(lk, _)| lk == k) {
+                format!("{right_ref}.{k}")
+            } else {
+                k.clone()
+            };
+            out.push((name, v.clone()));
+        }
+        Some(out)
+    } else {
+        let mut out = Vec::new();
+        for expr in &select.cols {
+            if let ColExpr::Col(n) = expr {
+                let v = lookup_join_field(left_tbl, left_alias, lf, right_tbl, right_alias, rf, n)
+                    .cloned()
+                    .unwrap_or(FieldValue::Null);
+                out.push((n.clone(), v));
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Apply `select`'s WHERE to a combined field row and project its output columns.
@@ -1648,5 +1823,120 @@ mod tests {
         let (_, rows) = execute_with(&sel, &entries, &schemas, &KvExtractor, &[], None);
         assert_eq!(rows[0], vec![Some("2".into())]);
         assert_eq!(rows[1], vec![Some("10".into())]);
+    }
+
+    #[test]
+    fn parses_inner_join_aliases_and_rejects_outer_joins() {
+        let s = parse_select(
+            "SELECT o.id, u.name FROM orders AS o INNER JOIN users u \
+             ON u.id = o.uid WHERE o.amount > 10 AND u.tier = 'gold' ORDER BY o.id DESC LIMIT 5",
+        )
+        .unwrap();
+        assert_eq!(s.map, "orders");
+        let j = s.join.as_ref().unwrap();
+        assert_eq!(j.right, "users");
+        assert_eq!(j.left_alias.as_deref(), Some("o"));
+        assert_eq!(j.right_alias.as_deref(), Some("u"));
+        assert_eq!(j.left_col, "uid");
+        assert_eq!(j.right_col, "id");
+        assert_eq!(s.order_by, Some(("o.id".into(), true)));
+        assert_eq!(s.limit, Some(5));
+
+        match &s.filter {
+            Some(Predicate::And(parts)) => {
+                assert!(matches!(
+                    &parts[0],
+                    Predicate::Compare { field, .. } if field == "o.amount"
+                ));
+                assert!(matches!(
+                    &parts[1],
+                    Predicate::Compare { field, .. } if field == "u.tier"
+                ));
+            }
+            other => panic!("expected And filter, got {other:?}"),
+        }
+
+        // Non-INNER joins must be rejected cleanly.
+        for bad in [
+            "SELECT * FROM a LEFT JOIN b ON a.id = b.id",
+            "SELECT * FROM a RIGHT JOIN b ON a.id = b.id",
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            "SELECT * FROM a CROSS JOIN b ON a.id = b.id",
+        ] {
+            assert!(parse_result(bad).is_err(), "expected error for: {bad}");
+        }
+
+        // Single-table qualified query still works seamlessly.
+        let schemas = SchemaService::new();
+        let entries = vec![
+            (b"1".to_vec(), b"name=alice,age=35".to_vec()),
+            (b"2".to_vec(), b"name=bob,age=20".to_vec()),
+        ];
+        let single = parse_select("SELECT people.name FROM people WHERE people.age > 30").unwrap();
+        let (cols, rows) = execute_with(&single, &entries, &schemas, &KvExtractor, &[], None);
+        assert_eq!(cols, vec!["name"]);
+        assert_eq!(rows, vec![vec![Some("alice".into())]]);
+    }
+
+    #[test]
+    fn eval_join_fields_and_project_join_row_prevents_shadowing() {
+        let sel = parse_select(
+            "SELECT o.id, u.id, o.tier FROM orders o INNER JOIN users u \
+             ON o.uid = u.id WHERE o.tier = 'gold'",
+        )
+        .unwrap();
+        let j = sel.join.as_ref().unwrap();
+        let lf = vec![
+            ("id".to_string(), FieldValue::I64(100)),
+            ("uid".to_string(), FieldValue::I64(1)),
+        ]; // note: `orders` does NOT have `tier`
+        let rf = vec![
+            ("id".to_string(), FieldValue::I64(1)),
+            ("tier".to_string(), FieldValue::Str("gold".into())),
+        ];
+        // `o.tier = 'gold'` must NOT match `users.tier`!
+        assert!(project_join_row(
+            &sel,
+            &sel.map,
+            j.left_alias.as_deref(),
+            &lf,
+            &j.right,
+            j.right_alias.as_deref(),
+            &rf,
+        )
+        .is_none());
+
+        // When `orders` has `tier = 'gold'`, projection must keep o.id and u.id distinct.
+        let mut lf2 = lf.clone();
+        lf2.push(("tier".to_string(), FieldValue::Str("gold".into())));
+        let projected = project_join_row(
+            &sel,
+            &sel.map,
+            j.left_alias.as_deref(),
+            &lf2,
+            &j.right,
+            j.right_alias.as_deref(),
+            &rf,
+        )
+        .unwrap();
+        assert_eq!(
+            projected,
+            vec![
+                ("o.id".into(), FieldValue::I64(100)),
+                ("u.id".into(), FieldValue::I64(1)),
+                ("o.tier".into(), FieldValue::Str("gold".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn unaliased_self_join_preserves_left_and_right_on_columns() {
+        let sel = parse_select("SELECT * FROM emp JOIN emp ON emp.mgr = emp.id").unwrap();
+        let j = sel.join.as_ref().unwrap();
+        assert_eq!(j.right, "emp");
+        assert_eq!(j.left_alias, None);
+        assert_eq!(j.right_alias, None);
+        assert_eq!(j.left_col, "mgr");
+        assert_eq!(j.right_col, "id");
     }
 }

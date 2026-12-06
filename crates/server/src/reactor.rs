@@ -30,6 +30,9 @@ enum ConnTls {
     Draining(Box<Handshake>),
     /// kTLS installed — the io_uring data path carries plaintext, kernel crypts.
     Ktls,
+    /// Kernel kTLS unavailable (or forced userspace) — `Handshake` frames and
+    /// encrypts/decrypts TLS records in userspace.
+    Userspace(Box<Handshake>),
 }
 
 // Globally-unique connection ids, so a shared event broker can address any
@@ -268,6 +271,9 @@ struct Conn {
     rbuf: Box<[u8]>,
     acc: Vec<u8>,
     out: Vec<u8>,
+    /// Plaintext staging buffer used only when `tls` is `ConnTls::Userspace`;
+    /// remains `Vec::new()` (zero heap allocations) for `Plain` and `Ktls`.
+    plain_out: Vec<u8>,
     // Bytes currently being sent. Separate from `out` so appends to `out` can't
     // reallocate the memory an in-flight io_uring Send still references.
     sendbuf: Vec<u8>,
@@ -294,6 +300,7 @@ impl Conn {
             rbuf: vec![0u8; RECV_BUF].into_boxed_slice(),
             acc: Vec::with_capacity(INIT_OUT_CAP),
             out: Vec::with_capacity(INIT_OUT_CAP),
+            plain_out: Vec::new(),
             sendbuf: Vec::with_capacity(INIT_OUT_CAP),
             inflight_recv: 0,
             inflight_send: 0,
@@ -315,6 +322,29 @@ impl Conn {
 
     fn out_exceeded(&self) -> bool {
         self.out.len().saturating_add(self.sendbuf.len()) > MAX_OUT_CAP
+    }
+
+    #[inline(always)]
+    fn reply_buf(&mut self) -> &mut Vec<u8> {
+        if matches!(self.tls, ConnTls::Userspace(_)) {
+            &mut self.plain_out
+        } else {
+            &mut self.out
+        }
+    }
+
+    fn seal_plain_out(&mut self) -> bool {
+        if let ConnTls::Userspace(ref mut hs) = self.tls {
+            if !self.plain_out.is_empty() {
+                let res = hs.encrypt(&self.plain_out, &mut self.out);
+                self.plain_out.clear();
+                shrink_if_needed(&mut self.plain_out);
+                if res.is_err() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -577,8 +607,9 @@ where
                     let action = if let Some(c) = conns.get_mut(id).and_then(|c| c.as_mut()) {
                         if !c.closing {
                             c.auth_inflight = false;
-                            c.out.extend_from_slice(&reply);
-                            Some((c.out_exceeded(), !c.acc.is_empty()))
+                            c.reply_buf().extend_from_slice(&reply);
+                            let failed = !c.seal_plain_out() || c.out_exceeded();
+                            Some((failed, !c.acc.is_empty()))
                         } else {
                             None
                         }
@@ -625,12 +656,13 @@ where
                 if !ready {
                     continue;
                 }
-                let exceeded = {
+                let failed = {
                     let c = conns[id].as_mut().unwrap();
-                    (cfg.drain_events)(c.conn_id, &mut c.out);
-                    c.out_exceeded()
+                    let cid = c.conn_id;
+                    (cfg.drain_events)(cid, c.reply_buf());
+                    !c.seal_plain_out() || c.out_exceeded()
                 };
-                if exceeded {
+                if failed {
                     start_close(&mut conns, id, &mut pending);
                     maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
                 } else {
@@ -830,7 +862,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                 let pos = scan_from + rel;
                 if pos > MAX_HTTP_BUF {
                     write_http_response(
-                        &mut c.out,
+                        c.reply_buf(),
                         431,
                         "text/plain",
                         "Request Header Fields Too Large",
@@ -838,24 +870,28 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                     c.acc.clear();
                     c.http_scan_pos = 0;
                     c.close_after_flush = true;
-                    maybe_arm_send(conns, id, pending);
+                    if !c.seal_plain_out() || c.out_exceeded() {
+                        start_close(conns, id, pending);
+                    } else {
+                        maybe_arm_send(conns, id, pending);
+                    }
                     return;
                 }
                 let (method, path, auth_header) = parse_http_request(&c.acc[..pos]);
                 let (status, ctype, body) = (hooks.http)(&method, &path, auth_header.as_deref());
-                write_http_response(&mut c.out, status, ctype, &body);
+                write_http_response(c.reply_buf(), status, ctype, &body);
                 c.acc.clear();
                 c.http_scan_pos = 0;
                 shrink_if_needed(&mut c.acc);
                 c.close_after_flush = true; // HTTP/1.0-style: one request per connection
-                if c.out_exceeded() {
+                if !c.seal_plain_out() || c.out_exceeded() {
                     start_close(conns, id, pending);
                 } else {
                     maybe_arm_send(conns, id, pending);
                 }
             } else if c.acc.len() > MAX_HTTP_BUF {
                 write_http_response(
-                    &mut c.out,
+                    c.reply_buf(),
                     431,
                     "text/plain",
                     "Request Header Fields Too Large",
@@ -863,7 +899,11 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                 c.acc.clear();
                 c.http_scan_pos = 0;
                 c.close_after_flush = true;
-                maybe_arm_send(conns, id, pending);
+                if !c.seal_plain_out() || c.out_exceeded() {
+                    start_close(conns, id, pending);
+                } else {
+                    maybe_arm_send(conns, id, pending);
+                }
             } else {
                 c.http_scan_pos = c.acc.len();
                 arm_recv(conns, id, pending);
@@ -896,7 +936,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                                 break;
                             }
                             OffloadResult::ImmediateReply(reply) => {
-                                c.out.extend_from_slice(&reply);
+                                c.reply_buf().extend_from_slice(&reply);
                                 c.acc.drain(0..len);
                                 shrink_if_needed(&mut c.acc);
                                 continue;
@@ -906,11 +946,18 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                     let Conn {
                         acc,
                         out,
+                        plain_out,
+                        tls,
                         conn_id,
                         peer_cert,
                         ..
                     } = c;
-                    (hooks.dispatch)(&acc[..len], *conn_id, peer_cert.as_deref(), out);
+                    let dst = if matches!(tls, ConnTls::Userspace(_)) {
+                        plain_out
+                    } else {
+                        out
+                    };
+                    (hooks.dispatch)(&acc[..len], *conn_id, peer_cert.as_deref(), dst);
                     acc.drain(0..len);
                 } else {
                     let frag: Vec<u8> = c.acc[..len].to_vec();
@@ -931,7 +978,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                                     break;
                                 }
                                 OffloadResult::ImmediateReply(reply) => {
-                                    c.out.extend_from_slice(&reply);
+                                    c.reply_buf().extend_from_slice(&reply);
                                     shrink_if_needed(&mut c.acc);
                                     continue;
                                 }
@@ -939,20 +986,28 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                         }
                         let Conn {
                             out,
+                            plain_out,
+                            tls,
                             conn_id,
                             peer_cert,
                             ..
                         } = c;
-                        (hooks.dispatch)(&assembled, *conn_id, peer_cert.as_deref(), out);
+                        let dst = if matches!(tls, ConnTls::Userspace(_)) {
+                            plain_out
+                        } else {
+                            out
+                        };
+                        (hooks.dispatch)(&assembled, *conn_id, peer_cert.as_deref(), dst);
                     }
                 }
             }
             let c = conns[id].as_mut().unwrap();
             shrink_if_needed(&mut c.acc);
             if !paused_for_auth {
-                (hooks.drain_events)(c.conn_id, &mut c.out);
+                let cid = c.conn_id;
+                (hooks.drain_events)(cid, c.reply_buf());
             }
-            if c.out_exceeded() {
+            if !c.seal_plain_out() || c.out_exceeded() {
                 start_close(conns, id, pending);
             } else {
                 maybe_arm_send(conns, id, pending);
@@ -983,7 +1038,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                             break;
                         }
                         OffloadResult::ImmediateReply(reply) => {
-                            c.out.extend_from_slice(&reply);
+                            c.reply_buf().extend_from_slice(&reply);
                             c.acc.drain(0..len);
                             shrink_if_needed(&mut c.acc);
                             continue;
@@ -992,7 +1047,20 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                 }
                 let cmd: Vec<u8> = c.acc[..len].to_vec();
                 c.acc.drain(0..len);
-                if (hooks.memcache)(&cmd, c.conn_id, c.peer_cert.as_deref(), &mut c.out) {
+                let Conn {
+                    conn_id,
+                    peer_cert,
+                    out,
+                    plain_out,
+                    tls,
+                    ..
+                } = c;
+                let dst = if matches!(tls, ConnTls::Userspace(_)) {
+                    plain_out
+                } else {
+                    out
+                };
+                if (hooks.memcache)(&cmd, *conn_id, peer_cert.as_deref(), dst) {
                     close = true;
                     break;
                 }
@@ -1002,7 +1070,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
             if close {
                 c.close_after_flush = true;
             }
-            if c.out_exceeded() {
+            if !c.seal_plain_out() || c.out_exceeded() {
                 start_close(conns, id, pending);
             } else {
                 maybe_arm_send(conns, id, pending);
@@ -1035,7 +1103,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                             break;
                         }
                         OffloadResult::ImmediateReply(reply) => {
-                            c.out.extend_from_slice(&reply);
+                            c.reply_buf().extend_from_slice(&reply);
                             c.acc.drain(0..len);
                             shrink_if_needed(&mut c.acc);
                             continue;
@@ -1044,7 +1112,20 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                 }
                 let cmd: Vec<u8> = c.acc[..len].to_vec();
                 c.acc.drain(0..len);
-                if (hooks.resp)(&cmd, c.conn_id, c.peer_cert.as_deref(), &mut c.out) {
+                let Conn {
+                    conn_id,
+                    peer_cert,
+                    out,
+                    plain_out,
+                    tls,
+                    ..
+                } = c;
+                let dst = if matches!(tls, ConnTls::Userspace(_)) {
+                    plain_out
+                } else {
+                    out
+                };
+                if (hooks.resp)(&cmd, *conn_id, peer_cert.as_deref(), dst) {
                     close = true;
                     break;
                 }
@@ -1054,7 +1135,7 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
             if close {
                 c.close_after_flush = true;
             }
-            if c.out_exceeded() {
+            if !c.seal_plain_out() || c.out_exceeded() {
                 start_close(conns, id, pending);
             } else {
                 maybe_arm_send(conns, id, pending);
@@ -1253,8 +1334,8 @@ fn write_http_response(out: &mut Vec<u8>, status: u16, ctype: &str, body: &str) 
 }
 
 /// Process an `OP_SEND` completion. Returns `true` when `ConnTls::Draining`
-/// just transitioned to `ConnTls::Ktls` and buffered plaintext in `c.acc` is
-/// now ready to be dispatched over the kTLS socket.
+/// just transitioned to `ConnTls::Ktls` or `ConnTls::Userspace` and buffered
+/// plaintext in `c.acc` is now ready to be dispatched.
 fn on_send(
     conns: &mut [Option<Conn>],
     id: usize,
@@ -1265,7 +1346,7 @@ fn on_send(
         start_close(conns, id, pending);
         return false;
     }
-    let mut ktls_just_installed = false;
+    let mut tls_ready_for_dispatch = false;
     {
         let c = conns[id].as_mut().unwrap();
         let sent = (res as usize).min(c.sendbuf.len());
@@ -1282,10 +1363,14 @@ fn on_send(
                         return false;
                     }
                 };
-                match hs.into_ktls(c.fd) {
-                    Ok(()) => {
+                match hs.try_into_ktls(c.fd) {
+                    Ok(None) => {
                         c.tls = ConnTls::Ktls;
-                        ktls_just_installed = true;
+                        tls_ready_for_dispatch = true;
+                    }
+                    Ok(Some(hs)) => {
+                        c.tls = ConnTls::Userspace(Box::new(hs));
+                        tls_ready_for_dispatch = true;
                     }
                     Err(_) => {
                         start_close(conns, id, pending);
@@ -1300,15 +1385,15 @@ fn on_send(
         }
     }
     maybe_arm_send(conns, id, pending);
-    ktls_just_installed
+    tls_ready_for_dispatch
         && conns[id]
             .as_ref()
             .is_some_and(|c| !c.closing && !c.acc.is_empty())
 }
 
 /// Turn a recv into plaintext appended to the connection's `acc`, advancing the
-/// TLS handshake when needed. Returns `true` if there is plaintext to try
-/// dispatching, `false` if we're mid-handshake (the caller just waits for more).
+/// TLS handshake or userspace TLS record pump when needed. Returns `true` if
+/// there is plaintext to try dispatching, `false` if we're mid-handshake.
 fn tls_ingest(
     conns: &mut [Option<Conn>],
     id: usize,
@@ -1343,7 +1428,7 @@ fn tls_ingest(
                     return true;
                 }
             }
-            ConnTls::Handshaking(_) | ConnTls::Draining(_) => {}
+            ConnTls::Handshaking(_) | ConnTls::Draining(_) | ConnTls::Userspace(_) => {}
         }
     }
     if start_handshake {
@@ -1358,8 +1443,9 @@ fn tls_ingest(
     pump_handshake(conns, id, n, pending)
 }
 
-/// Feed a recv into the in-progress rustls handshake; send its output; install
-/// kTLS only once all handshake output has drained from `out`/`sendbuf`.
+/// Feed a recv into the in-progress rustls handshake (or active userspace TLS
+/// session); send its output; install kTLS (or fall back to `Userspace`) once
+/// all handshake output has drained from `out`/`sendbuf`.
 fn pump_handshake(
     conns: &mut [Option<Conn>],
     id: usize,
@@ -1367,16 +1453,19 @@ fn pump_handshake(
     pending: &mut VecDeque<squeue::Entry>,
 ) -> bool {
     let mut failed = false;
+    let mut peer_closed = false;
     {
         let c = conns[id].as_mut().unwrap();
-        let (mut hs, already_draining) = match std::mem::replace(&mut c.tls, ConnTls::Plain) {
-            ConnTls::Handshaking(hs) => (hs, false),
-            ConnTls::Draining(hs) => (hs, true),
-            other => {
-                c.tls = other;
-                return true;
-            }
-        };
+        let (mut hs, already_draining, in_userspace) =
+            match std::mem::replace(&mut c.tls, ConnTls::Plain) {
+                ConnTls::Handshaking(hs) => (hs, false, false),
+                ConnTls::Draining(hs) => (hs, true, false),
+                ConnTls::Userspace(hs) => (hs, false, true),
+                other => {
+                    c.tls = other;
+                    return true;
+                }
+            };
         let (mut send, mut plain) = (Vec::new(), Vec::new());
         match hs.pump(&c.rbuf[..n], &mut send, &mut plain) {
             Ok(ready) => {
@@ -1400,13 +1489,17 @@ fn pump_handshake(
                     }
                 }
                 if !failed {
-                    if already_draining || ready {
+                    peer_closed = hs.peer_closed();
+                    if in_userspace {
+                        c.tls = ConnTls::Userspace(hs);
+                    } else if already_draining || ready {
                         if c.peer_cert.is_none() {
                             c.peer_cert = hs.peer_cert_der();
                         }
                         if c.out.is_empty() && c.sendbuf.is_empty() && c.inflight_send == 0 {
-                            match hs.into_ktls(c.fd) {
-                                Ok(()) => c.tls = ConnTls::Ktls,
+                            match hs.try_into_ktls(c.fd) {
+                                Ok(None) => c.tls = ConnTls::Ktls,
+                                Ok(Some(hs)) => c.tls = ConnTls::Userspace(Box::new(hs)),
                                 Err(_) => failed = true,
                             }
                         } else {
@@ -1425,9 +1518,22 @@ fn pump_handshake(
         return false;
     }
     maybe_arm_send(conns, id, pending);
+    if peer_closed
+        && conns[id]
+            .as_ref()
+            .is_some_and(|c| !c.closing && c.acc.is_empty())
+    {
+        let c = conns[id].as_mut().unwrap();
+        if c.out.is_empty() && c.sendbuf.is_empty() && c.inflight_send == 0 {
+            start_close(conns, id, pending);
+        } else {
+            c.close_after_flush = true;
+        }
+        return false;
+    }
     // Never dispatch buffered plaintext while still draining handshake bytes
-    // before `into_ktls()` runs; `on_send` will trigger `process_acc` once kTLS
-    // is installed.
+    // before `try_into_ktls()` runs; `on_send` will trigger `process_acc` once
+    // kTLS or userspace TLS is active.
     conns[id].as_ref().is_some_and(|c| {
         !c.closing
             && !matches!(c.tls, ConnTls::Handshaking(_) | ConnTls::Draining(_))
@@ -1521,21 +1627,32 @@ mod tests {
             );
         }
 
-        // Complete the in-flight OP_SEND (`on_send`): kTLS is installed and
-        // `on_send` signals `c.acc` is now ready for dispatch.
+        // Complete the in-flight OP_SEND (`on_send`): kTLS (or userspace fallback)
+        // is activated and `on_send` signals `c.acc` is now ready for dispatch.
         let sent_len = srv_flight.len() as i32;
         conns[0].as_mut().unwrap().inflight_send = 0;
         let ready_to_process = on_send(&mut conns, 0, sent_len, &mut pending);
         assert!(
             ready_to_process,
-            "on_send must signal buffered plaintext is ready once Draining -> Ktls succeeds"
+            "on_send must signal buffered plaintext is ready once Draining transitions"
         );
-        assert!(matches!(conns[0].as_ref().unwrap().tls, ConnTls::Ktls));
-
-        // Now writing a reply on `srv_sock` goes through kTLS encryption and the
-        // rustls client decrypts it cleanly!
-        (&srv_sock).write_all(b"+PONG\r\n").unwrap();
-        (&srv_sock).flush().unwrap();
+        if tls::ktls_supported() {
+            assert!(matches!(conns[0].as_ref().unwrap().tls, ConnTls::Ktls));
+            // Writing a reply on `srv_sock` goes through kTLS encryption and
+            // the rustls client decrypts it cleanly.
+            (&srv_sock).write_all(b"+PONG\r\n").unwrap();
+            (&srv_sock).flush().unwrap();
+        } else {
+            assert!(matches!(
+                conns[0].as_ref().unwrap().tls,
+                ConnTls::Userspace(_)
+            ));
+            let c = conns[0].as_mut().unwrap();
+            c.reply_buf().extend_from_slice(b"+PONG\r\n");
+            assert!(c.seal_plain_out());
+            (&srv_sock).write_all(&c.out).unwrap();
+            (&srv_sock).flush().unwrap();
+        }
 
         client_sock
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -1554,6 +1671,121 @@ mod tests {
         assert_eq!(&decrypted, b"+PONG\r\n");
 
         // `srv_sock` owns `fd`, so drop `conns` cleanly without double-closing.
+        conns[0].take();
+    }
+
+    #[test]
+    fn draining_falls_back_to_userspace_tls_when_forced() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let server_cfg = tls::server_config(
+            tls::load_certs(cert_pem.as_bytes()).unwrap(),
+            tls::load_private_key(key_pem.as_bytes()).unwrap(),
+            None,
+        )
+        .unwrap();
+        let acceptor =
+            tls::TlsAcceptor::new(tls::TlsMode::Required, server_cfg).with_force_userspace(true);
+
+        let mut roots = rustls::RootCertStore::empty();
+        for c in tls::load_certs(cert_pem.as_bytes()).unwrap() {
+            roots.add(c).unwrap();
+        }
+        let client_cfg = tls::client_config(roots, None).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client_sock = TcpStream::connect(addr).unwrap();
+        let (srv_sock, _) = listener.accept().unwrap();
+
+        let mut cli =
+            ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let hs = acceptor.handshake().unwrap();
+
+        let conn = Conn::new(srv_sock.as_raw_fd(), ConnTls::Handshaking(Box::new(hs)));
+        let mut conns = vec![Some(conn)];
+        let mut pending = VecDeque::new();
+
+        let mut c2s = Vec::new();
+        while cli.wants_write() {
+            cli.write_tls(&mut c2s).unwrap();
+        }
+        conns[0].as_mut().unwrap().rbuf[..c2s.len()].copy_from_slice(&c2s);
+        assert!(!pump_handshake(&mut conns, 0, c2s.len(), &mut pending));
+
+        let srv_flight = conns[0].as_ref().unwrap().sendbuf.clone();
+        assert!(!srv_flight.is_empty());
+        assert_eq!(conns[0].as_ref().unwrap().inflight_send, 1);
+
+        let mut rd = &srv_flight[..];
+        cli.read_tls(&mut rd).unwrap();
+        cli.process_new_packets().unwrap();
+        cli.writer().write_all(b"PING\r\n").unwrap();
+        c2s.clear();
+        while cli.wants_write() {
+            cli.write_tls(&mut c2s).unwrap();
+        }
+
+        conns[0].as_mut().unwrap().rbuf[..c2s.len()].copy_from_slice(&c2s);
+        assert!(!pump_handshake(&mut conns, 0, c2s.len(), &mut pending));
+        assert!(matches!(
+            conns[0].as_ref().unwrap().tls,
+            ConnTls::Draining(_)
+        ));
+        assert_eq!(conns[0].as_ref().unwrap().acc, b"PING\r\n");
+
+        let sent_len = srv_flight.len() as i32;
+        conns[0].as_mut().unwrap().inflight_send = 0;
+        assert!(on_send(&mut conns, 0, sent_len, &mut pending));
+        assert!(matches!(
+            conns[0].as_ref().unwrap().tls,
+            ConnTls::Userspace(_)
+        ));
+
+        // Outbound reply sealed via reply_buf + seal_plain_out reaches the client.
+        {
+            let c = conns[0].as_mut().unwrap();
+            c.acc.clear();
+            c.reply_buf().extend_from_slice(b"+PONG\r\n");
+            assert!(c.seal_plain_out());
+            assert!(c.plain_out.is_empty());
+            let mut sent_buf = Vec::new();
+            std::mem::swap(&mut sent_buf, &mut c.sendbuf);
+            if !sent_buf.is_empty() {
+                (&srv_sock).write_all(&sent_buf).unwrap();
+            }
+            (&srv_sock).write_all(&c.out).unwrap();
+            c.out.clear();
+            (&srv_sock).flush().unwrap();
+        }
+
+        client_sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut decrypted = Vec::new();
+        let mut tmp = [0u8; 64];
+        while decrypted.len() < 7 {
+            cli.read_tls(&mut client_sock).unwrap();
+            cli.process_new_packets().unwrap();
+            if let Ok(n) = cli.reader().read(&mut tmp) {
+                if n > 0 {
+                    decrypted.extend_from_slice(&tmp[..n]);
+                }
+            }
+        }
+        assert_eq!(&decrypted, b"+PONG\r\n");
+
+        // Subsequent inbound encrypted command decrypts through ConnTls::Userspace.
+        cli.writer().write_all(b"ECHO hi\r\n").unwrap();
+        c2s.clear();
+        while cli.wants_write() {
+            cli.write_tls(&mut c2s).unwrap();
+        }
+        conns[0].as_mut().unwrap().rbuf[..c2s.len()].copy_from_slice(&c2s);
+        assert!(tls_ingest(&mut conns, 0, c2s.len(), &mut pending, &None));
+        assert_eq!(conns[0].as_ref().unwrap().acc, b"ECHO hi\r\n");
+
         conns[0].take();
     }
 }

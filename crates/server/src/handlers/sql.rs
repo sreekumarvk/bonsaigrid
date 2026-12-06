@@ -30,67 +30,6 @@ fn sql_entries(
     }
 }
 
-/// Execute a `SELECT ... FROM left JOIN right ON l = r [WHERE ...]` over two
-/// json-flat IMaps: index the right side by its join column (preserving duplicate
-/// join keys via `Vec<usize>`), probe with each left row, merge fields, filter + project.
-fn sql_join(sel: &query::sql::Select, store: &Store) -> (Vec<String>, Vec<Vec<Option<String>>>) {
-    use serialization::compact::FieldValue;
-    let join = sel.join.as_ref().unwrap();
-    let key_col = |name: &str| {
-        crate::catalog::get_mapping(name)
-            .and_then(|m| m.columns.first().map(|(n, _)| n.clone()))
-            .unwrap_or_else(|| "__key".into())
-    };
-    let lkc = key_col(&sel.map);
-    let rkc = key_col(&join.right);
-    let field_str = |fields: &[(String, FieldValue)], col: &str| {
-        fields
-            .iter()
-            .find(|(c, _)| *c == col)
-            .and_then(|(_, v)| query::sql::fmt_value(v))
-    };
-
-    // Index right rows by their join-column value without overwriting duplicates.
-    let mut right_rows: Vec<Vec<(String, FieldValue)>> = Vec::new();
-    let mut index: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    for (k, v) in store.entries(&join.right) {
-        let rf = query::json::jsonflat_fields(&k, &v, &rkc);
-        if let Some(j) = field_str(&rf, &join.right_col) {
-            let idx = right_rows.len();
-            right_rows.push(rf);
-            index.entry(j).or_default().push(idx);
-        }
-    }
-
-    let mut cols: Vec<String> = Vec::new();
-    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    for (k, v) in store.entries(&sel.map) {
-        let lf = query::json::jsonflat_fields(&k, &v, &lkc);
-        let Some(j) = field_str(&lf, &join.left_col) else {
-            continue;
-        };
-        let Some(indices) = index.get(&j) else {
-            continue;
-        };
-        for &ri in indices {
-            let rf = &right_rows[ri];
-            let mut combined = lf.clone();
-            combined.extend(rf.iter().cloned());
-            if let Some(row) = query::sql::project_row(sel, &combined) {
-                if cols.is_empty() {
-                    cols = row.iter().map(|(c, _)| c.clone()).collect();
-                }
-                rows.push(
-                    row.iter()
-                        .map(|(_, val)| query::sql::fmt_value(val))
-                        .collect(),
-                );
-            }
-        }
-    }
-    (cols, rows)
-}
-
 /// Build an IMap (key, value) `Data` pair from an INSERT row against `mapping`.
 /// Convention: the first column is the key; the remaining columns form a json-flat
 /// value object. Returns None if the row doesn't match the column count.
@@ -137,6 +76,87 @@ pub(super) fn handle_sql(
                 return Some(invalid_arg_response("Invalid SqlExecute request"));
             };
             match query::sql::parse_result(&sql) {
+                Ok(Statement::Select(sel)) if sel.join.is_some() => {
+                    if let Err(err_msg) = query::distributed::validate_join_select(&sel) {
+                        return Some(vec![error_response(
+                            42,
+                            "com.hazelcast.sql.HazelcastSqlException",
+                            &err_msg,
+                        )]);
+                    }
+                    let join = sel.join.as_ref().unwrap();
+                    let mapping_meta = |map_name: &str| -> (String, bool) {
+                        match crate::catalog::get_mapping(map_name) {
+                            Some(m) => {
+                                let kc = m
+                                    .columns
+                                    .first()
+                                    .map(|(n, _)| n.clone())
+                                    .unwrap_or_else(|| "__key".into());
+                                let is_json = m.value_format() == "json-flat";
+                                (kc, is_json)
+                            }
+                            None => ("__key".into(), false),
+                        }
+                    };
+                    let (left_key_col, left_is_json) = mapping_meta(&sel.map);
+                    let (right_key_col, right_is_json) = mapping_meta(&join.right);
+
+                    if cluster.len() > 1 {
+                        let Some(rep) = replicator else {
+                            return Some(vec![error_response(
+                                42,
+                                "com.hazelcast.sql.HazelcastSqlException",
+                                "Distributed SQL JOIN requires an active cluster replicator",
+                            )]);
+                        };
+                        if rep.scatter_sql_join(
+                            conn_id,
+                            corr,
+                            sql.clone(),
+                            (left_key_col, left_is_json),
+                            (right_key_col, right_is_json),
+                        ) {
+                            return Some(vec![]); // deferred: delivered after distributed join shuffle
+                        }
+                        return Some(vec![error_response(
+                            42,
+                            "com.hazelcast.sql.HazelcastSqlException",
+                            "Distributed SQL JOIN queue saturated",
+                        )]);
+                    }
+
+                    let left_rows: Vec<query::distributed::FieldRow> = store
+                        .entries(&sel.map)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            query::distributed::entry_fields(
+                                &k,
+                                &v,
+                                schemas,
+                                Some(left_key_col.as_str()),
+                                left_is_json,
+                            )
+                        })
+                        .collect();
+                    let right_rows: Vec<query::distributed::FieldRow> = store
+                        .entries(&join.right)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            query::distributed::entry_fields(
+                                &k,
+                                &v,
+                                schemas,
+                                Some(right_key_col.as_str()),
+                                right_is_json,
+                            )
+                        })
+                        .collect();
+                    let batch =
+                        query::distributed::execute_join_bucket(&sel, &left_rows, &right_rows);
+                    let (cols, rows) = query::distributed::finalize_join_batches(&sel, vec![batch]);
+                    Some(vec![codecs::sql::encode_execute_response(&cols, &rows)])
+                }
                 Ok(Statement::Select(sel)) if sel.continuous => {
                     let mapping = crate::catalog::get_mapping(&sel.map);
                     let json = mapping
@@ -149,10 +169,6 @@ pub(super) fn handle_sql(
                     Some(vec![codecs::sql::encode_execute_page_response(
                         &cols, &rows, false,
                     )])
-                }
-                Ok(Statement::Select(sel)) if sel.join.is_some() => {
-                    let (cols, rows) = sql_join(&sel, store);
-                    Some(vec![codecs::sql::encode_execute_response(&cols, &rows)])
                 }
                 Ok(Statement::Select(sel)) => {
                     let distributable = sel.join.is_none();
@@ -283,5 +299,143 @@ pub(super) fn handle_sql(
             Some(vec![codecs::sql::encode_fetch_response()])
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventBroker;
+    use crate::executor::ExecutorService;
+    use crate::handlers::{Cfg, DispatchCtx};
+    use crate::member_thread::{MemberJob, Replicator};
+    use crate::membership::{Cluster, MemberInfo};
+    use crate::txn::TransactionService;
+    use protocol::frame::write_message;
+    use protocol::message::msg_type;
+    use security::Principal;
+    use serialization::schema::SchemaService;
+    use std::sync::Arc;
+
+    fn cluster2() -> Cluster {
+        Cluster::new(
+            vec![
+                MemberInfo::new((1, 1), "127.0.0.1".into(), 5701, 7701, 0),
+                MemberInfo::new((1, 2), "127.0.0.1".into(), 5702, 7702, 1),
+            ],
+            0,
+            1,
+        )
+    }
+
+    fn dispatch_sql(
+        sql: &str,
+        cluster: &Cluster,
+        replicator: Option<&Replicator>,
+        store: &Store,
+    ) -> Vec<Vec<Frame>> {
+        let cfg = Cfg::single();
+        let broker = EventBroker::new((1, 1));
+        let schemas = SchemaService::new();
+        let executor = ExecutorService::new();
+        let txn_service = TransactionService::new();
+        let jet_service = jet::executor::JetService::new();
+        let ctx = DispatchCtx {
+            store,
+            cfg: &cfg,
+            broker: &broker,
+            schemas: &schemas,
+            cluster,
+            replicator,
+            executor: &executor,
+            txn_service: &txn_service,
+            jet_service: &jet_service,
+        };
+        let req = codecs::sql::encode_execute_request(sql, [1u8; 32], 7);
+        let mut principal = Arc::new(Principal::anonymous_full());
+        let mut out = Vec::new();
+        crate::handlers::dispatch_bytes(
+            &write_message(&req),
+            11,
+            &ctx,
+            &mut principal,
+            None,
+            &mut out,
+        );
+        if out.is_empty() {
+            return Vec::new();
+        }
+        let (frames, _) = protocol::frame::read_message(&out).unwrap();
+        vec![frames]
+    }
+
+    #[test]
+    fn multi_node_join_requires_replicator_and_validates_query() {
+        let store = Store::new();
+        let cl2 = cluster2();
+
+        // Multi-node cluster with replicator == None must return explicit HazelcastSqlException.
+        let no_rep = dispatch_sql(
+            "SELECT u.name, o.item FROM users u JOIN orders o ON u.id = o.uid",
+            &cl2,
+            None,
+            &store,
+        );
+        assert_eq!(msg_type(&no_rep[0]), 0);
+        let wire = write_message(&no_rep[0]);
+        assert!(wire
+            .windows(b"HazelcastSqlException".len())
+            .any(|w| w == b"HazelcastSqlException"));
+
+        // Invalid join (aggregate / STREAM / window + JOIN) must return explicit HazelcastSqlException.
+        let (tx, mut rx) = spsc::channel::<MemberJob>(4);
+        let rep = Replicator::new(tx, 0);
+        for bad_sql in [
+            "SELECT COUNT(*) FROM users JOIN orders ON id = uid",
+            "SELECT STREAM * FROM users u JOIN orders o ON u.id = o.uid",
+            "SELECT * FROM TUMBLE(users, ts, 10) JOIN orders ON id = uid",
+        ] {
+            let invalid = dispatch_sql(bad_sql, &cl2, Some(&rep), &store);
+            assert_eq!(
+                msg_type(&invalid[0]),
+                0,
+                "invalid join `{bad_sql}` must return error frame, not cursor/result"
+            );
+            let err_wire = write_message(&invalid[0]);
+            assert!(err_wire
+                .windows(b"HazelcastSqlException".len())
+                .any(|w| w == b"HazelcastSqlException"));
+            assert!(rx.pop().is_none());
+        }
+
+        // Valid multi-node join defers via MemberJob::SqlJoin (empty immediate reply).
+        let deferred = dispatch_sql(
+            "SELECT u.name, o.item FROM users u INNER JOIN orders o ON u.id = o.uid",
+            &cl2,
+            Some(&rep),
+            &store,
+        );
+        assert!(deferred.is_empty());
+        assert!(matches!(rx.pop(), Some(MemberJob::SqlJoin { .. })));
+
+        // Saturated ring returns explicit HazelcastSqlException.
+        let (tx_full, _rx_full) = spsc::channel::<MemberJob>(2);
+        let rep_full = Replicator::new(tx_full, 0);
+        let sat = (0..4)
+            .find_map(|_| {
+                let res = dispatch_sql(
+                    "SELECT u.name, o.item FROM users u JOIN orders o ON u.id = o.uid",
+                    &cl2,
+                    Some(&rep_full),
+                    &store,
+                );
+                (!res.is_empty()).then_some(res)
+            })
+            .expect("ring must saturate within 4 pushes");
+        assert_eq!(msg_type(&sat[0]), 0);
+        let sat_wire = write_message(&sat[0]);
+        assert!(sat_wire
+            .windows(b"HazelcastSqlException".len())
+            .any(|w| w == b"HazelcastSqlException"));
     }
 }

@@ -479,6 +479,189 @@ mod tests {
         );
     }
 
+    /// Distributed SQL JOIN: 3-node cluster with backups=1, cross-node primary
+    /// ownership, hash shuffle across all members, primary-only non-duplication,
+    /// WHERE filtering, and global ORDER BY / LIMIT.
+    #[test]
+    fn distributed_sql_join_shuffles_primary_only_and_applies_order_limit() {
+        let mut sim = SimCluster::new(3, 1, 2, 0x701A);
+        sim.set_latency(3); // 1..=3 tick reordering exercises order-independent shuffle
+        settle(&mut sim);
+
+        let put_replicated = |sim: &mut SimCluster, map: &str, key: Vec<u8>, val: Vec<u8>| {
+            let p = serialization::partition_id(&key, PARTITION_COUNT);
+            let owner = sim.route.owner_of(p);
+            sim.nodes[owner]
+                .store
+                .put_ttl(map, key.clone(), val.clone(), 0);
+            for b in sim.route.backups_of(p) {
+                sim.nodes[b].store.put_ttl(map, key.clone(), val.clone(), 0);
+            }
+            owner
+        };
+
+        // Pick keys owned by specific nodes so matching join pairs reside on DIFFERENT nodes.
+        let key_on = |sim: &SimCluster, prefix: &str, target_owner: usize| -> Vec<u8> {
+            (0..2000)
+                .map(|i| query::json::string_data(&format!("{prefix}-{i}")))
+                .find(|k| {
+                    sim.route
+                        .owner_of(serialization::partition_id(k, PARTITION_COUNT))
+                        == target_owner
+                })
+                .unwrap()
+        };
+
+        // Users across nodes 0, 1, 2 (stored on primary + 1 backup each).
+        let uk0 = key_on(&sim, "u-a", 0);
+        let uk1 = key_on(&sim, "u-b", 1);
+        let uk2 = key_on(&sim, "u-c", 2);
+        let uk_unmatched = key_on(&sim, "u-d", 0);
+        put_replicated(
+            &mut sim,
+            "users",
+            uk0,
+            query::json::json_value_data(r#"{"id":"u1","name":"alice"}"#),
+        );
+        put_replicated(
+            &mut sim,
+            "users",
+            uk1,
+            query::json::json_value_data(r#"{"id":"u2","name":"bob"}"#),
+        );
+        put_replicated(
+            &mut sim,
+            "users",
+            uk2,
+            query::json::json_value_data(r#"{"id":"u3","name":"carol"}"#),
+        );
+        put_replicated(
+            &mut sim,
+            "users",
+            uk_unmatched,
+            query::json::json_value_data(r#"{"id":"u4","name":"dave"}"#),
+        );
+
+        // Orders on DIFFERENT primary owners than their matching users:
+        // u1 (owner 0) <-> o1 (owner 1), o2 (owner 2)
+        // u2 (owner 1) <-> o3 (owner 2)
+        // u3 (owner 2) <-> o4 (owner 0)
+        // plus an order with missing uid (NULL join key -> dropped).
+        let ok1 = key_on(&sim, "o-1", 1);
+        let ok2 = key_on(&sim, "o-2", 2);
+        let ok3 = key_on(&sim, "o-3", 2);
+        let ok4 = key_on(&sim, "o-4", 0);
+        let ok_null = key_on(&sim, "o-null", 1);
+        assert_eq!(
+            put_replicated(
+                &mut sim,
+                "orders",
+                ok1,
+                query::json::json_value_data(
+                    r#"{"oid":"o1","uid":"u1","item":"keyboard","amount":15}"#
+                ),
+            ),
+            1
+        );
+        assert_eq!(
+            put_replicated(
+                &mut sim,
+                "orders",
+                ok2,
+                query::json::json_value_data(
+                    r#"{"oid":"o2","uid":"u1","item":"monitor","amount":300}"#
+                ),
+            ),
+            2
+        );
+        assert_eq!(
+            put_replicated(
+                &mut sim,
+                "orders",
+                ok3,
+                query::json::json_value_data(
+                    r#"{"oid":"o3","uid":"u2","item":"desk","amount":450}"#
+                ),
+            ),
+            2
+        );
+        assert_eq!(
+            put_replicated(
+                &mut sim,
+                "orders",
+                ok4,
+                query::json::json_value_data(
+                    r#"{"oid":"o4","uid":"u3","item":"chair","amount":200}"#
+                ),
+            ),
+            0
+        );
+        put_replicated(
+            &mut sim,
+            "orders",
+            ok_null,
+            query::json::json_value_data(r#"{"oid":"o5","item":"orphan","amount":999}"#),
+        );
+
+        let conn = 88;
+        let pushed = sim.nodes[0].job_tx.push(MemberJob::SqlJoin {
+            conn_id: conn,
+            correlation: 42,
+            sql: "SELECT u.name, o.item, o.amount FROM users u INNER JOIN orders o ON u.id = o.uid WHERE o.amount >= 20 ORDER BY o.amount DESC LIMIT 2".into(),
+            left_key_col: "uk".into(),
+            right_key_col: "rk".into(),
+            left_is_json: true,
+            right_is_json: true,
+        });
+        assert!(pushed.is_ok(), "SqlJoin job queued");
+        sim.run(60);
+
+        let delivered = sim.nodes[0].broker.drain(conn);
+        assert_eq!(
+            delivered.len(),
+            1,
+            "coordinator delivered exactly 1 response"
+        );
+        let (frames, _) = protocol::frame::read_message(&delivered[0]).unwrap();
+        assert_eq!(protocol::message::correlation_id(&frames), 42);
+        assert_eq!(
+            protocol::message::msg_type(&frames),
+            security::optable::OP_SQL_EXECUTE + 1
+        );
+
+        // Walk past List<SqlColumnMetadata> to SqlPage.
+        let mut depth = 0i32;
+        let mut page_idx = 1;
+        while page_idx < frames.len() {
+            if frames[page_idx].is_begin() {
+                depth += 1;
+            } else if frames[page_idx].is_end() {
+                depth -= 1;
+                if depth == 0 {
+                    page_idx += 1;
+                    break;
+                }
+            }
+            page_idx += 1;
+        }
+        let (is_last, rows) = codecs::sql::decode_page(&frames, page_idx).unwrap();
+        assert!(is_last);
+        // Matching rows with amount >= 20 are:
+        // (bob, desk, 450), (alice, monitor, 300), (carol, chair, 200).
+        // ORDER BY o.amount DESC LIMIT 2 -> top 2, with zero backup duplicates.
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("bob".into()), Some("desk".into()), Some("450".into())],
+                vec![
+                    Some("alice".into()),
+                    Some("monitor".into()),
+                    Some("300".into())
+                ],
+            ]
+        );
+    }
+
     #[test]
     fn acked_writes_survive_owner_failover() {
         let mut sim = SimCluster::new(3, 1, 2, 0xD00D);

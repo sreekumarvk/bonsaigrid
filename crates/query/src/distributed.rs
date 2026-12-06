@@ -7,9 +7,11 @@
 //! Splitting the input across members and merging the partials MUST match a
 //! single-node run over the whole input (verified by the tests).
 
-use crate::sql::{bare_col, cmp_num_or_str, fmt_value, ColExpr, Select, WindowFunc, WindowSpec};
+use crate::sql::{
+    bare_col, cmp_num_or_str, fmt_value, lookup_join_field, ColExpr, Select, WindowFunc, WindowSpec,
+};
 use crate::CompiledPredicate;
-use serialization::compact::{FieldExtractor, FieldValue};
+use serialization::compact::{AutoExtractor, FieldExtractor, FieldValue};
 use serialization::schema::SchemaService;
 use std::collections::{HashMap, HashSet};
 
@@ -413,6 +415,63 @@ pub fn decode_named_rows(bytes: &[u8]) -> Option<NamedRowBatch> {
     Some((cols, rows))
 }
 
+fn find_order_col_idx(cols: &[String], order_col: &str) -> Option<usize> {
+    if let Some(idx) = cols.iter().position(|c| c == order_col) {
+        return Some(idx);
+    }
+    let b = bare_col(order_col);
+    cols.iter().position(|c| c == &b || bare_col(c) == b)
+}
+
+fn is_side_prefix(tbl: &str, table_name: &str, alias: Option<&str>) -> bool {
+    tbl == table_name || alias.is_some_and(|a| tbl == a)
+}
+
+fn find_join_order_col_idx(select: &Select, cols: &[String], order_col: &str) -> Option<usize> {
+    if let Some(idx) = cols.iter().position(|c| c == order_col) {
+        return Some(idx);
+    }
+    let Some(join) = &select.join else {
+        return find_order_col_idx(cols, order_col);
+    };
+    if let Some((tbl, col)) = order_col.split_once('.') {
+        let is_left = is_side_prefix(tbl, &select.map, join.left_alias.as_deref());
+        let is_right = is_side_prefix(tbl, &join.right, join.right_alias.as_deref());
+        if is_left && !is_right {
+            return cols.iter().position(|c| {
+                c.split_once('.').is_some_and(|(ct, cc)| {
+                    cc == col && is_side_prefix(ct, &select.map, join.left_alias.as_deref())
+                })
+            });
+        }
+        if is_right && !is_left {
+            return cols.iter().position(|c| {
+                c.split_once('.').is_some_and(|(ct, cc)| {
+                    cc == col && is_side_prefix(ct, &join.right, join.right_alias.as_deref())
+                })
+            });
+        }
+        if is_left && is_right {
+            return cols.iter().position(|c| {
+                c.split_once('.').is_some_and(|(ct, cc)| {
+                    cc == col
+                        && (is_side_prefix(ct, &select.map, join.left_alias.as_deref())
+                            || ct == format!("{}#L", select.map)
+                            || ct == format!("{}#R", join.right))
+                })
+            });
+        }
+        return None;
+    }
+    cols.iter()
+        .position(|c| {
+            c.split_once('.').is_some_and(|(ct, cc)| {
+                cc == order_col && is_side_prefix(ct, &select.map, join.left_alias.as_deref())
+            })
+        })
+        .or_else(|| cols.iter().position(|c| bare_col(c) == order_col))
+}
+
 /// Merge gathered `SELECT *` row batches across members: unify column schemas,
 /// align every row to the unified header, and apply DISTINCT / ORDER BY / LIMIT.
 pub fn finalize_named_rows(select: &Select, batches: Vec<NamedRowBatch>) -> NamedRowBatch {
@@ -447,7 +506,7 @@ pub fn finalize_named_rows(select: &Select, batches: Vec<NamedRowBatch>) -> Name
         rows.retain(|r| seen.insert(r.clone()));
     }
     if let Some((col, desc)) = &select.order_by {
-        if let Some(idx) = unified_cols.iter().position(|c| c == &bare_col(col)) {
+        if let Some(idx) = find_order_col_idx(&unified_cols, col) {
             rows.sort_by(|a, b| {
                 let x = a.get(idx).cloned().flatten();
                 let y = b.get(idx).cloned().flatten();
@@ -464,6 +523,438 @@ pub fn finalize_named_rows(select: &Select, batches: Vec<NamedRowBatch>) -> Name
         rows.truncate(n);
     }
     (unified_cols, rows)
+}
+
+// ---- Distributed SQL Joins (hash-shuffle engine) ----
+
+/// A flat extracted row of `(field_name, field_value)` pairs.
+pub type FieldRow = Vec<(String, FieldValue)>;
+
+/// Deterministic 64-bit FNV-1a hash used to partition join rows across shuffle buckets.
+pub fn shuffle_hash(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Extract a `(key, value)` entry into a [`FieldRow`] without duplicating `key_col`
+/// when the Compact schema already contains a field with that name.
+pub fn entry_fields(
+    key: &[u8],
+    value: &[u8],
+    schemas: &SchemaService,
+    key_col: Option<&str>,
+    is_json: bool,
+) -> FieldRow {
+    let mut fields: FieldRow = Vec::new();
+    let value_is_json = is_json
+        || (value.len() >= serialization::DATA_OFFSET && serialization::type_id(value) == -130);
+    if value_is_json {
+        if let Some(obj) = crate::json::parse_json_object(value) {
+            for (k, v) in obj.iter() {
+                fields.push((k.clone(), crate::json::json_to_fieldvalue(v)));
+            }
+        }
+    } else if value.len() >= serialization::DATA_OFFSET + 8 {
+        let id = i64::from_be_bytes(
+            value[serialization::DATA_OFFSET..serialization::DATA_OFFSET + 8]
+                .try_into()
+                .unwrap(),
+        );
+        if let Some(schema) = schemas.get(id) {
+            for f in &schema.fields {
+                let fv = AutoExtractor.extract(value, schemas, &f.name);
+                fields.push((f.name.clone(), fv));
+            }
+        }
+    }
+
+    let kc = key_col.unwrap_or("__key");
+    if !fields.iter().any(|(k, _)| k == kc) {
+        let kv = crate::json::decode_key_data(key);
+        if is_json || kv != FieldValue::Null {
+            fields.insert(0, (kc.to_string(), kv));
+        }
+    }
+    fields
+}
+
+/// Extract the join key string from a [`FieldRow`] for `col` (resolving via `bare_col`).
+/// Returns `None` when the column is absent or `Null`.
+pub fn join_key_str(fields: &[(String, FieldValue)], col: &str) -> Option<String> {
+    let b = bare_col(col);
+    fields
+        .iter()
+        .find(|(k, _)| *k == b)
+        .and_then(|(_, v)| fmt_value(v))
+}
+
+/// Validate that a `JOIN` query does not combine unsupported clauses (`STREAM`, windowing, aggregates).
+pub fn validate_join_select(select: &Select) -> Result<(), String> {
+    if select.join.is_some()
+        && (select.continuous || select.window.is_some() || is_aggregate(select))
+    {
+        return Err(
+            "JOIN cannot be combined with continuous streaming, windowing, or aggregates".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Column headers for a non-star `JOIN` projection (preserving qualifiers as written).
+pub fn join_columns(select: &Select) -> Vec<String> {
+    select
+        .cols
+        .iter()
+        .map(|c| match c {
+            ColExpr::Col(n) => n.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+fn encode_field_rows(b: &mut Vec<u8>, rows: &[FieldRow]) {
+    put_u32(b, rows.len() as u32);
+    for row in rows {
+        put_u32(b, row.len() as u32);
+        for (name, val) in row {
+            put_u32(b, name.len() as u32);
+            b.extend_from_slice(name.as_bytes());
+            put_fv(b, &Some(val.clone()));
+        }
+    }
+}
+
+fn decode_field_rows(r: &mut Rd<'_>) -> Option<Vec<FieldRow>> {
+    let row_count = r.u32()? as usize;
+    if row_count > r.rem() / 4 {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(row_count.min(MAX_PREALLOC));
+    for _ in 0..row_count {
+        let field_count = r.u32()? as usize;
+        if field_count > r.rem() / 5 {
+            return None;
+        }
+        let mut row = Vec::with_capacity(field_count.min(MAX_PREALLOC));
+        for _ in 0..field_count {
+            let name = r.str_bytes()?;
+            let val = r.opt_fv()?.unwrap_or(FieldValue::Null);
+            row.push((name, val));
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
+/// Serialize a shuffle bucket of `(left_rows, right_rows)` for transport.
+pub fn encode_join_bucket(left: &[FieldRow], right: &[FieldRow]) -> Vec<u8> {
+    let mut b = Vec::new();
+    encode_field_rows(&mut b, left);
+    encode_field_rows(&mut b, right);
+    b
+}
+
+/// Deserialize a shuffle bucket produced by [`encode_join_bucket`], enforcing
+/// strict length bounds and exact buffer consumption.
+pub fn decode_join_bucket(bytes: &[u8]) -> Option<(Vec<FieldRow>, Vec<FieldRow>)> {
+    let mut r = Rd { b: bytes, p: 0 };
+    let left = decode_field_rows(&mut r)?;
+    let right = decode_field_rows(&mut r)?;
+    if r.p != bytes.len() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn join_star_prefixes(select: &Select) -> (String, String, String, String) {
+    let join = select
+        .join
+        .as_ref()
+        .expect("join_star_prefixes requires join");
+    let left_ref = join
+        .left_alias
+        .as_deref()
+        .unwrap_or(&select.map)
+        .to_string();
+    let right_ref = join
+        .right_alias
+        .as_deref()
+        .unwrap_or(&join.right)
+        .to_string();
+    if left_ref != right_ref {
+        (left_ref.clone(), right_ref.clone(), left_ref, right_ref)
+    } else {
+        (
+            format!("{left_ref}#L"),
+            format!("{right_ref}#R"),
+            left_ref,
+            right_ref,
+        )
+    }
+}
+
+fn non_star_join_work_cols(select: &Select) -> (Vec<String>, Vec<String>) {
+    let expected_cols = join_columns(select);
+    let mut work_cols = expected_cols.clone();
+    if let Some((ob_col, _)) = &select.order_by {
+        if find_join_order_col_idx(select, &expected_cols, ob_col).is_none() {
+            work_cols.push(ob_col.clone());
+        }
+    }
+    (expected_cols, work_cols)
+}
+
+/// Execute an inner hash-join over a single shuffle bucket `(left_rows, right_rows)`.
+pub fn execute_join_bucket(
+    select: &Select,
+    left_rows: &[FieldRow],
+    right_rows: &[FieldRow],
+) -> NamedRowBatch {
+    let Some(join) = &select.join else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let mut right_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, rf) in right_rows.iter().enumerate() {
+        if let Some(jk) = join_key_str(rf, &join.right_col) {
+            right_index.entry(jk).or_default().push(idx);
+        }
+    }
+
+    let compiled_filter = select.filter.as_ref().map(CompiledPredicate::compile);
+    let mut matched_pairs: Vec<(&FieldRow, &FieldRow)> = Vec::new();
+    for lf in left_rows {
+        let Some(jk) = join_key_str(lf, &join.left_col) else {
+            continue;
+        };
+        let Some(r_indices) = right_index.get(&jk) else {
+            continue;
+        };
+        for &ri in r_indices {
+            let rf = &right_rows[ri];
+            if let Some(ref pred) = compiled_filter {
+                if !pred.matches_join(
+                    &select.map,
+                    join.left_alias.as_deref(),
+                    lf,
+                    &join.right,
+                    join.right_alias.as_deref(),
+                    rf,
+                ) {
+                    continue;
+                }
+            }
+            matched_pairs.push((lf, rf));
+        }
+    }
+
+    if select.star {
+        if matched_pairs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let (l_prefix, r_prefix, _, _) = join_star_prefixes(select);
+
+        let mut cols: Vec<String> = Vec::new();
+        let mut col_sources: Vec<(bool, String)> = Vec::new();
+        let mut col_pos: HashMap<String, usize> = HashMap::new();
+        for (lf, rf) in &matched_pairs {
+            for (k, _) in *lf {
+                let name = format!("{l_prefix}.{k}");
+                if !col_pos.contains_key(&name) {
+                    col_pos.insert(name.clone(), cols.len());
+                    cols.push(name);
+                    col_sources.push((true, k.clone()));
+                }
+            }
+            for (k, _) in *rf {
+                let name = format!("{r_prefix}.{k}");
+                if !col_pos.contains_key(&name) {
+                    col_pos.insert(name.clone(), cols.len());
+                    cols.push(name);
+                    col_sources.push((false, k.clone()));
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(matched_pairs.len());
+        for (lf, rf) in matched_pairs {
+            let mut row = Vec::with_capacity(col_sources.len());
+            for (is_left, bare_k) in &col_sources {
+                let side = if *is_left { lf } else { rf };
+                let cell = side
+                    .iter()
+                    .find(|(k, _)| k == bare_k)
+                    .and_then(|(_, v)| fmt_value(v));
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+        (cols, rows)
+    } else {
+        let (_, work_cols) = non_star_join_work_cols(select);
+        let mut rows = Vec::with_capacity(matched_pairs.len());
+        for (lf, rf) in matched_pairs {
+            let mut row = Vec::with_capacity(work_cols.len());
+            for c in &work_cols {
+                let cell = lookup_join_field(
+                    &select.map,
+                    join.left_alias.as_deref(),
+                    lf,
+                    &join.right,
+                    join.right_alias.as_deref(),
+                    rf,
+                    c,
+                )
+                .and_then(fmt_value);
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+        (work_cols, rows)
+    }
+}
+
+/// Merge per-bucket join results at the coordinator and apply global
+/// `DISTINCT`, `ORDER BY`, and `LIMIT`.
+pub fn finalize_join_batches(select: &Select, batches: Vec<NamedRowBatch>) -> NamedRowBatch {
+    if select.star {
+        if select.join.is_none() {
+            return finalize_named_rows(select, batches);
+        }
+        let mut unified_cols: Vec<String> = Vec::new();
+        for (cols, _) in &batches {
+            for c in cols {
+                if !unified_cols.contains(c) {
+                    unified_cols.push(c.clone());
+                }
+            }
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for (cols, batch_rows) in batches {
+            if cols == unified_cols {
+                rows.extend(batch_rows);
+            } else {
+                let map_idx: Vec<Option<usize>> = unified_cols
+                    .iter()
+                    .map(|uc| cols.iter().position(|c| c == uc))
+                    .collect();
+                for r in batch_rows {
+                    let aligned = map_idx
+                        .iter()
+                        .map(|idx| idx.and_then(|i| r.get(i).cloned().flatten()))
+                        .collect();
+                    rows.push(aligned);
+                }
+            }
+        }
+        if select.is_distinct {
+            let mut seen = HashSet::new();
+            rows.retain(|r| seen.insert(r.clone()));
+        }
+        if let Some((col, desc)) = &select.order_by {
+            if let Some(idx) = find_join_order_col_idx(select, &unified_cols, col) {
+                rows.sort_by(|a, b| {
+                    let x = a.get(idx).cloned().flatten();
+                    let y = b.get(idx).cloned().flatten();
+                    let ord = cmp_num_or_str(&x, &y);
+                    if *desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+            }
+        }
+        if let Some(n) = select.limit {
+            rows.truncate(n);
+        }
+
+        let (l_prefix, r_prefix, left_ref, right_ref) = join_star_prefixes(select);
+        let l_dot = format!("{l_prefix}.");
+        let r_dot = format!("{r_prefix}.");
+        let mut left_bares: HashSet<&str> = HashSet::new();
+        let mut right_bares: HashSet<&str> = HashSet::new();
+        for c in &unified_cols {
+            if let Some(k) = c.strip_prefix(&l_dot) {
+                left_bares.insert(k);
+            } else if let Some(k) = c.strip_prefix(&r_dot) {
+                right_bares.insert(k);
+            }
+        }
+        let colliding: HashSet<&str> = left_bares.intersection(&right_bares).copied().collect();
+        let final_cols = unified_cols
+            .iter()
+            .map(|c| {
+                if let Some(k) = c.strip_prefix(&l_dot) {
+                    if colliding.contains(k) {
+                        format!("{left_ref}.{k}")
+                    } else {
+                        k.to_string()
+                    }
+                } else if let Some(k) = c.strip_prefix(&r_dot) {
+                    if colliding.contains(k) {
+                        format!("{right_ref}.{k}")
+                    } else {
+                        k.to_string()
+                    }
+                } else {
+                    c.clone()
+                }
+            })
+            .collect();
+        return (final_cols, rows);
+    }
+
+    let (expected_cols, work_cols) = non_star_join_work_cols(select);
+    let mut rows: Vec<Row> = Vec::new();
+    for (cols, batch_rows) in batches {
+        if cols == work_cols && batch_rows.iter().all(|r| r.len() == work_cols.len()) {
+            rows.extend(batch_rows);
+        } else if !batch_rows.is_empty() {
+            let map_idx: Vec<Option<usize>> = work_cols
+                .iter()
+                .map(|wc| find_join_order_col_idx(select, &cols, wc))
+                .collect();
+            for r in batch_rows {
+                let aligned = map_idx
+                    .iter()
+                    .map(|idx| idx.and_then(|i| r.get(i).cloned().flatten()))
+                    .collect();
+                rows.push(aligned);
+            }
+        }
+    }
+    if let Some((col, desc)) = &select.order_by {
+        if let Some(idx) = find_join_order_col_idx(select, &work_cols, col) {
+            rows.sort_by(|a, b| {
+                let x = a.get(idx).cloned().flatten();
+                let y = b.get(idx).cloned().flatten();
+                let ord = cmp_num_or_str(&x, &y);
+                if *desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        }
+    }
+    if select.is_distinct {
+        let mut seen = HashSet::new();
+        rows.retain(|r| seen.insert(r[..expected_cols.len()].to_vec()));
+    }
+    if work_cols.len() > expected_cols.len() {
+        for r in &mut rows {
+            r.truncate(expected_cols.len());
+        }
+    }
+    if let Some(n) = select.limit {
+        rows.truncate(n);
+    }
+    (expected_cols, rows)
 }
 
 /// Column names for a plain (non-aggregate) projected SELECT.
@@ -1201,5 +1692,517 @@ mod row_tests {
         assert_eq!(sorted[0], vec![None]);
         assert_eq!(sorted[1], vec![Some("2".into())]);
         assert_eq!(sorted[2], vec![Some("10".into())]);
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use crate::sql::{parse_select, Statement};
+    use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+    use serialization::DATA_OFFSET;
+
+    #[test]
+    fn shuffle_hash_is_deterministic_fnv1a() {
+        assert_eq!(shuffle_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(shuffle_hash("user-1"), shuffle_hash("user-1"));
+        assert_ne!(shuffle_hash("user-1"), shuffle_hash("user-2"));
+    }
+
+    #[test]
+    fn entry_fields_compact_avoids_duplicate_key_col_and_extracts_json() {
+        let schemas = SchemaService::new();
+        schemas.put(Schema::new(
+            "person".into(),
+            vec![
+                FieldDescriptor::new("name".into(), STRING),
+                FieldDescriptor::new("age".into(), INT32),
+            ],
+        ));
+        // Real Person{name:"alice", age:35} Compact payload.
+        let compact_payload: Vec<u8> = (0.."eac7fcf34f8f1c720000000d0000002300000005616c69636504"
+            .len())
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"eac7fcf34f8f1c720000000d0000002300000005616c69636504"[i..i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut compact_val = vec![0u8; DATA_OFFSET];
+        compact_val.extend_from_slice(&compact_payload);
+        let key_data = crate::json::string_data("k-alice");
+
+        // When key_col is "name" (already in Compact schema), it must NOT be duplicated.
+        let f_no_dup = entry_fields(&key_data, &compact_val, &schemas, Some("name"), false);
+        assert_eq!(f_no_dup.iter().filter(|(k, _)| k == "name").count(), 1);
+        assert_eq!(
+            f_no_dup,
+            vec![
+                ("age".into(), FieldValue::I32(35)),
+                ("name".into(), FieldValue::Str("alice".into())),
+            ]
+        );
+
+        // When key_col is None ("__key") and key is Data, "__key" is prepended.
+        let f_with_key = entry_fields(&key_data, &compact_val, &schemas, None, false);
+        assert_eq!(
+            f_with_key,
+            vec![
+                ("__key".into(), FieldValue::Str("k-alice".into())),
+                ("age".into(), FieldValue::I32(35)),
+                ("name".into(), FieldValue::Str("alice".into())),
+            ]
+        );
+
+        // Raw non-Data key with is_json=false does not inject bogus ("__key", Null).
+        let f_raw_key = entry_fields(b"raw", &compact_val, &schemas, None, false);
+        assert_eq!(
+            f_raw_key,
+            vec![
+                ("age".into(), FieldValue::I32(35)),
+                ("name".into(), FieldValue::Str("alice".into())),
+            ]
+        );
+
+        // json-flat entry with explicit key_col.
+        let jval = crate::json::json_value_data(r#"{"tier":"gold","score":99}"#);
+        let jf = entry_fields(&key_data, &jval, &schemas, Some("uid"), true);
+        assert_eq!(jf[0], ("uid".into(), FieldValue::Str("k-alice".into())));
+        assert!(jf.contains(&("tier".into(), FieldValue::Str("gold".into()))));
+        assert!(jf.contains(&("score".into(), FieldValue::I64(99))));
+    }
+
+    #[test]
+    fn validate_join_select_rejects_unsupported_combinations() {
+        let valid =
+            parse_select("SELECT o.id FROM orders o INNER JOIN users u ON o.uid = u.id").unwrap();
+        assert!(validate_join_select(&valid).is_ok());
+
+        let stream_join =
+            parse_select("SELECT STREAM * FROM orders o JOIN users u ON o.uid = u.id").unwrap();
+        assert!(validate_join_select(&stream_join).is_err());
+
+        let agg_join =
+            parse_select("SELECT COUNT(*) FROM orders o JOIN users u ON o.uid = u.id").unwrap();
+        assert!(validate_join_select(&agg_join).is_err());
+
+        let win_join = parse_select(
+            "SELECT * FROM TUMBLE(orders, ts, 10) JOIN users ON orders.uid = users.id",
+        )
+        .unwrap();
+        assert!(validate_join_select(&win_join).is_err());
+    }
+
+    #[test]
+    fn join_bucket_roundtrip_and_adversarial_bounds() {
+        let left = vec![vec![
+            ("id".to_string(), FieldValue::I32(1)),
+            ("ok".to_string(), FieldValue::Bool(true)),
+            ("note".to_string(), FieldValue::Null),
+        ]];
+        let right = vec![
+            vec![
+                ("id".to_string(), FieldValue::I64(1)),
+                ("score".to_string(), FieldValue::F64(3.5)),
+                ("name".to_string(), FieldValue::Str("alice".into())),
+            ],
+            vec![],
+        ];
+        let bytes = encode_join_bucket(&left, &right);
+        let (dl, dr) = decode_join_bucket(&bytes).unwrap();
+        assert_eq!(dl, left);
+        assert_eq!(dr, right);
+
+        // Empty buckets roundtrip cleanly.
+        let empty = encode_join_bucket(&[], &[]);
+        assert_eq!(decode_join_bucket(&empty).unwrap(), (vec![], vec![]));
+
+        // Adversarial oversized row_count and field_count must return None.
+        assert!(decode_join_bucket(&u32::MAX.to_le_bytes()).is_none());
+        let mut huge_fields = Vec::new();
+        put_u32(&mut huge_fields, 1); // 1 left row
+        put_u32(&mut huge_fields, u32::MAX); // huge field_count
+        assert!(decode_join_bucket(&huge_fields).is_none());
+
+        // Trailing garbage bytes must fail exact consumption check.
+        let mut trailing = bytes.clone();
+        trailing.push(0x99);
+        assert!(decode_join_bucket(&trailing).is_none());
+
+        // Truncated buffer must return None.
+        assert!(decode_join_bucket(&bytes[..bytes.len() - 1]).is_none());
+
+        // Invalid FieldValue tag must return None.
+        let mut bad_tag = Vec::new();
+        put_u32(&mut bad_tag, 1); // 1 left row
+        put_u32(&mut bad_tag, 1); // 1 field
+        put_u32(&mut bad_tag, 1);
+        bad_tag.push(b'x');
+        bad_tag.push(99); // invalid fv tag
+        put_u32(&mut bad_tag, 0);
+        assert!(decode_join_bucket(&bad_tag).is_none());
+    }
+
+    #[test]
+    fn execute_join_bucket_aliases_collisions_duplicates_nulls_and_finalize() {
+        // Colliding columns (`id`, `name`) + duplicate join keys + NULL join keys + ORDER BY / DISTINCT / LIMIT
+        let sel = parse_select(
+            "SELECT DISTINCT o.id, u.id, o.name, u.name \
+             FROM orders AS o INNER JOIN users u ON u.id = o.uid \
+             WHERE o.amount >= 10 AND u.tier = 'gold' \
+             ORDER BY o.id DESC LIMIT 2",
+        )
+        .unwrap();
+
+        let left = vec![
+            vec![
+                ("id".into(), FieldValue::I64(101)),
+                ("uid".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("laptop".into())),
+                ("amount".into(), FieldValue::I64(50)),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(102)),
+                ("uid".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("mouse".into())),
+                ("amount".into(), FieldValue::I64(20)),
+            ],
+            // Duplicate row with same projected values to test DISTINCT
+            vec![
+                ("id".into(), FieldValue::I64(102)),
+                ("uid".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("mouse".into())),
+                ("amount".into(), FieldValue::I64(20)),
+            ],
+            // Filtered out by o.amount >= 10
+            vec![
+                ("id".into(), FieldValue::I64(103)),
+                ("uid".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("cable".into())),
+                ("amount".into(), FieldValue::I64(5)),
+            ],
+            // NULL join key -> must be dropped
+            vec![
+                ("id".into(), FieldValue::I64(104)),
+                ("uid".into(), FieldValue::Null),
+                ("name".into(), FieldValue::Str("orphan".into())),
+                ("amount".into(), FieldValue::I64(99)),
+            ],
+        ];
+        let right = vec![
+            vec![
+                ("id".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("Alice".into())),
+                ("tier".into(), FieldValue::Str("gold".into())),
+            ],
+            // Duplicate right key in gold tier
+            vec![
+                ("id".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("Alice-2".into())),
+                ("tier".into(), FieldValue::Str("gold".into())),
+            ],
+            // Filtered out by u.tier = 'gold'
+            vec![
+                ("id".into(), FieldValue::Str("u1".into())),
+                ("name".into(), FieldValue::Str("Bob".into())),
+                ("tier".into(), FieldValue::Str("silver".into())),
+            ],
+            // NULL right join key -> must be dropped
+            vec![
+                ("id".into(), FieldValue::Null),
+                ("name".into(), FieldValue::Str("NullUser".into())),
+                ("tier".into(), FieldValue::Str("gold".into())),
+            ],
+        ];
+
+        // Distribute across 3 simulated hash buckets
+        let mut lb = [Vec::new(), Vec::new(), Vec::new()];
+        let mut rb = [Vec::new(), Vec::new(), Vec::new()];
+        for r in &left {
+            if let Some(jk) = join_key_str(r, "uid") {
+                lb[(shuffle_hash(&jk) as usize) % 3].push(r.clone());
+            }
+        }
+        for r in &right {
+            if let Some(jk) = join_key_str(r, "id") {
+                rb[(shuffle_hash(&jk) as usize) % 3].push(r.clone());
+            }
+        }
+        let mut batches = Vec::new();
+        for b in 0..3 {
+            let wire = encode_join_bucket(&lb[b], &rb[b]);
+            let (dl, dr) = decode_join_bucket(&wire).unwrap();
+            batches.push(execute_join_bucket(&sel, &dl, &dr));
+        }
+
+        // Empty buckets must still preserve non-star column headers!
+        assert_eq!(batches[0].0, vec!["o.id", "u.id", "o.name", "u.name"]);
+
+        let (cols, rows) = finalize_join_batches(&sel, batches);
+        assert_eq!(cols, vec!["o.id", "u.id", "o.name", "u.name"]);
+        assert_eq!(rows.len(), 2); // LIMIT 2 after DISTINCT (102 Alice, 102 Alice-2)
+        assert_eq!(rows[0][0], Some("102".into()));
+        assert_eq!(rows[1][0], Some("102".into()));
+        assert_ne!(rows[0][3], rows[1][3]); // distinct Alice vs Alice-2
+    }
+
+    #[test]
+    fn select_star_join_normalizes_optional_fields_and_collision_qualifies() {
+        let sel =
+            parse_select("SELECT * FROM orders o INNER JOIN users u ON o.uid = u.id ORDER BY o.id")
+                .unwrap();
+
+        let left = [
+            vec![
+                ("id".into(), FieldValue::I64(1)),
+                ("uid".into(), FieldValue::Str("u1".into())),
+                ("amount".into(), FieldValue::I64(10)),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(2)),
+                ("uid".into(), FieldValue::Str("u2".into())),
+                ("amount".into(), FieldValue::I64(20)),
+                ("coupon".into(), FieldValue::Str("SAVE10".into())), // optional json-flat field
+            ],
+        ];
+        let right = [
+            vec![
+                ("id".into(), FieldValue::Str("u1".into())),
+                ("tier".into(), FieldValue::Str("gold".into())),
+            ],
+            vec![
+                ("id".into(), FieldValue::Str("u2".into())),
+                ("tier".into(), FieldValue::Str("silver".into())),
+                ("region".into(), FieldValue::Str("eu".into())), // optional json-flat field
+            ],
+        ];
+
+        // Put row 1 in bucket 0 and row 2 in bucket 1 to test cross-bucket schema union too.
+        let b0 = execute_join_bucket(&sel, &left[0..1], &right[0..1]);
+        let b1 = execute_join_bucket(&sel, &left[1..2], &right[1..2]);
+        let (cols, rows) = finalize_join_batches(&sel, vec![b0, b1]);
+
+        // Colliding `id` must be qualified as `o.id` and `u.id`; non-colliding fields stay bare.
+        assert!(cols.contains(&"o.id".to_string()));
+        assert!(cols.contains(&"u.id".to_string()));
+        assert!(cols.contains(&"coupon".to_string()));
+        assert!(cols.contains(&"region".to_string()));
+        assert!(!cols.contains(&"id".to_string()));
+
+        // Zero jagged rows: every row has exact length cols.len(), missing optional fields are None.
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.len(), cols.len());
+        }
+        let coupon_idx = cols.iter().position(|c| c == "coupon").unwrap();
+        let region_idx = cols.iter().position(|c| c == "region").unwrap();
+        assert_eq!(rows[0][coupon_idx], None);
+        assert_eq!(rows[0][region_idx], None);
+        assert_eq!(rows[1][coupon_idx], Some("SAVE10".into()));
+        assert_eq!(rows[1][region_idx], Some("eu".into()));
+
+        // Verify zero matches with non-star SELECT preserves columns.
+        if let Statement::Select(non_star) =
+            crate::sql::parse("SELECT o.id, u.tier FROM orders o JOIN users u ON o.uid = u.id")
+                .unwrap()
+        {
+            let empty_batch = execute_join_bucket(&non_star, &[], &[]);
+            assert_eq!(empty_batch.0, vec!["o.id", "u.tier"]);
+            assert!(empty_batch.1.is_empty());
+            let (fcols, frows) = finalize_join_batches(&non_star, vec![empty_batch]);
+            assert_eq!(fcols, vec!["o.id", "u.tier"]);
+            assert!(frows.is_empty());
+        }
+    }
+
+    #[test]
+    fn order_by_colliding_and_unprojected_columns_sort_right_table_and_preserve_distinct_limit() {
+        // Bug 1a: SELECT u.name ... ORDER BY o.name ASC must sort by o.name, NOT u.name!
+        let sel_colliding = parse_select(
+            "SELECT u.name FROM users u JOIN orders o ON u.id = o.uid ORDER BY o.name ASC",
+        )
+        .unwrap();
+        let left_1a = [
+            vec![
+                ("id".into(), FieldValue::I64(1)),
+                ("name".into(), FieldValue::Str("z-user".into())),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(2)),
+                ("name".into(), FieldValue::Str("a-user".into())),
+            ],
+        ];
+        let right_1a = [
+            vec![
+                ("uid".into(), FieldValue::I64(1)),
+                ("name".into(), FieldValue::Str("alpha-order".into())),
+            ],
+            vec![
+                ("uid".into(), FieldValue::I64(2)),
+                ("name".into(), FieldValue::Str("zeta-order".into())),
+            ],
+        ];
+        // Split across 2 buckets so order is non-trivial before finalize.
+        let b0 = execute_join_bucket(&sel_colliding, &left_1a[1..2], &right_1a[1..2]);
+        let b1 = execute_join_bucket(&sel_colliding, &left_1a[0..1], &right_1a[0..1]);
+        let (cols_1a, rows_1a) = finalize_join_batches(&sel_colliding, vec![b0, b1]);
+        assert_eq!(cols_1a, vec!["u.name"]);
+        // alpha-order -> z-user first, zeta-order -> a-user second!
+        assert_eq!(
+            rows_1a,
+            vec![vec![Some("z-user".into())], vec![Some("a-user".into())]]
+        );
+
+        // Bug 1b: unprojected ORDER BY o.id DESC + DISTINCT + LIMIT
+        let sel_unproj = parse_select(
+            "SELECT DISTINCT u.name FROM users u JOIN orders o ON u.id = o.uid ORDER BY o.id DESC LIMIT 2",
+        )
+        .unwrap();
+        let left_1b = [
+            vec![
+                ("id".into(), FieldValue::I64(1)),
+                ("name".into(), FieldValue::Str("alice".into())),
+            ],
+            // Duplicate u.name ("alice") with a different user id so DISTINCT collapses it
+            vec![
+                ("id".into(), FieldValue::I64(2)),
+                ("name".into(), FieldValue::Str("alice".into())),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(3)),
+                ("name".into(), FieldValue::Str("bob".into())),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(4)),
+                ("name".into(), FieldValue::Str("carol".into())),
+            ],
+        ];
+        let right_1b = [
+            vec![
+                ("id".into(), FieldValue::I64(10)),
+                ("uid".into(), FieldValue::I64(1)),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(50)),
+                ("uid".into(), FieldValue::I64(2)),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(30)),
+                ("uid".into(), FieldValue::I64(3)),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(40)),
+                ("uid".into(), FieldValue::I64(4)),
+            ],
+        ];
+        let jb0 = execute_join_bucket(&sel_unproj, &left_1b[0..2], &right_1b[0..2]);
+        let jb1 = execute_join_bucket(&sel_unproj, &left_1b[2..4], &right_1b[2..4]);
+        let (cols_1b, rows_1b) = finalize_join_batches(&sel_unproj, vec![jb0, jb1]);
+        assert_eq!(cols_1b, vec!["u.name"]);
+        // Sorted o.id DESC first: alice (50), carol (40), bob (30), alice (10) -> DISTINCT -> alice, carol, bob -> LIMIT 2 -> alice, carol
+        assert_eq!(
+            rows_1b,
+            vec![vec![Some("alice".into())], vec![Some("carol".into())]]
+        );
+    }
+
+    #[test]
+    fn select_star_cross_bucket_partial_collision_unifies_columns_and_sorts_non_colliding() {
+        // Bucket 0: only `users` has `name` (`orders` omits optional `name`).
+        // Bucket 1: BOTH `users` and `orders` have `name`, plus `orders` has `tier`.
+        // ORDER BY uses non-colliding `o.tier` to verify ORDER BY resolves before stripping prefixes.
+        let sel = parse_select(
+            "SELECT * FROM users u JOIN orders o ON u.id = o.uid ORDER BY o.tier DESC",
+        )
+        .unwrap();
+
+        let b0_left = vec![vec![
+            ("id".into(), FieldValue::I64(1)),
+            ("name".into(), FieldValue::Str("alice".into())),
+        ]];
+        let b0_right = vec![vec![
+            ("uid".into(), FieldValue::I64(1)),
+            ("tier".into(), FieldValue::I64(10)),
+        ]];
+
+        let b1_left = vec![vec![
+            ("id".into(), FieldValue::I64(2)),
+            ("name".into(), FieldValue::Str("bob".into())),
+        ]];
+        let b1_right = vec![vec![
+            ("uid".into(), FieldValue::I64(2)),
+            ("name".into(), FieldValue::Str("book".into())),
+            ("tier".into(), FieldValue::I64(50)),
+        ]];
+
+        let batch0 = execute_join_bucket(&sel, &b0_left, &b0_right);
+        let batch1 = execute_join_bucket(&sel, &b1_left, &b1_right);
+        let (cols, rows) = finalize_join_batches(&sel, vec![batch0, batch1]);
+
+        // `name` collided in bucket 1 -> MUST be `u.name` and `o.name` across ALL rows (never split!).
+        // Non-colliding fields (`id`, `uid`, `tier`) MUST be bare after finalization.
+        assert_eq!(cols, vec!["id", "u.name", "uid", "tier", "o.name"]);
+        assert_eq!(
+            rows,
+            vec![
+                // Ordered by o.tier DESC -> tier=50 (bob/book) first, tier=10 (alice/None) second!
+                vec![
+                    Some("2".into()),
+                    Some("bob".into()),
+                    Some("2".into()),
+                    Some("50".into()),
+                    Some("book".into()),
+                ],
+                vec![
+                    Some("1".into()),
+                    Some("alice".into()),
+                    Some("1".into()),
+                    Some("10".into()),
+                    None,
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn unaliased_self_join_preserves_on_column_order() {
+        let sel = parse_select("SELECT * FROM emp JOIN emp ON emp.mgr = emp.id").unwrap();
+        let j = sel.join.as_ref().unwrap();
+        assert_eq!(j.left_col, "mgr");
+        assert_eq!(j.right_col, "id");
+
+        let emp = [
+            vec![
+                ("id".into(), FieldValue::I64(1)),
+                ("name".into(), FieldValue::Str("ceo".into())),
+                ("mgr".into(), FieldValue::Null),
+            ],
+            vec![
+                ("id".into(), FieldValue::I64(2)),
+                ("name".into(), FieldValue::Str("dev".into())),
+                ("mgr".into(), FieldValue::I64(1)),
+            ],
+        ];
+        let b0 = execute_join_bucket(&sel, &emp[0..1], &emp[0..1]);
+        let b1 = execute_join_bucket(&sel, &emp[1..2], &emp[0..1]);
+        let (cols, rows) = finalize_join_batches(&sel, vec![b0, b1]);
+        assert_eq!(
+            cols,
+            vec!["emp.id", "emp.name", "emp.mgr", "emp.id", "emp.name", "emp.mgr"]
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                Some("2".into()),
+                Some("dev".into()),
+                Some("1".into()),
+                Some("1".into()),
+                Some("ceo".into()),
+                None,
+            ]]
+        );
     }
 }

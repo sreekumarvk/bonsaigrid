@@ -36,6 +36,7 @@ enum MTls {
     /// re-encrypt that raw record.
     Handshaking(Box<Handshake>),
     Ktls,
+    Userspace(Box<Handshake>),
 }
 
 /// Shared peer-address table (member index → member-port address). Updated by the
@@ -123,11 +124,27 @@ impl MConn {
     }
 
     /// Queue application bytes, honoring TLS state: sent directly when plaintext
-    /// or kTLS-active, held in `app_out` while the handshake is in flight.
-    fn queue_app(&mut self, bytes: &[u8]) {
+    /// or kTLS-active, encrypted via `hs.encrypt` under userspace TLS, or held
+    /// in `app_out` while the handshake/connect is in flight. Returns `false` if
+    /// userspace encryption failed (connection marked `closing`).
+    fn queue_app(&mut self, bytes: &[u8]) -> bool {
         match self.tls {
-            MTls::Plain | MTls::Ktls => self.out.extend_from_slice(bytes),
-            _ => self.app_out.extend_from_slice(bytes),
+            MTls::Plain | MTls::Ktls => {
+                self.out.extend_from_slice(bytes);
+                true
+            }
+            MTls::Userspace(ref mut hs) => {
+                if hs.encrypt(bytes, &mut self.out).is_err() {
+                    self.closing = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            MTls::Detect | MTls::Handshaking(_) => {
+                self.app_out.extend_from_slice(bytes);
+                true
+            }
         }
     }
 }
@@ -373,12 +390,24 @@ impl Transport {
                     let hello = encode(&Msg::Hello {
                         index: cur_idx as u32,
                     });
-                    for &slot in outbound.values() {
-                        if let Some(c) = conns.get_mut(slot).and_then(|c| c.as_mut()) {
+                    let out_slots: Vec<usize> = outbound.values().copied().collect();
+                    for slot in out_slots {
+                        let queued = if let Some(c) = conns.get_mut(slot).and_then(|c| c.as_mut()) {
                             if !c.closing {
-                                c.queue_app(&hello);
-                                arm_send(&mut conns, slot, &mut pending);
+                                Some(c.queue_app(&hello))
+                            } else {
+                                None
                             }
+                        } else {
+                            None
+                        };
+                        match queued {
+                            Some(true) => arm_send(&mut conns, slot, &mut pending),
+                            Some(false) => {
+                                start_close(&mut conns, slot, &mut pending);
+                                maybe_reap(&mut conns, &mut free, &mut outbound, slot);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -603,9 +632,10 @@ fn on_send(
 }
 
 /// If the handshake is complete and its final plaintext flight has fully
-/// drained, extract the keys, install kTLS, flip to `Ktls`, and release the
-/// application bytes buffered during the handshake (now kernel-encrypted).
-/// Returns `false` if kTLS installation failed.
+/// drained, attempt non-destructive kTLS handoff via `try_into_ktls`.
+/// - `Ok(None)` => kTLS active (`MTls::Ktls`), release `app_out` to `c.out`.
+/// - `Ok(Some(hs))` => userspace TLS fallback (`MTls::Userspace`), encrypt `app_out` into `c.out`.
+/// - `Err(_)` / encrypt failure => mark `c.closing = true` and return `false`.
 fn maybe_install_ktls(c: &mut MConn) -> bool {
     if !c.hs_done {
         return true;
@@ -614,12 +644,22 @@ fn maybe_install_ktls(c: &mut MConn) -> bool {
         return true; // final handshake flight still in flight
     }
     if let MTls::Handshaking(hs) = std::mem::replace(&mut c.tls, MTls::Plain) {
-        match hs.into_pending().and_then(|p| p.install(c.fd)) {
-            Ok(()) => {
+        match hs.try_into_ktls(c.fd) {
+            Ok(None) => {
                 c.tls = MTls::Ktls;
                 let app = std::mem::take(&mut c.app_out);
                 c.out.extend_from_slice(&app);
                 true
+            }
+            Ok(Some(mut hs)) => {
+                let app = std::mem::take(&mut c.app_out);
+                if hs.encrypt(&app, &mut c.out).is_err() {
+                    c.closing = true;
+                    false
+                } else {
+                    c.tls = MTls::Userspace(Box::new(hs));
+                    true
+                }
             }
             Err(_) => {
                 c.closing = true;
@@ -716,7 +756,7 @@ fn mtls_ingest(
                     return true;
                 }
             }
-            MTls::Handshaking(_) => {}
+            MTls::Handshaking(_) | MTls::Userspace(_) => {}
         }
     }
     if start_hs {
@@ -731,9 +771,9 @@ fn mtls_ingest(
     mtls_pump(conns, slot, n, pending)
 }
 
-/// Drive the in-progress handshake with a recv; install kTLS at a record
-/// boundary (flushing app bytes queued during the handshake). Returns `true` if
-/// application plaintext was produced.
+/// Drive the in-progress handshake (or userspace TLS data path) with a recv.
+/// Installs kTLS or transitions to userspace TLS at a record boundary. Returns
+/// `true` if application plaintext was produced.
 fn mtls_pump(
     conns: &mut [Option<MConn>],
     slot: usize,
@@ -741,10 +781,12 @@ fn mtls_pump(
     pending: &mut VecDeque<squeue::Entry>,
 ) -> bool {
     let mut close_now = false;
+    let mut peer_closed = false;
     {
         let c = conns[slot].as_mut().unwrap();
-        let mut hs = match std::mem::replace(&mut c.tls, MTls::Plain) {
-            MTls::Handshaking(hs) => hs,
+        let (mut hs, in_userspace) = match std::mem::replace(&mut c.tls, MTls::Plain) {
+            MTls::Handshaking(hs) => (hs, false),
+            MTls::Userspace(hs) => (hs, true),
             other => {
                 c.tls = other;
                 return true;
@@ -762,13 +804,18 @@ fn mtls_pump(
                     if !plain.is_empty() {
                         c.acc.extend_from_slice(&plain);
                     }
-                    // Keep the rustls state either way; on completion set `hs_done`
-                    // and install kTLS once the final flight has drained (below /
-                    // in on_send).
-                    c.hs_done = c.hs_done || ready;
-                    c.tls = MTls::Handshaking(hs);
-                    if !maybe_install_ktls(c) {
-                        close_now = true;
+                    peer_closed = hs.peer_closed();
+                    if in_userspace {
+                        c.tls = MTls::Userspace(hs);
+                    } else {
+                        // Keep the rustls state either way; on completion set `hs_done`
+                        // and attempt kTLS / userspace fallback once the final flight
+                        // has drained (below / in on_send).
+                        c.hs_done = c.hs_done || ready;
+                        c.tls = MTls::Handshaking(hs);
+                        if !maybe_install_ktls(c) {
+                            close_now = true;
+                        }
                     }
                 }
             }
@@ -780,9 +827,19 @@ fn mtls_pump(
         return false;
     }
     arm_send(conns, slot, pending);
-    conns[slot]
+    let has_acc = conns[slot]
         .as_ref()
-        .is_some_and(|c| !c.closing && !c.acc.is_empty())
+        .is_some_and(|c| !c.closing && !c.acc.is_empty());
+    if peer_closed
+        && !has_acc
+        && conns[slot]
+            .as_ref()
+            .is_some_and(|c| c.out.is_empty() && c.sendbuf.is_empty() && c.inflight_send == 0)
+    {
+        start_close(conns, slot, pending);
+        return false;
+    }
+    has_acc
 }
 
 struct MeshCtx<'a> {
@@ -804,8 +861,12 @@ fn deliver(outbox: &mut Vec<(usize, Msg)>, mut ctx: MeshCtx<'_>) {
         };
         let bytes = encode(&msg);
         // Held behind the handshake/connect if still negotiating; else sent now.
-        ctx.conns[slot].as_mut().unwrap().queue_app(&bytes);
-        arm_send(ctx.conns, slot, ctx.pending);
+        if ctx.conns[slot].as_mut().unwrap().queue_app(&bytes) {
+            arm_send(ctx.conns, slot, ctx.pending);
+        } else {
+            start_close(ctx.conns, slot, ctx.pending);
+            maybe_reap(ctx.conns, ctx.free, ctx.outbound, slot);
+        }
     }
 }
 
@@ -918,11 +979,17 @@ fn ensure_outbound(dest: usize, ctx: &mut MeshCtx<'_>) -> Option<usize> {
             maybe_reap(ctx.conns, ctx.free, ctx.outbound, slot);
             return None;
         }
-        // Identify ourselves; held until connect completes and kTLS is active.
+        // Identify ourselves; held until connect completes and kTLS/userspace TLS is active.
         let hello = encode(&Msg::Hello {
             index: ctx.self_index as u32,
         });
-        c.queue_app(&hello);
+        if !c.queue_app(&hello) {
+            c.inflight_connect = 0;
+            c.connect_addr = None;
+            c.connect_deadline = None;
+            maybe_reap(ctx.conns, ctx.free, ctx.outbound, slot);
+            return None;
+        }
     }
     ctx.outbound.insert(dest, slot);
     ctx.pending.push_back(
@@ -1091,5 +1158,85 @@ mod tests {
         );
         stop.store(true, SeqCst);
         jh.join().unwrap();
+    }
+
+    #[test]
+    fn forced_userspace_tls_exchanges_messages_between_members() {
+        struct PingPongHandler {
+            is_sender: bool,
+            sent: bool,
+            got_ack: Arc<AtomicBool>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Handler for PingPongHandler {
+            fn on_msg(&mut self, src: usize, msg: Msg, outbox: &mut Vec<(usize, Msg)>) {
+                match (self.is_sender, msg) {
+                    (false, Msg::Ack { op_id: 77 }) => {
+                        outbox.push((src, Msg::Ack { op_id: 88 }));
+                    }
+                    (true, Msg::Ack { op_id: 88 }) => {
+                        self.got_ack.store(true, SeqCst);
+                        self.stop.store(true, SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            fn on_tick(&mut self, outbox: &mut Vec<(usize, Msg)>) -> bool {
+                if self.is_sender && !self.sent {
+                    self.sent = true;
+                    outbox.push((1, Msg::Ack { op_id: 77 }));
+                }
+                !self.stop.load(SeqCst)
+            }
+        }
+
+        let ports = [17837, 17838];
+        let tls = test_member_tls(TlsMode::Required).with_force_userspace(true);
+        let stop0 = Arc::new(AtomicBool::new(false));
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let got_ack = Arc::new(AtomicBool::new(false));
+
+        let tls1 = tls.clone();
+        let stop1_c = stop1.clone();
+        let got_ack_c = got_ack.clone();
+        let jh1 = std::thread::spawn(move || {
+            let t = Transport::bind(1, &ports).unwrap().with_tls(Some(tls1));
+            t.run(PingPongHandler {
+                is_sender: false,
+                sent: false,
+                got_ack: got_ack_c,
+                stop: stop1_c,
+            })
+            .unwrap();
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+
+        let stop0_c = stop0.clone();
+        let got_ack_c = got_ack.clone();
+        let jh0 = std::thread::spawn(move || {
+            let t = Transport::bind(0, &ports).unwrap().with_tls(Some(tls));
+            t.run(PingPongHandler {
+                is_sender: true,
+                sent: false,
+                got_ack: got_ack_c,
+                stop: stop0_c,
+            })
+            .unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got_ack.load(SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ok = got_ack.load(SeqCst);
+        stop0.store(true, SeqCst);
+        stop1.store(true, SeqCst);
+        jh0.join().unwrap();
+        jh1.join().unwrap();
+        assert!(
+            ok,
+            "members must exchange messages over forced userspace mTLS"
+        );
     }
 }

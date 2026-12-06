@@ -813,3 +813,363 @@ fn rapid_connect_disconnect_and_async_cancel_under_load() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[test]
+fn userspace_tls_fallback_serves_map_put_get_when_forced() {
+    use protocol::fixed::write_i64_le;
+    use protocol::frame::read_message;
+    use protocol::message::{correlation_id, msg_type};
+    use security::Principal;
+    use server::events::EventBroker;
+    use server::executor::ExecutorService;
+    use server::handlers::{dispatch_bytes, Cfg, DispatchCtx};
+    use server::membership::{Cluster, MemberInfo};
+    use server::txn::TransactionService;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let key_pem = ck.key_pair.serialize_pem();
+    let server_cfg = tls::server_config(
+        tls::load_certs(cert_pem.as_bytes()).unwrap(),
+        tls::load_private_key(key_pem.as_bytes()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let acceptor =
+        tls::TlsAcceptor::new(tls::TlsMode::Required, server_cfg).with_force_userspace(true);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        let store = Arc::new(store::Store::new());
+        let cfg = Cfg::single();
+        let broker = EventBroker::new((1, 1));
+        let schemas = serialization::schema::SchemaService::new();
+        let cluster = Cluster::new(
+            vec![MemberInfo::new((1, 1), "127.0.0.1".into(), 5701, 7701, 0)],
+            0,
+            1,
+        );
+        let executor = ExecutorService::new();
+        let txn_service = TransactionService::new();
+        let jet_service = jet::executor::JetService::new();
+        let principals: Rc<RefCell<HashMap<u64, Arc<Principal>>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let principals_close = principals.clone();
+        let default_principal = Arc::new(Principal::anonymous_full());
+
+        let _ = server::reactor::run(
+            vec![listener],
+            move |msg, conn_id, peer_cert, out| {
+                let mut map = principals.borrow_mut();
+                let principal = map
+                    .entry(conn_id)
+                    .or_insert_with(|| default_principal.clone());
+                let ctx = DispatchCtx {
+                    store: &store,
+                    cfg: &cfg,
+                    broker: &broker,
+                    schemas: &schemas,
+                    cluster: &cluster,
+                    replicator: None,
+                    executor: &executor,
+                    txn_service: &txn_service,
+                    jet_service: &jet_service,
+                };
+                dispatch_bytes(msg, conn_id, &ctx, principal, peer_cert, out);
+            },
+            |_path| (404, "text/plain", "no".to_string()),
+            |_cmd, _out| false,
+            |_cmd, _out| false,
+            |_conn_id, _out| {},
+            move |conn_id| {
+                principals_close.borrow_mut().remove(&conn_id);
+            },
+            || {},
+            Some(acceptor),
+        );
+    });
+
+    // 1) TLS 1.3 client handshake -> MapPut -> MapGet over forced userspace TLS fallback.
+    let mut roots = rustls::RootCertStore::empty();
+    for c in tls::load_certs(cert_pem.as_bytes()).unwrap() {
+        roots.add(c).unwrap();
+    }
+    let client_cfg = tls::client_config(roots, None).unwrap();
+
+    let mut sock = TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut conn = ClientConnection::new(client_cfg, name).unwrap();
+    client_handshake(&mut conn, &mut sock);
+
+    let read_tls_msg = |conn: &mut ClientConnection, sock: &mut TcpStream, rx_buf: &mut Vec<u8>| loop {
+        if let Some(len) = protocol::frame::message_len(rx_buf) {
+            let (frames, consumed) = read_message(&rx_buf[..len]).unwrap();
+            rx_buf.drain(..consumed);
+            return frames;
+        }
+        if conn.read_tls(sock).unwrap() == 0 {
+            panic!("TLS stream closed before complete reply arrived");
+        }
+        conn.process_new_packets().unwrap();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match conn.reader().read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    };
+
+    // Build MapPut (65792): corr=11, name="users", key=b"k1", value=b"alice".
+    let mut put_hdr = vec![0u8; 32];
+    write_i32_le(&mut put_hdr, 0, 65792);
+    write_i64_le(&mut put_hdr, 4, 11);
+    let put_req = write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: put_hdr,
+        },
+        string_frame("users"),
+        data_frame(b"k1"),
+        data_frame(b"alice"),
+    ]);
+
+    conn.writer().write_all(b"CP2").unwrap();
+    conn.writer().write_all(&put_req).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    sock.flush().unwrap();
+
+    let mut rx_buf = Vec::new();
+    let put_resp = read_tls_msg(&mut conn, &mut sock, &mut rx_buf);
+    assert_eq!(msg_type(&put_resp), 65793);
+    assert_eq!(correlation_id(&put_resp), 11);
+    assert!(put_resp[1].is_null(), "initial MapPut has no old value");
+
+    // Build MapGet (66048): corr=12, name="users", key=b"k1".
+    let mut get_hdr = vec![0u8; 24];
+    write_i32_le(&mut get_hdr, 0, 66048);
+    write_i64_le(&mut get_hdr, 4, 12);
+    let get_req = write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: get_hdr,
+        },
+        string_frame("users"),
+        data_frame(b"k1"),
+    ]);
+
+    conn.writer().write_all(&get_req).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    sock.flush().unwrap();
+
+    let get_resp = read_tls_msg(&mut conn, &mut sock, &mut rx_buf);
+    assert_eq!(msg_type(&get_resp), 66049);
+    assert_eq!(correlation_id(&get_resp), 12);
+    assert_eq!(get_resp[1].content, b"alice");
+
+    // 2) Plaintext client against TlsMode::Required + forced userspace TLS must fail closed.
+    let mut plain_sock = TcpStream::connect(addr).unwrap();
+    plain_sock
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = plain_sock.write_all(b"CP2");
+    let _ = plain_sock.write_all(&get_req);
+    let _ = plain_sock.flush();
+
+    let mut plain_got = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match plain_sock.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => plain_got.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert!(
+        !plain_got.windows(b"alice".len()).any(|w| w == b"alice"),
+        "Required mode on forced userspace TLS must reject plaintext fail-closed"
+    );
+}
+
+#[test]
+fn userspace_tls_fallback_serves_large_map_put_get_when_forced() {
+    use protocol::fixed::write_i64_le;
+    use protocol::frame::read_message;
+    use protocol::message::{correlation_id, msg_type};
+    use security::Principal;
+    use server::events::EventBroker;
+    use server::executor::ExecutorService;
+    use server::handlers::{dispatch_bytes, Cfg, DispatchCtx};
+    use server::membership::{Cluster, MemberInfo};
+    use server::txn::TransactionService;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    let key_pem = ck.key_pair.serialize_pem();
+    let server_cfg = tls::server_config(
+        tls::load_certs(cert_pem.as_bytes()).unwrap(),
+        tls::load_private_key(key_pem.as_bytes()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let acceptor =
+        tls::TlsAcceptor::new(tls::TlsMode::Required, server_cfg).with_force_userspace(true);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        let store = Arc::new(store::Store::new());
+        let cfg = Cfg::single();
+        let broker = EventBroker::new((1, 1));
+        let schemas = serialization::schema::SchemaService::new();
+        let cluster = Cluster::new(
+            vec![MemberInfo::new((1, 1), "127.0.0.1".into(), 5701, 7701, 0)],
+            0,
+            1,
+        );
+        let executor = ExecutorService::new();
+        let txn_service = TransactionService::new();
+        let jet_service = jet::executor::JetService::new();
+        let principals: Rc<RefCell<HashMap<u64, Arc<Principal>>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let principals_close = principals.clone();
+        let default_principal = Arc::new(Principal::anonymous_full());
+
+        let _ = server::reactor::run(
+            vec![listener],
+            move |msg, conn_id, peer_cert, out| {
+                let mut map = principals.borrow_mut();
+                let principal = map
+                    .entry(conn_id)
+                    .or_insert_with(|| default_principal.clone());
+                let ctx = DispatchCtx {
+                    store: &store,
+                    cfg: &cfg,
+                    broker: &broker,
+                    schemas: &schemas,
+                    cluster: &cluster,
+                    replicator: None,
+                    executor: &executor,
+                    txn_service: &txn_service,
+                    jet_service: &jet_service,
+                };
+                dispatch_bytes(msg, conn_id, &ctx, principal, peer_cert, out);
+            },
+            |_path| (404, "text/plain", "no".to_string()),
+            |_cmd, _out| false,
+            |_cmd, _out| false,
+            |_conn_id, _out| {},
+            move |conn_id| {
+                principals_close.borrow_mut().remove(&conn_id);
+            },
+            || {},
+            Some(acceptor),
+        );
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    for c in tls::load_certs(cert_pem.as_bytes()).unwrap() {
+        roots.add(c).unwrap();
+    }
+    let client_cfg = tls::client_config(roots, None).unwrap();
+
+    let mut sock = TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut conn = ClientConnection::new(client_cfg, name).unwrap();
+    client_handshake(&mut conn, &mut sock);
+
+    let read_tls_msg = |conn: &mut ClientConnection, sock: &mut TcpStream, rx_buf: &mut Vec<u8>| loop {
+        if let Some(len) = protocol::frame::message_len(rx_buf) {
+            let (frames, consumed) = read_message(&rx_buf[..len]).unwrap();
+            rx_buf.drain(..consumed);
+            return frames;
+        }
+        if conn.read_tls(sock).unwrap() == 0 {
+            panic!("TLS stream closed before complete reply arrived");
+        }
+        conn.process_new_packets().unwrap();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match conn.reader().read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    };
+
+    // 20 KiB value exercises multi-record (> 4,096 B / > 16 KiB) userspace TLS
+    // decryption on MapPut and multi-record encryption on MapGet response.
+    let large_val: Vec<u8> = (0..(20 * 1024))
+        .map(|i| ((i * 17 + 3) & 0xff) as u8)
+        .collect();
+
+    let mut put_hdr = vec![0u8; 32];
+    write_i32_le(&mut put_hdr, 0, 65792);
+    write_i64_le(&mut put_hdr, 4, 21);
+    let put_req = write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: put_hdr,
+        },
+        string_frame("users"),
+        data_frame(b"large-k"),
+        data_frame(&large_val),
+    ]);
+
+    conn.writer().write_all(b"CP2").unwrap();
+    conn.writer().write_all(&put_req).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    sock.flush().unwrap();
+
+    let mut rx_buf = Vec::new();
+    let put_resp = read_tls_msg(&mut conn, &mut sock, &mut rx_buf);
+    assert_eq!(msg_type(&put_resp), 65793);
+    assert_eq!(correlation_id(&put_resp), 21);
+    assert!(put_resp[1].is_null());
+
+    let mut get_hdr = vec![0u8; 24];
+    write_i32_le(&mut get_hdr, 0, 66048);
+    write_i64_le(&mut get_hdr, 4, 22);
+    let get_req = write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: get_hdr,
+        },
+        string_frame("users"),
+        data_frame(b"large-k"),
+    ]);
+
+    conn.writer().write_all(&get_req).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    sock.flush().unwrap();
+
+    let get_resp = read_tls_msg(&mut conn, &mut sock, &mut rx_buf);
+    assert_eq!(msg_type(&get_resp), 66049);
+    assert_eq!(correlation_id(&get_resp), 22);
+    assert_eq!(
+        get_resp[1].content, large_val,
+        "20 KiB MapGet payload must round-trip cleanly over forced userspace TLS"
+    );
+}

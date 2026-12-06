@@ -16,8 +16,9 @@ use rustls::{
     ClientConfig, ConnectionTrafficSecrets, ExtractedSecrets, RootCertStore, ServerConfig,
 };
 use std::io;
-use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Arc, OnceLock};
 
 /// Maximum permitted TLS record size on the wire during userspace handshake
 /// (16 KiB plaintext + 2 KiB cipher/header overhead).
@@ -172,14 +173,17 @@ enum Side {
 }
 
 /// Drives a TLS handshake (either side) over an external byte transport (an
-/// io_uring loop), then hands off to kTLS. rustls is fed **one complete TLS
-/// record at a time** so the transition to kTLS happens only at a clean record
-/// boundary — no application record is left half-consumed in userspace where the
-/// kernel couldn't see it.
+/// io_uring loop), then hands off to kTLS (or stays in userspace TLS mode when
+/// kTLS is unavailable or `force_userspace` is set). rustls is fed **one
+/// complete TLS record at a time** so the transition to kTLS happens only at a
+/// clean record boundary — no application record is left half-consumed in
+/// userspace where the kernel couldn't see it.
 pub struct Handshake {
     side: Side,
     /// Incoming TLS bytes not yet framed into a complete record.
     buf: Vec<u8>,
+    force_userspace: bool,
+    peer_closed: bool,
 }
 
 impl Handshake {
@@ -188,6 +192,8 @@ impl Handshake {
         Ok(Handshake {
             side: Side::Server(rustls::ServerConnection::new(config).map_err(to_io)?),
             buf: Vec::new(),
+            force_userspace: false,
+            peer_closed: false,
         })
     }
 
@@ -199,7 +205,25 @@ impl Handshake {
         Ok(Handshake {
             side: Side::Client(rustls::ClientConnection::new(config, name).map_err(to_io)?),
             buf: Vec::new(),
+            force_userspace: false,
+            peer_closed: false,
         })
+    }
+
+    /// Force userspace TLS data-path framing even if the kernel supports kTLS.
+    pub fn with_force_userspace(mut self, force: bool) -> Self {
+        self.force_userspace = force;
+        self
+    }
+
+    /// Whether the peer has sent a TLS `close_notify` alert.
+    pub fn peer_closed(&self) -> bool {
+        self.peer_closed
+    }
+
+    /// Whether unread/incomplete TLS bytes remain buffered inside this handshake.
+    pub fn has_buffered_tls(&self) -> bool {
+        !self.buf.is_empty()
     }
 
     /// The peer's leaf certificate (DER), available once the handshake has
@@ -217,7 +241,8 @@ impl Handshake {
     /// appended to `send`; any decrypted application plaintext is appended to
     /// `plain`. Returns `true` once the handshake is complete AND all buffered
     /// TLS data has been consumed at a record boundary — the safe point to
-    /// install kTLS via [`into_ktls`](Self::into_ktls).
+    /// install kTLS via [`try_into_ktls`](Self::try_into_ktls) or
+    /// [`into_ktls`](Self::into_ktls).
     pub fn pump(
         &mut self,
         incoming: &[u8],
@@ -225,9 +250,58 @@ impl Handshake {
         plain: &mut Vec<u8>,
     ) -> io::Result<bool> {
         match &mut self.side {
-            Side::Server(c) => pump_conn(c, &mut self.buf, incoming, send, plain),
-            Side::Client(c) => pump_conn(c, &mut self.buf, incoming, send, plain),
+            Side::Server(c) => pump_conn(
+                c,
+                &mut self.buf,
+                &mut self.peer_closed,
+                incoming,
+                send,
+                plain,
+            ),
+            Side::Client(c) => pump_conn(
+                c,
+                &mut self.buf,
+                &mut self.peer_closed,
+                incoming,
+                send,
+                plain,
+            ),
         }
+    }
+
+    /// Encrypt application `plaintext` into TLS records appended to `out`.
+    pub fn encrypt(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        match &mut self.side {
+            Side::Server(c) => encrypt_conn(c, plaintext, out),
+            Side::Client(c) => encrypt_conn(c, plaintext, out),
+        }
+    }
+
+    /// Non-destructive kTLS handoff:
+    /// - Returns `Ok(Some(self))` without touching `fd` when `force_userspace`
+    ///   is set or `ktls_supported()` is false, or when attaching the `"tls"` ULP
+    ///   fails with [`is_ktls_unavailable`].
+    /// - Returns `Ok(None)` when kTLS is installed on `fd`.
+    /// - Returns `Err(e)` on fatal socket or secret-extraction errors so callers
+    ///   fail closed.
+    pub fn try_into_ktls(self, fd: RawFd) -> io::Result<Option<Self>> {
+        if self.force_userspace || !ktls_supported() {
+            return Ok(Some(self));
+        }
+        if let Err(e) = attach_tls_ulp(fd) {
+            if is_ktls_unavailable(&e) {
+                return Ok(Some(self));
+            }
+            return Err(e);
+        }
+        let secrets = match self.side {
+            Side::Server(c) => c.dangerous_extract_secrets(),
+            Side::Client(c) => c.dangerous_extract_secrets(),
+        }
+        .map_err(to_io)?;
+        set_direction(fd, TLS_TX, secrets.tx.0, &secrets.tx.1)?;
+        set_direction(fd, TLS_RX, secrets.rx.0, &secrets.rx.1)?;
+        Ok(None)
     }
 
     /// Extract the negotiated session keys and install kTLS on `fd` immediately.
@@ -265,10 +339,11 @@ impl PendingKtls {
     }
 }
 
-/// Shared handshake pump over either connection side.
+/// Shared handshake/data-path pump over either connection side.
 fn pump_conn<S: rustls::SideData>(
     conn: &mut rustls::ConnectionCommon<S>,
     buf: &mut Vec<u8>,
+    peer_closed: &mut bool,
     incoming: &[u8],
     send: &mut Vec<u8>,
     plain: &mut Vec<u8>,
@@ -284,9 +359,30 @@ fn pump_conn<S: rustls::SideData>(
 
     while let Some(rec_len) = complete_record_len(buf)? {
         let mut rec: &[u8] = &buf[..rec_len];
-        conn.read_tls(&mut rec)?;
+        while !rec.is_empty() {
+            let before = rec.len();
+            conn.read_tls(&mut rec)?;
+            if rec.len() == before {
+                let state = conn.process_new_packets().map_err(to_io)?;
+                *peer_closed |= state.peer_has_closed();
+                let n = state.plaintext_bytes_to_read();
+                if n > 0 {
+                    let start = plain.len();
+                    plain.resize(start + n, 0);
+                    conn.reader().read_exact(&mut plain[start..])?;
+                }
+                conn.read_tls(&mut rec)?;
+                if rec.len() == before {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "rustls read_tls made no progress on complete TLS record",
+                    ));
+                }
+            }
+        }
         buf.drain(0..rec_len);
         let state = conn.process_new_packets().map_err(to_io)?;
+        *peer_closed |= state.peer_has_closed();
         let n = state.plaintext_bytes_to_read();
         if n > 0 {
             let start = plain.len();
@@ -302,24 +398,61 @@ fn pump_conn<S: rustls::SideData>(
     Ok(!conn.is_handshaking() && buf.is_empty())
 }
 
+fn encrypt_conn<S: rustls::SideData>(
+    conn: &mut rustls::ConnectionCommon<S>,
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    use std::io::Write;
+    let mut off = 0;
+    while off < plaintext.len() {
+        let n = conn.writer().write(&plaintext[off..])?;
+        while conn.wants_write() {
+            conn.write_tls(out)?;
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "rustls writer accepted 0 bytes after flush",
+            ));
+        }
+        off += n;
+    }
+    while conn.wants_write() {
+        conn.write_tls(out)?;
+    }
+    Ok(())
+}
+
 /// Reactor-facing bundle: the node's TLS mode plus the server config to run
 /// handshakes with. Cheap to clone (the config is shared).
 #[derive(Clone)]
 pub struct TlsAcceptor {
     mode: TlsMode,
     config: Arc<ServerConfig>,
+    force_userspace: bool,
 }
 
 impl TlsAcceptor {
     pub fn new(mode: TlsMode, config: Arc<ServerConfig>) -> TlsAcceptor {
-        TlsAcceptor { mode, config }
+        TlsAcceptor {
+            mode,
+            config,
+            force_userspace: false,
+        }
+    }
+    pub fn with_force_userspace(mut self, force: bool) -> Self {
+        self.force_userspace = force;
+        self
     }
     pub fn mode(&self) -> TlsMode {
         self.mode
     }
     /// Start a fresh server-side handshake for a new connection.
     pub fn handshake(&self) -> io::Result<Handshake> {
-        Handshake::server(self.config.clone())
+        let mut hs = Handshake::server(self.config.clone())?;
+        hs.force_userspace = self.force_userspace;
+        Ok(hs)
     }
 }
 
@@ -331,6 +464,7 @@ pub struct MemberTls {
     mode: TlsMode,
     server: Arc<ServerConfig>,
     client: Arc<ClientConfig>,
+    force_userspace: bool,
 }
 
 impl MemberTls {
@@ -349,18 +483,27 @@ impl MemberTls {
             mode,
             server,
             client,
+            force_userspace: false,
         })
+    }
+    pub fn with_force_userspace(mut self, force: bool) -> Self {
+        self.force_userspace = force;
+        self
     }
     pub fn mode(&self) -> TlsMode {
         self.mode
     }
     /// Handshake for an inbound (accepted) peer connection — we are the server.
     pub fn accept(&self) -> io::Result<Handshake> {
-        Handshake::server(self.server.clone())
+        let mut hs = Handshake::server(self.server.clone())?;
+        hs.force_userspace = self.force_userspace;
+        Ok(hs)
     }
     /// Handshake for an outbound (dialed) peer connection — we are the client.
     pub fn dial(&self) -> io::Result<Handshake> {
-        Handshake::client(self.client.clone(), MEMBER_SERVER_NAME)
+        let mut hs = Handshake::client(self.client.clone(), MEMBER_SERVER_NAME)?;
+        hs.force_userspace = self.force_userspace;
+        Ok(hs)
     }
 }
 
@@ -425,11 +568,70 @@ struct CryptoInfoAesGcm256 {
     rec_seq: [u8; 8],
 }
 
-/// Install kTLS on `fd` from the extracted TLS 1.3 session secrets: attach the
-/// TLS ULP, then set the TX and RX crypto info. After this returns, ordinary
-/// `send`/`recv` (io_uring or otherwise) on `fd` carry plaintext and the kernel
-/// encrypts/decrypts each record.
-pub fn enable_ktls(fd: RawFd, secrets: ExtractedSecrets) -> io::Result<()> {
+/// Returns `true` when `err` indicates that Linux kTLS / the `"tls"` TCP ULP is
+/// unavailable on this kernel/environment (as opposed to a fatal socket or key
+/// error).
+pub fn is_ktls_unavailable(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOENT
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+                | libc::EPROTONOSUPPORT
+                | libc::EAFNOSUPPORT
+        )
+    )
+}
+
+/// Probe once (cached via `OnceLock`) whether this kernel supports Linux kTLS
+/// for both TLS 1.3 AES-128-GCM and AES-256-GCM (`TLS_TX` and `TLS_RX`).
+pub fn ktls_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let gcm128 = CryptoInfoAesGcm128 {
+            version: TLS_1_3_VERSION,
+            cipher_type: TLS_CIPHER_AES_GCM_128,
+            iv: [0; 8],
+            key: [0; 16],
+            salt: [0; 4],
+            rec_seq: [0; 8],
+        };
+        let gcm256 = CryptoInfoAesGcm256 {
+            version: TLS_1_3_VERSION,
+            cipher_type: TLS_CIPHER_AES_GCM_256,
+            iv: [0; 8],
+            key: [0; 32],
+            salt: [0; 4],
+            rec_seq: [0; 8],
+        };
+        probe_ktls_cipher(&gcm128) && probe_ktls_cipher(&gcm256)
+    })
+}
+
+fn probe_ktls_cipher<T>(info: &T) -> bool {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    let Ok(cli) = TcpStream::connect(addr) else {
+        return false;
+    };
+    let Ok((_srv, _)) = listener.accept() else {
+        return false;
+    };
+    let fd = cli.as_raw_fd();
+    attach_tls_ulp(fd).is_ok()
+        && setsockopt_tls(fd, TLS_TX, info).is_ok()
+        && setsockopt_tls(fd, TLS_RX, info).is_ok()
+}
+
+fn attach_tls_ulp(fd: RawFd) -> io::Result<()> {
     // Attach the "tls" upper-layer protocol to the TCP socket.
     let ulp = b"tls\0";
     let rc = unsafe {
@@ -444,6 +646,15 @@ pub fn enable_ktls(fd: RawFd, secrets: ExtractedSecrets) -> io::Result<()> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+/// Install kTLS on `fd` from the extracted TLS 1.3 session secrets: attach the
+/// TLS ULP, then set the TX and RX crypto info. After this returns, ordinary
+/// `send`/`recv` (io_uring or otherwise) on `fd` carry plaintext and the kernel
+/// encrypts/decrypts each record.
+pub fn enable_ktls(fd: RawFd, secrets: ExtractedSecrets) -> io::Result<()> {
+    attach_tls_ulp(fd)?;
     set_direction(fd, TLS_TX, secrets.tx.0, &secrets.tx.1)?;
     set_direction(fd, TLS_RX, secrets.rx.0, &secrets.rx.1)?;
     Ok(())
@@ -669,5 +880,119 @@ mod tests {
         let (mut send, mut plain) = (Vec::new(), Vec::new());
         let err = hs.pump(&huge, &mut send, &mut plain).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn ktls_unavailable_error_classification() {
+        assert!(is_ktls_unavailable(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        for code in [
+            libc::ENOENT,
+            libc::ENOPROTOOPT,
+            libc::EOPNOTSUPP,
+            libc::EPROTONOSUPPORT,
+            libc::EAFNOSUPPORT,
+        ] {
+            assert!(
+                is_ktls_unavailable(&io::Error::from_raw_os_error(code)),
+                "errno {code} should classify as ktls unavailable"
+            );
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::EACCES, libc::ECONNRESET] {
+            assert!(
+                !is_ktls_unavailable(&io::Error::from_raw_os_error(code)),
+                "errno {code} must not classify as ktls unavailable"
+            );
+        }
+        assert!(!is_ktls_unavailable(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad"
+        )));
+    }
+
+    #[test]
+    fn force_userspace_fallback_encrypt_pump_buffered_and_close_notify() {
+        let ck = rcgen::generate_simple_self_signed(vec![MEMBER_SERVER_NAME.into()]).unwrap();
+        let certs = load_certs(ck.cert.pem().as_bytes()).unwrap();
+        let key = load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap();
+        let ca = load_ca(ck.cert.pem().as_bytes()).unwrap();
+
+        let mtls = MemberTls::new(
+            TlsMode::Required,
+            certs.clone(),
+            clone_key(&key),
+            ca.clone(),
+        )
+        .unwrap()
+        .with_force_userspace(true);
+        let acceptor = TlsAcceptor::new(
+            TlsMode::Required,
+            server_config(certs, key, Some(ca)).unwrap(),
+        )
+        .with_force_userspace(true);
+
+        let mut srv = acceptor.handshake().unwrap();
+        let mut cli = mtls.dial().unwrap();
+        let (mut c2s, mut plain) = (Vec::new(), Vec::new());
+        cli.pump(&[], &mut c2s, &mut plain).unwrap();
+        loop {
+            let mut s2c = Vec::new();
+            let srv_done = srv.pump(&c2s, &mut s2c, &mut plain).unwrap();
+            c2s.clear();
+            let cli_done = cli.pump(&s2c, &mut c2s, &mut plain).unwrap();
+            if srv_done && cli_done {
+                break;
+            }
+        }
+
+        // Passing an invalid fd (-1) must succeed and return Ok(Some(hs))
+        // without touching the fd when force_userspace is enabled.
+        let mut srv = srv.try_into_ktls(-1).unwrap().expect("userspace server");
+        let mut cli = cli.try_into_ktls(-1).unwrap().expect("userspace client");
+        assert!(!srv.peer_closed());
+        assert!(!cli.peer_closed());
+        assert!(!srv.has_buffered_tls());
+
+        // Encrypt + feed partial record to verify has_buffered_tls and exact drain.
+        let mut wire = Vec::new();
+        cli.encrypt(b"hello userspace", &mut wire).unwrap();
+        assert!(!wire.is_empty());
+        let split = 3;
+        let mut out = Vec::new();
+        plain.clear();
+        srv.pump(&wire[..split], &mut out, &mut plain).unwrap();
+        assert!(srv.has_buffered_tls());
+        assert!(plain.is_empty());
+        srv.pump(&wire[split..], &mut out, &mut plain).unwrap();
+        assert!(!srv.has_buffered_tls());
+        assert_eq!(plain, b"hello userspace");
+
+        // Verify 16 KiB (> 4,096-byte rustls read_tls chunk) and 80 KiB
+        // (> 65,536-byte rustls writer cap) payloads roundtrip byte-for-byte.
+        for size in [16 * 1024, 80 * 1024] {
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            wire.clear();
+            cli.encrypt(&payload, &mut wire).unwrap();
+            assert!(wire.len() > size);
+            plain.clear();
+            srv.pump(&wire, &mut out, &mut plain).unwrap();
+            assert!(!srv.has_buffered_tls());
+            assert_eq!(plain, payload, "mismatch for {size}-byte payload");
+        }
+
+        // Verify close_notify sets peer_closed().
+        match &mut cli.side {
+            Side::Client(c) => c.send_close_notify(),
+            Side::Server(_) => unreachable!(),
+        }
+        wire.clear();
+        cli.encrypt(&[], &mut wire).unwrap();
+        assert!(!wire.is_empty());
+        plain.clear();
+        srv.pump(&wire, &mut out, &mut plain).unwrap();
+        assert!(srv.peer_closed());
+        assert!(!srv.has_buffered_tls());
     }
 }
