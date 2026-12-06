@@ -1,13 +1,13 @@
 {
   "target": "bonsaigrid",
   "stages": [
-    { "level": 1, "set": { "op": "set", "count": 75811, "rps": 18952.75, "p50_us": 27, "p90_us": 28, "p99_us": 32 }, "get": { "op": "get", "count": 75811, "rps": 18952.75, "p50_us": 24, "p90_us": 26, "p99_us": 29 }, "errors": 0 },
-    { "level": 2, "set": { "op": "set", "count": 172873, "rps": 43218.25, "p50_us": 22, "p90_us": 28, "p99_us": 31 }, "get": { "op": "get", "count": 172873, "rps": 43218.25, "p50_us": 20, "p90_us": 25, "p99_us": 27 }, "errors": 0 },
-    { "level": 4, "set": { "op": "set", "count": 362336, "rps": 90584.00, "p50_us": 23, "p90_us": 27, "p99_us": 30 }, "get": { "op": "get", "count": 362336, "rps": 90584.00, "p50_us": 21, "p90_us": 25, "p99_us": 27 }, "errors": 0 },
-    { "level": 8, "set": { "op": "set", "count": 709228, "rps": 177307.00, "p50_us": 23, "p90_us": 29, "p99_us": 33 }, "get": { "op": "get", "count": 709228, "rps": 177307.00, "p50_us": 21, "p90_us": 26, "p99_us": 31 }, "errors": 0 },
-    { "level": 16, "set": { "op": "set", "count": 1151150, "rps": 287787.50, "p50_us": 29, "p90_us": 36, "p99_us": 43 }, "get": { "op": "get", "count": 1151150, "rps": 287787.50, "p50_us": 26, "p90_us": 33, "p99_us": 40 }, "errors": 0 },
-    { "level": 32, "set": { "op": "set", "count": 1522450, "rps": 380612.50, "p50_us": 37, "p90_us": 68, "p99_us": 87 }, "get": { "op": "get", "count": 1522450, "rps": 380612.50, "p50_us": 34, "p90_us": 66, "p99_us": 85 }, "errors": 0 },
-    { "level": 64, "set": { "op": "set", "count": 1831169, "rps": 457792.25, "p50_us": 70, "p90_us": 97, "p99_us": 123 }, "get": { "op": "get", "count": 1831169, "rps": 457792.25, "p50_us": 68, "p90_us": 95, "p99_us": 120 }, "errors": 0 },
-    { "level": 128, "set": { "op": "set", "count": 1898819, "rps": 474704.75, "p50_us": 134, "p90_us": 168, "p99_us": 202 }, "get": { "op": "get", "count": 1898819, "rps": 474704.75, "p50_us": 133, "p90_us": 166, "p99_us": 199 }, "errors": 0 }
+    { "level": 1, "set": { "op": "set", "count": 89830, "rps": 22457.50, "p50_us": 21, "p90_us": 23, "p99_us": 32, "p999_us": 334 }, "get": { "op": "get", "count": 89830, "rps": 22457.50, "p50_us": 19, "p90_us": 21, "p99_us": 30, "p999_us": 319 }, "errors": 0 },
+    { "level": 2, "set": { "op": "set", "count": 171755, "rps": 42938.75, "p50_us": 25, "p90_us": 29, "p99_us": 32, "p999_us": 173 }, "get": { "op": "get", "count": 171755, "rps": 42938.75, "p50_us": 22, "p90_us": 26, "p99_us": 29, "p999_us": 175 }, "errors": 0 },
+    { "level": 4, "set": { "op": "set", "count": 340165, "rps": 85041.25, "p50_us": 25, "p90_us": 28, "p99_us": 34, "p999_us": 149 }, "get": { "op": "get", "count": 340165, "rps": 85041.25, "p50_us": 22, "p90_us": 26, "p99_us": 30, "p999_us": 144 }, "errors": 0 },
+    { "level": 8, "set": { "op": "set", "count": 657249, "rps": 164312.25, "p50_us": 24, "p90_us": 33, "p99_us": 39, "p999_us": 155 }, "get": { "op": "get", "count": 657249, "rps": 164312.25, "p50_us": 21, "p90_us": 29, "p99_us": 35, "p999_us": 150 }, "errors": 0 },
+    { "level": 16, "set": { "op": "set", "count": 1099735, "rps": 274933.75, "p50_us": 27, "p90_us": 44, "p99_us": 58, "p999_us": 74 }, "get": { "op": "get", "count": 1099735, "rps": 274933.75, "p50_us": 24, "p90_us": 41, "p99_us": 54, "p999_us": 70 }, "errors": 0 },
+    { "level": 32, "set": { "op": "set", "count": 1358974, "rps": 339743.50, "p50_us": 43, "p90_us": 80, "p99_us": 107, "p999_us": 168 }, "get": { "op": "get", "count": 1358974, "rps": 339743.50, "p50_us": 41, "p90_us": 78, "p99_us": 104, "p999_us": 148 }, "errors": 0 },
+    { "level": 64, "set": { "op": "set", "count": 1689643, "rps": 422410.75, "p50_us": 74, "p90_us": 110, "p99_us": 144, "p999_us": 187 }, "get": { "op": "get", "count": 1689643, "rps": 422410.75, "p50_us": 72, "p90_us": 107, "p99_us": 141, "p999_us": 184 }, "errors": 0 },
+    { "level": 128, "set": { "op": "set", "count": 1687628, "rps": 421907.00, "p50_us": 130, "p90_us": 245, "p99_us": 295, "p999_us": 866 }, "get": { "op": "get", "count": 1687628, "rps": 421907.00, "p50_us": 128, "p90_us": 243, "p99_us": 292, "p999_us": 871 }, "errors": 0 }
   ]
 }

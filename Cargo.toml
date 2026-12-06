@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/codecs", "crates/store", "crates/server", 
 
 [workspace.package]
 edition = "2021"
-version = "0.0.0"
+version = "0.1.0"
 
 [profile.dev.package.pbkdf2]
 opt-level = 3

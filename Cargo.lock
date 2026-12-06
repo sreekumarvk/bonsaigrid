@@ -63,7 +63,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "protocol",
 ]
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "bonsaigrid-jni"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "jet",
  "jni",
@@ -258,7 +258,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codecs"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "protocol",
  "serialization",
@@ -730,7 +730,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jet"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "codecs",
  "protocol",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "member"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
@@ -1006,7 +1006,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persistence"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "store",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "query"
@@ -1174,7 +1174,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "raft"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
 ]
@@ -1427,7 +1427,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "security"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hmac 0.12.1",
@@ -1493,11 +1493,11 @@ dependencies = [
 
 [[package]]
 name = "serialization"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1604,11 +1604,11 @@ dependencies = [
 
 [[package]]
 name = "spsc"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion",
  "query",
@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "wan"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "spsc",
