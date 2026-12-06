@@ -69,7 +69,7 @@ impl CountDownLatchSm {
             CdlOp::GetCount => CpReply::Long(*self.counts.get(&name).unwrap_or(&0) as i64),
             CdlOp::CountDown => {
                 let c = self.counts.entry(name).or_insert(0);
-                *c = (*c - 1).max(0);
+                *c = c.saturating_sub(1).max(0);
                 CpReply::Nil
             }
             CdlOp::TrySetCount(n) => {
@@ -86,6 +86,39 @@ impl CountDownLatchSm {
 
     pub fn count(&self, name: &str) -> i32 {
         *self.counts.get(name).unwrap_or(&0)
+    }
+
+    pub(crate) fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.counts.len() as u32).to_le_bytes());
+        for (k, &v) in &self.counts {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn decode_snapshot(b: &[u8], p: &mut usize) -> Option<CountDownLatchSm> {
+        let n_end = p.checked_add(4)?;
+        let n = u32::from_le_bytes(b.get(*p..n_end)?.try_into().ok()?) as usize;
+        *p = n_end;
+        let rem = b.len().saturating_sub(*p);
+        if n > rem / 8 {
+            return None;
+        }
+        let mut counts = HashMap::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let kl_end = p.checked_add(4)?;
+            let kl = u32::from_le_bytes(b.get(*p..kl_end)?.try_into().ok()?) as usize;
+            *p = kl_end;
+            let k_end = p.checked_add(kl)?;
+            let k = std::str::from_utf8(b.get(*p..k_end)?).ok()?.to_string();
+            *p = k_end;
+            let v_end = p.checked_add(4)?;
+            let v = i32::from_le_bytes(b.get(*p..v_end)?.try_into().ok()?);
+            *p = v_end;
+            counts.insert(k, v);
+        }
+        Some(CountDownLatchSm { counts })
     }
 }
 

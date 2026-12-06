@@ -38,17 +38,36 @@ pub struct CdcSource {
 }
 
 impl CdcSource {
-    /// Connect and (re)create the logical slot `slot` with the `test_decoding` plugin.
-    /// Dropping first makes the start clean and idempotent.
+    /// Connect and attach to the logical slot `slot` with the `test_decoding` plugin.
+    /// Reuses an existing slot non-destructively so unconsumed WAL changes are preserved
+    /// across reconnects; creates the slot if it does not yet exist.
     pub fn connect(conn_str: &str, slot: &str) -> Result<CdcSource, String> {
         let mut client = Client::connect(conn_str, NoTls).map_err(|e| e.to_string())?;
-        let _ = client.execute("SELECT pg_drop_replication_slot($1)", &[&slot]); // ignore if absent
-        client
-            .query(
-                "SELECT pg_create_logical_replication_slot($1, 'test_decoding')",
+        let existing = client
+            .query_opt(
+                "SELECT plugin FROM pg_replication_slots WHERE slot_name = $1",
                 &[&slot],
             )
             .map_err(|e| e.to_string())?;
+        match existing {
+            Some(row) => {
+                let plugin: Option<String> = row.get(0);
+                if plugin.as_deref() != Some("test_decoding") {
+                    return Err(format!(
+                        "replication slot '{slot}' exists with incompatible plugin {:?}",
+                        plugin
+                    ));
+                }
+            }
+            None => {
+                client
+                    .query(
+                        "SELECT pg_create_logical_replication_slot($1, 'test_decoding')",
+                        &[&slot],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(CdcSource {
             client,
             slot: slot.to_string(),
@@ -105,57 +124,83 @@ fn parse_change(line: &str) -> Option<Change> {
 
 /// Parse `name[type]:value name[type]:'quoted value' …` into (name, value) pairs.
 /// Quoted (text) values may contain spaces; a doubled `''` is a literal quote.
+/// UTF-8 safe and bounds-checked against missing brackets/colons or unclosed quotes.
 fn parse_columns(s: &str) -> Vec<(String, String)> {
-    let b = s.as_bytes();
     let mut cols = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        while i < b.len() && b[i] == b' ' {
-            i += 1;
-        }
-        if i >= b.len() {
+    let mut rest = s;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(' ');
+        if rest.is_empty() {
             break;
         }
-        let name_start = i;
-        while i < b.len() && b[i] != b'[' {
-            i += 1;
+        let Some(open_br) = rest.find('[') else {
+            // Token without `[type]:` (e.g. `(no-tuple-data)` or malformed tail); skip token.
+            match rest.find(' ') {
+                Some(sp) => {
+                    rest = &rest[sp + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        };
+        let space_before = rest[..open_br].find(' ');
+        if let Some(sp) = space_before {
+            // Standalone token before this column (e.g. `(no-tuple-data) col[int]:1`)
+            rest = &rest[sp + 1..];
+            continue;
         }
-        let name = s[name_start..i].to_string();
-        while i < b.len() && b[i] != b']' {
-            i += 1; // skip the [type]
-        }
-        if i < b.len() {
-            i += 1; // ']'
-        }
-        if i < b.len() && b[i] == b':' {
-            i += 1;
-        }
-        let value = if i < b.len() && b[i] == b'\'' {
-            i += 1;
-            let mut v = Vec::new();
-            while i < b.len() {
-                if b[i] == b'\'' {
-                    if i + 1 < b.len() && b[i + 1] == b'\'' {
-                        v.push(b'\'');
-                        i += 2;
-                    } else {
-                        i += 1;
+        let name = &rest[..open_br];
+        let after_open = &rest[open_br + 1..];
+        let Some(close_br) = after_open.find(']') else {
+            break; // unclosed `[type`
+        };
+        let after_close = &after_open[close_br + 1..];
+        let Some(after_colon) = after_close.strip_prefix(':') else {
+            // Missing `:` after `[type]`; skip to next space if any.
+            match after_close.find(' ') {
+                Some(sp) => {
+                    rest = &after_close[sp + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        };
+        if let Some(mut quoted) = after_colon.strip_prefix('\'') {
+            let mut value = String::new();
+            loop {
+                match quoted.find('\'') {
+                    Some(q) => {
+                        value.push_str(&quoted[..q]);
+                        let tail = &quoted[q + 1..];
+                        if let Some(after_escaped) = tail.strip_prefix('\'') {
+                            value.push('\'');
+                            quoted = after_escaped;
+                        } else {
+                            rest = tail;
+                            break;
+                        }
+                    }
+                    None => {
+                        // Unclosed quote: consume remainder cleanly without panicking.
+                        value.push_str(quoted);
+                        rest = "";
                         break;
                     }
-                } else {
-                    v.push(b[i]);
-                    i += 1;
                 }
             }
-            String::from_utf8_lossy(&v).into_owned()
+            cols.push((name.to_string(), value));
         } else {
-            let vs = i;
-            while i < b.len() && b[i] != b' ' {
-                i += 1;
+            match after_colon.find(' ') {
+                Some(sp) => {
+                    cols.push((name.to_string(), after_colon[..sp].to_string()));
+                    rest = &after_colon[sp + 1..];
+                }
+                None => {
+                    cols.push((name.to_string(), after_colon.to_string()));
+                    break;
+                }
             }
-            s[vs..i].to_string()
-        };
-        cols.push((name, value));
+        }
     }
     cols
 }
@@ -188,5 +233,25 @@ mod tests {
         let del = parse_change("table public.users: DELETE: id[integer]:7").unwrap();
         assert_eq!(del.op, ChangeOp::Delete);
         assert_eq!(del.get("id"), Some("7"));
+
+        // UTF-8 multi-byte characters in column names and quoted values
+        let utf8 = parse_change(
+            "table public.items: INSERT: naïve[text]:'héllo 🦀''world' count[integer]:3",
+        )
+        .unwrap();
+        assert_eq!(utf8.get("naïve"), Some("héllo 🦀'world"));
+        assert_eq!(utf8.get("count"), Some("3"));
+
+        // Malformed / missing brackets / (no-tuple-data) / unclosed quote must not panic
+        let notuple = parse_change("table public.items: DELETE: (no-tuple-data)").unwrap();
+        assert!(notuple.columns.is_empty());
+        assert_eq!(parse_columns("broken_no_bracket"), vec![]);
+        assert_eq!(parse_columns("a[int"), vec![]);
+        assert_eq!(
+            parse_columns("a[int] x[int]:1"),
+            vec![("x".into(), "1".into())]
+        );
+        let unclosed = parse_columns("msg[text]:'abc 🦀");
+        assert_eq!(unclosed, vec![("msg".into(), "abc 🦀".into())]);
     }
 }

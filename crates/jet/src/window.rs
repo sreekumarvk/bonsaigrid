@@ -32,6 +32,8 @@ pub enum Agg {
     Avg,
 }
 
+const MAX_SLIDING_WINDOWS: usize = 1024;
+
 /// A per-window accumulator supporting every [`Agg`] with one pass.
 #[derive(Clone, Copy, Default)]
 struct Acc {
@@ -50,9 +52,24 @@ impl Acc {
             self.min = self.min.min(value);
             self.max = self.max.max(value);
         }
-        self.sum += value;
-        self.count += 1;
+        self.sum = self.sum.saturating_add(value);
+        self.count = self.count.saturating_add(1);
     }
+
+    fn merge(&mut self, other: &Acc) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = *other;
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.sum = self.sum.saturating_add(other.sum);
+        self.count = self.count.saturating_add(other.count);
+    }
+
     fn get(&self, agg: Agg) -> i64 {
         match agg {
             Agg::Sum => self.sum,
@@ -119,6 +136,8 @@ pub struct WindowProcessor {
     fixed: BTreeMap<(i64, Vec<u8>), Acc>,
     /// Open session windows per key (kept sorted by start).
     sessions: HashMap<Vec<u8>, Vec<Session>>,
+    /// Highest watermark observed so far (for late-event filtering).
+    watermark: Option<i64>,
 }
 
 impl WindowProcessor {
@@ -128,6 +147,7 @@ impl WindowProcessor {
             agg,
             fixed: BTreeMap::new(),
             sessions: HashMap::new(),
+            watermark: None,
         }
     }
 
@@ -142,43 +162,77 @@ impl WindowProcessor {
     fn add(&mut self, ts: i64, value: i64, key: &[u8]) {
         match self.kind {
             WindowKind::Tumbling { size } => {
-                let start = ts.div_euclid(size) * size;
-                self.fixed
-                    .entry((start, key.to_vec()))
-                    .or_default()
-                    .add(value);
-            }
-            WindowKind::Sliding { size, slide } => {
-                // Every window start that is a multiple of `slide` and covers ts.
-                let last = ts.div_euclid(slide) * slide;
-                let mut start = last;
-                while start > ts - size {
+                if size <= 0 {
+                    return;
+                }
+                let start128 = (ts as i128).div_euclid(size as i128) * (size as i128);
+                let end128 = start128 + size as i128;
+                if self.watermark.is_some_and(|w| end128 <= w as i128) {
+                    return;
+                }
+                if let (Ok(start), Ok(_)) = (i64::try_from(start128), i64::try_from(end128)) {
                     self.fixed
                         .entry((start, key.to_vec()))
                         .or_default()
                         .add(value);
-                    start -= slide;
+                }
+            }
+            WindowKind::Sliding { size, slide } => {
+                if size <= 0 || slide <= 0 {
+                    return;
+                }
+                let ts128 = ts as i128;
+                let size128 = size as i128;
+                let slide128 = slide as i128;
+                let mut start128 = ts128.div_euclid(slide128) * slide128;
+                let limit128 = ts128 - size128;
+                let mut count = 0usize;
+                while start128 > limit128 && count < MAX_SLIDING_WINDOWS {
+                    let end128 = start128 + size128;
+                    if self.watermark.is_none_or(|w| end128 > w as i128) {
+                        if let (Ok(start), Ok(_)) = (i64::try_from(start128), i64::try_from(end128))
+                        {
+                            self.fixed
+                                .entry((start, key.to_vec()))
+                                .or_default()
+                                .add(value);
+                        }
+                    }
+                    start128 -= slide128;
+                    count += 1;
                 }
             }
             WindowKind::Session { gap } => {
-                let list = self.sessions.entry(key.to_vec()).or_default();
-                // Find a session this event extends (within gap on either side).
-                if let Some(s) = list
-                    .iter_mut()
-                    .find(|s| ts >= s.start - gap && ts <= s.last + gap)
-                {
-                    s.start = s.start.min(ts);
-                    s.last = s.last.max(ts);
-                    s.acc.add(value);
-                } else {
-                    let mut acc = Acc::default();
-                    acc.add(value);
-                    list.push(Session {
-                        start: ts,
-                        last: ts,
-                        acc,
-                    });
+                if gap <= 0 {
+                    return;
                 }
+                if self
+                    .watermark
+                    .is_some_and(|w| (ts as i128) + (gap as i128) <= (w as i128))
+                {
+                    return;
+                }
+                let mut acc = Acc::default();
+                acc.add(value);
+                let list = self.sessions.entry(key.to_vec()).or_default();
+                list.push(Session {
+                    start: ts,
+                    last: ts,
+                    acc,
+                });
+                list.sort_by_key(|s| (s.start, s.last));
+                let mut merged: Vec<Session> = Vec::with_capacity(list.len());
+                for s in list.drain(..) {
+                    if let Some(prev) = merged.last_mut() {
+                        if (s.start as i128) <= (prev.last as i128) + (gap as i128) {
+                            prev.last = prev.last.max(s.last);
+                            prev.acc.merge(&s.acc);
+                            continue;
+                        }
+                    }
+                    merged.push(s);
+                }
+                *list = merged;
             }
         }
     }
@@ -189,27 +243,33 @@ impl WindowProcessor {
         match self.kind {
             WindowKind::Tumbling { .. } | WindowKind::Sliding { .. } => {
                 let size = self.window_ends();
+                if size <= 0 {
+                    return;
+                }
                 let ready: Vec<(i64, Vec<u8>)> = self
                     .fixed
                     .range(..)
-                    .filter(|((start, _), _)| start + size <= w)
+                    .filter(|((start, _), _)| (*start as i128) + (size as i128) <= (w as i128))
                     .map(|(k, _)| k.clone())
                     .collect();
                 for k in ready {
                     let acc = self.fixed.remove(&k).unwrap();
                     outbox.push_back(Item::Data(encode_result(
                         k.0,
-                        k.0 + size,
+                        k.0.saturating_add(size),
                         acc.get(self.agg),
                         &k.1,
                     )));
                 }
             }
             WindowKind::Session { gap } => {
+                if gap <= 0 {
+                    return;
+                }
                 let mut out: Vec<(i64, Vec<u8>, i64, Acc)> = Vec::new();
                 for (key, list) in self.sessions.iter_mut() {
                     list.retain(|s| {
-                        if s.last + gap <= w {
+                        if (s.last as i128) + (gap as i128) <= (w as i128) {
                             out.push((s.start, key.clone(), s.last, s.acc));
                             false
                         } else {
@@ -222,7 +282,7 @@ impl WindowProcessor {
                 for (start, key, last, acc) in out {
                     outbox.push_back(Item::Data(encode_result(
                         start,
-                        last + 1,
+                        last.saturating_add(gap),
                         acc.get(self.agg),
                         &key,
                     )));
@@ -250,8 +310,10 @@ impl Processor for WindowProcessor {
                     }
                 }
                 Item::Watermark(w) => {
-                    self.close(w, outbox);
-                    outbox.push_back(Item::Watermark(w));
+                    let eff_w = self.watermark.map_or(w, |prev| prev.max(w));
+                    self.watermark = Some(eff_w);
+                    self.close(eff_w, outbox);
+                    outbox.push_back(Item::Watermark(eff_w));
                 }
                 Item::Done => {
                     self.flush(outbox);
@@ -340,7 +402,7 @@ mod tests {
                 Item::Watermark(50), // closes the [1,4] session (4+5<=50), not the 100 one
             ],
         );
-        assert_eq!(out, vec![(1, 5, 5, b"k".to_vec())]);
+        assert_eq!(out, vec![(1, 9, 5, b"k".to_vec())]);
     }
 
     #[test]
@@ -375,5 +437,67 @@ mod tests {
             out,
             vec![(0, 10, 5, b"k".to_vec()), (20, 30, 8, b"k".to_vec())]
         );
+    }
+
+    #[test]
+    fn session_coalesces_bridged_sessions_and_filters_late_events() {
+        let mut p = WindowProcessor::new(WindowKind::Session { gap: 5 }, Agg::Sum);
+        let out = drive(
+            &mut p,
+            vec![
+                Item::Data(encode_event(1, 10, b"k")),  // [1, 6)
+                Item::Data(encode_event(10, 20, b"k")), // [10, 15)
+                Item::Data(encode_event(5, 5, b"k")), // bridges [1,6) and [10,15) -> [1, 15) sum=35
+                Item::Watermark(20),                  // closes [1, 15) (10+5 <= 20)
+                Item::Data(encode_event(2, 99, b"k")), // late event (2+5 <= 20) -> dropped
+                Item::Done,
+            ],
+        );
+        assert_eq!(out, vec![(1, 15, 35, b"k".to_vec())]);
+    }
+
+    #[test]
+    fn tumbling_and_sliding_guards_and_late_events_and_overflow() {
+        // Zero / negative sizes must not panic or loop.
+        let mut bad_t = WindowProcessor::new(WindowKind::Tumbling { size: 0 }, Agg::Sum);
+        assert!(drive(
+            &mut bad_t,
+            vec![Item::Data(encode_event(1, 5, b"k")), Item::Done]
+        )
+        .is_empty());
+
+        let mut bad_s = WindowProcessor::new(WindowKind::Sliding { size: 10, slide: 0 }, Agg::Sum);
+        assert!(drive(
+            &mut bad_s,
+            vec![Item::Data(encode_event(1, 5, b"k")), Item::Done]
+        )
+        .is_empty());
+
+        let mut huge_s = WindowProcessor::new(
+            WindowKind::Sliding {
+                size: i64::MAX,
+                slide: 1,
+            },
+            Agg::Count,
+        );
+        let huge_out = drive(
+            &mut huge_s,
+            vec![Item::Data(encode_event(100, 1, b"k")), Item::Done],
+        );
+        assert!(huge_out.len() <= MAX_SLIDING_WINDOWS);
+
+        // Late events after watermark must be dropped; saturating Acc avoids panic on i64::MAX.
+        let mut p = WindowProcessor::new(WindowKind::Tumbling { size: 10 }, Agg::Sum);
+        let out = drive(
+            &mut p,
+            vec![
+                Item::Watermark(20),
+                Item::Data(encode_event(5, 100, b"k")), // late for [0, 10), dropped
+                Item::Data(encode_event(21, i64::MAX, b"k")),
+                Item::Data(encode_event(22, 10, b"k")),
+                Item::Done,
+            ],
+        );
+        assert_eq!(out, vec![(20, 30, i64::MAX, b"k".to_vec())]);
     }
 }

@@ -1,27 +1,216 @@
-//! Persistence thread: drains WAL records from the reactor cores over an SPSC
-//! ring, appends them to a WAL segment, group-commit fsyncs on a cadence, and
-//! periodically snapshots + truncates. Mirrors the member thread's offload.
+//! Persistence thread: drains WAL records from the reactor cores over a
+//! per-thread SPSC fan-in ring (`spsc::mpsc_channel`), appends them to a WAL
+//! segment, group-commit fsyncs on a cadence (or immediately when
+//! `Durability::Sync` waiters are queued), and periodically snapshots +
+//! truncates.
 
-use persistence::record::{encode_aux_state, encode_map_put, encode_map_remove};
+use crate::events::EventBroker;
+use persistence::record::{encode_aux_state, encode_map_clear, encode_map_put, encode_map_remove};
 use persistence::{snapshot, wal::WalSegment};
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::{Store, WalSink};
 
-/// A framed WAL record awaiting persistence.
-pub struct PersistJob(pub Vec<u8>);
+thread_local! {
+    /// Per-thread count of WAL records pushed by this thread's `Persister`.
+    /// Lets `dispatch_bytes` tell with zero contention whether a request emitted
+    /// a WAL mutation when `Durability::Sync` is active.
+    static WAL_PUSHES: Cell<u64> = const { Cell::new(0) };
+    /// Per-thread count of WAL records dropped because the per-thread ring was
+    /// full. Lets `dispatch_bytes` fail closed with `IOException` under
+    /// `Durability::Sync` instead of returning silent success.
+    static WAL_DROPPED: Cell<u64> = const { Cell::new(0) };
+}
+
+struct GatePayloads {
+    reply: Vec<u8>,
+    err_reply: Option<Vec<u8>>,
+    has_override: bool,
+}
+
+/// Coordination barrier for operations that must await both `Durability::Sync`
+/// WAL fsync and another async completion (such as backup replication) before
+/// releasing the single deferred client reply to `EventBroker`.
+pub struct SyncGate {
+    remaining: AtomicU8,
+    failed: AtomicBool,
+    conn_id: u64,
+    payloads: Mutex<Option<GatePayloads>>,
+}
+
+impl SyncGate {
+    pub fn new(parties: u8, conn_id: u64, reply: Vec<u8>, err_reply: Vec<u8>) -> Arc<SyncGate> {
+        Arc::new(SyncGate {
+            remaining: AtomicU8::new(parties.max(1)),
+            failed: AtomicBool::new(false),
+            conn_id,
+            payloads: Mutex::new(Some(GatePayloads {
+                reply,
+                err_reply: (!err_reply.is_empty()).then_some(err_reply),
+                has_override: false,
+            })),
+        })
+    }
+
+    /// Signal completion of one party (`ok = true` on success, `false` on I/O or
+    /// replication failure). The last party to complete enqueues either `reply`
+    /// (if all succeeded) or `err_override` / `err_reply` (if any failed) via
+    /// `broker`.
+    pub fn complete(&self, ok: bool, err_override: Option<Vec<u8>>, broker: Option<&EventBroker>) {
+        if !ok {
+            self.failed.store(true, Ordering::Release);
+            if let Some(ov) = err_override {
+                let mut g = self.payloads.lock().unwrap();
+                if let Some(p) = g.as_mut() {
+                    if !p.has_override {
+                        p.err_reply = Some(ov);
+                        p.has_override = true;
+                    }
+                }
+            }
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let taken = self.payloads.lock().unwrap().take();
+            if let (Some(b), Some(p)) = (broker, taken) {
+                let bytes = if self.failed.load(Ordering::Acquire) {
+                    p.err_reply.unwrap_or_else(|| default_io_err(&p.reply))
+                } else {
+                    p.reply
+                };
+                b.enqueue(self.conn_id, bytes);
+            }
+        }
+    }
+}
+
+/// An item queued to the persistence thread.
+pub enum PersistJob {
+    /// A framed WAL record awaiting append + fsync.
+    Record(Vec<u8>),
+    /// Sync-durability fence: deliver `reply` (or `err_reply` on I/O failure)
+    /// to `conn_id` via `EventBroker` only after all preceding `Record`s have
+    /// been `fsync`'d to disk.
+    SyncAck {
+        conn_id: u64,
+        reply: Vec<u8>,
+        err_reply: Vec<u8>,
+    },
+    /// Coordinated sync + replication barrier notified after preceding `Record`s
+    /// have been `fsync`'d to disk.
+    SyncGate(Arc<SyncGate>),
+}
 
 /// The store-side durability sink: encodes each mutation into a framed record and
-/// hands it to the persistence thread. A full ring drops the record for `async`
-/// durability (best-effort, surfaced by the reactor's metrics elsewhere).
+/// hands it to the persistence thread via a per-thread SPSC ring. A full ring
+/// drops the record in async mode and increments [`Self::dropped_records`].
+#[derive(Clone)]
 pub struct Persister {
-    tx: spsc::Producer<PersistJob>,
+    tx: spsc::MpscProducer<PersistJob>,
+    dropped_records: Arc<AtomicU64>,
+    sync_mode: bool,
 }
 
 impl Persister {
-    pub fn new(tx: spsc::Producer<PersistJob>) -> Persister {
-        Persister { tx }
+    pub fn channel(cap: usize) -> (Persister, spsc::MpscConsumer<PersistJob>) {
+        let (tx, rx) = spsc::mpsc_channel(cap);
+        (Self::new(tx), rx)
+    }
+
+    pub fn sync_channel(cap: usize) -> (Persister, spsc::MpscConsumer<PersistJob>) {
+        let (p, rx) = Self::channel(cap);
+        (p.with_sync_mode(true), rx)
+    }
+
+    pub fn new(tx: spsc::MpscProducer<PersistJob>) -> Persister {
+        Persister {
+            tx,
+            dropped_records: Arc::new(AtomicU64::new(0)),
+            sync_mode: false,
+        }
+    }
+
+    pub fn with_sync_mode(mut self, sync: bool) -> Persister {
+        self.sync_mode = sync;
+        self
+    }
+
+    /// Number of WAL records pushed by the calling thread so far.
+    pub fn thread_push_count() -> u64 {
+        WAL_PUSHES.with(|c| c.get())
+    }
+
+    /// Number of WAL records dropped on the calling thread due to a full ring.
+    pub fn thread_dropped_count() -> u64 {
+        WAL_DROPPED.with(|c| c.get())
+    }
+
+    /// Total WAL records dropped because the per-thread SPSC ring was full.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records.load(Ordering::Relaxed)
+    }
+
+    /// Defer a client's encoded response until the persistence thread completes
+    /// `fsync` of all WAL records pushed before this call on this thread.
+    /// Uses bounded spin/yield backpressure on a full ring and returns `false`
+    /// only if persistently full.
+    pub fn defer_until_fsync(&self, conn_id: u64, reply: Vec<u8>) -> bool {
+        self.defer_until_fsync_with_err(conn_id, reply, Vec::new())
+    }
+
+    /// Like [`Self::defer_until_fsync`], delivering `err_reply` if `append` or
+    /// `fsync` fails on the persistence thread.
+    pub fn defer_until_fsync_with_err(
+        &self,
+        conn_id: u64,
+        reply: Vec<u8>,
+        err_reply: Vec<u8>,
+    ) -> bool {
+        self.push_with_backoff(PersistJob::SyncAck {
+            conn_id,
+            reply,
+            err_reply,
+        })
+    }
+
+    /// Queue a [`SyncGate`] fence after preceding WAL records on this thread.
+    pub fn defer_gate(&self, gate: Arc<SyncGate>) -> bool {
+        self.push_with_backoff(PersistJob::SyncGate(gate))
+    }
+
+    fn push_with_backoff(&self, mut job: PersistJob) -> bool {
+        for attempt in 0..340u32 {
+            match self.tx.push(job) {
+                Ok(()) => return true,
+                Err(returned) => {
+                    job = returned;
+                    if attempt < 64 {
+                        std::hint::spin_loop();
+                    } else if attempt < 320 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn push_record(&self, buf: Vec<u8>) {
+        let ok = if self.sync_mode {
+            self.push_with_backoff(PersistJob::Record(buf))
+        } else {
+            self.tx.push(PersistJob::Record(buf)).is_ok()
+        };
+        if ok {
+            WAL_PUSHES.with(|c| c.set(c.get().wrapping_add(1)));
+        } else {
+            WAL_DROPPED.with(|c| c.set(c.get().wrapping_add(1)));
+            self.dropped_records.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -29,30 +218,125 @@ impl WalSink for Persister {
     fn map_put(&self, stamp: u64, ttl_ms: u64, map: &str, key: &[u8], value: &[u8]) {
         let mut buf = Vec::new();
         encode_map_put(&mut buf, stamp, ttl_ms, map, key, value);
-        let _ = self.tx.push(PersistJob(buf));
+        self.push_record(buf);
     }
+
     fn map_remove(&self, stamp: u64, map: &str, key: &[u8]) {
         let mut buf = Vec::new();
         encode_map_remove(&mut buf, stamp, map, key);
-        let _ = self.tx.push(PersistJob(buf));
+        self.push_record(buf);
     }
-    fn aux_state(&self, kind: u8, name: &str, state: &[u8]) {
+
+    fn aux_state(&self, stamp: u64, kind: u8, name: &str, state: &[u8]) {
         let mut buf = Vec::new();
-        encode_aux_state(&mut buf, kind, name, state);
-        let _ = self.tx.push(PersistJob(buf));
+        encode_aux_state(&mut buf, stamp, kind, name, state);
+        self.push_record(buf);
+    }
+
+    fn map_clear(&self, stamp: u64, map: &str) {
+        let mut buf = Vec::new();
+        encode_map_clear(&mut buf, stamp, map);
+        self.push_record(buf);
     }
 }
 
-/// Spawn the persistence thread. It owns all disk state under `dir`.
+enum Waiter {
+    Ack {
+        conn_id: u64,
+        reply: Vec<u8>,
+        err_reply: Vec<u8>,
+    },
+    Gate(Arc<SyncGate>),
+}
+
+fn default_io_err(reply: &[u8]) -> Vec<u8> {
+    use codecs::{begin_frame, end_frame};
+    use protocol::fixed::{read_i64_le, write_i32_le, write_i64_le};
+    use protocol::frame::{write_message, Frame, UNFRAGMENTED};
+    use protocol::primitives::string_frame;
+
+    let corr = if reply.len() >= 18 {
+        read_i64_le(reply, 10)
+    } else {
+        0
+    };
+    let mut hdr = vec![0u8; 13];
+    write_i32_le(&mut hdr, 0, 0);
+    write_i64_le(&mut hdr, 4, corr);
+    let mut code = vec![0u8; 4];
+    write_i32_le(&mut code, 0, -1);
+    write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: hdr,
+        },
+        begin_frame(),
+        begin_frame(),
+        Frame {
+            flags: 0,
+            content: code,
+        },
+        string_frame("java.io.IOException"),
+        string_frame("WAL persistence failed"),
+        begin_frame(),
+        end_frame(),
+        end_frame(),
+        end_frame(),
+    ])
+}
+
+fn deliver_waiters(waiters: &mut Vec<Waiter>, ok: bool, broker: Option<&EventBroker>) {
+    for w in waiters.drain(..) {
+        match w {
+            Waiter::Ack {
+                conn_id,
+                reply,
+                err_reply,
+            } => {
+                if let Some(b) = broker {
+                    let msg = if ok {
+                        reply
+                    } else if !err_reply.is_empty() {
+                        err_reply
+                    } else {
+                        default_io_err(&reply)
+                    };
+                    b.enqueue(conn_id, msg);
+                }
+            }
+            Waiter::Gate(gate) => {
+                gate.complete(ok, None, broker);
+            }
+        }
+    }
+}
+
+/// Spawn the persistence thread (async mode — no deferred-ack broker).
 pub fn spawn_persistence(
     dir: PathBuf,
     store: Arc<Store>,
-    rx: spsc::Consumer<PersistJob>,
+    rx: spsc::MpscConsumer<PersistJob>,
     flush_ms: u64,
     snapshot_bytes: u64,
 ) -> std::thread::JoinHandle<()> {
+    spawn_persistence_with_broker(dir, store, rx, flush_ms, snapshot_bytes, None)
+}
+
+/// Spawn the persistence thread with an optional [`EventBroker`] for
+/// `Durability::Sync` deferred-ack delivery after each group-commit `fsync`.
+pub fn spawn_persistence_with_broker(
+    dir: PathBuf,
+    store: Arc<Store>,
+    mut rx: spsc::MpscConsumer<PersistJob>,
+    flush_ms: u64,
+    snapshot_bytes: u64,
+    broker: Option<Arc<EventBroker>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        std::fs::create_dir_all(&dir).ok();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("persistence: cannot create dir {}: {e}", dir.display());
+            return;
+        }
         // Start a fresh generation above anything recovery replayed.
         let mut generation = persistence::latest_generation(&dir) + 1;
         let mut seg =
@@ -64,27 +348,72 @@ pub fn spawn_persistence(
                 }
             };
         let mut dirty = false;
+        let mut batch_err = false;
         let mut last_flush = Instant::now();
+        let mut waiters: Vec<Waiter> = Vec::new();
 
         loop {
             // Drain everything available into the current segment.
             let mut drained = false;
-            while let Some(PersistJob(bytes)) = rx.pop() {
-                let _ = seg.append(&bytes);
-                dirty = true;
+            while let Some(job) = rx.pop() {
+                match job {
+                    PersistJob::Record(bytes) => {
+                        if let Err(e) = seg.append(&bytes) {
+                            eprintln!("persistence: WAL append failed: {e}");
+                            batch_err = true;
+                        }
+                        dirty = true;
+                    }
+                    PersistJob::SyncAck {
+                        conn_id,
+                        reply,
+                        err_reply,
+                    } => {
+                        waiters.push(Waiter::Ack {
+                            conn_id,
+                            reply,
+                            err_reply,
+                        });
+                    }
+                    PersistJob::SyncGate(gate) => {
+                        waiters.push(Waiter::Gate(gate));
+                    }
+                }
                 drained = true;
             }
 
-            // Group-commit fsync on the flush cadence.
-            if dirty && last_flush.elapsed() >= Duration::from_millis(flush_ms) {
-                let _ = seg.fsync();
-                dirty = false;
-                last_flush = Instant::now();
+            // Group-commit fsync: flush immediately when any SyncAck/SyncGate
+            // waiter is waiting, or on the periodic cadence for async durability.
+            let sync_due = !waiters.is_empty();
+            let async_due = dirty && last_flush.elapsed() >= Duration::from_millis(flush_ms);
+            if sync_due || async_due {
+                if dirty {
+                    if let Err(e) = seg.fsync() {
+                        eprintln!("persistence: WAL fsync failed: {e}");
+                        batch_err = true;
+                    }
+                    dirty = false;
+                    last_flush = Instant::now();
+                }
+                let ok = !batch_err;
+                batch_err = false;
+                deliver_waiters(&mut waiters, ok, broker.as_deref());
             }
 
             // Snapshot + truncate once the segment grows past the threshold.
             if seg.len() >= snapshot_bytes {
-                let _ = seg.fsync();
+                if dirty {
+                    if let Err(e) = seg.fsync() {
+                        eprintln!("persistence: pre-snapshot WAL fsync failed: {e}");
+                        batch_err = true;
+                    }
+                    dirty = false;
+                    last_flush = Instant::now();
+                }
+                let ok = !batch_err;
+                batch_err = false;
+                deliver_waiters(&mut waiters, ok, broker.as_deref());
+
                 let old = seg.path().to_path_buf();
                 let new_gen = generation + 1;
                 // 1) Roll FIRST so subsequent records land in the new segment.
@@ -101,10 +430,25 @@ pub fn spawn_persistence(
                 // 2) Snapshot AFTER the roll captures everything up to now,
                 //    including the just-closed segment's records.
                 let snap = dir.join(format!("{}{new_gen}", persistence::SNAPSHOT_PREFIX));
-                let _ = snapshot::write_snapshot(&snap, &store);
-                // 3) Drop the superseded segment and older files.
-                let _ = std::fs::remove_file(&old);
-                persistence::prune_below(&dir, new_gen);
+                match snapshot::write_snapshot(&snap, &store) {
+                    Ok(()) => {
+                        // 3) Only remove the superseded segment and older files
+                        //    after the snapshot and its directory entry are durable.
+                        if let Err(e) = std::fs::remove_file(&old) {
+                            eprintln!("persistence: cannot remove old WAL {}: {e}", old.display());
+                        }
+                        if let Err(e) = persistence::prune_below(&dir, new_gen) {
+                            eprintln!("persistence: prune_below({new_gen}) failed: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "persistence: snapshot {} failed ({e}); keeping old WAL {}",
+                            snap.display(),
+                            old.display()
+                        );
+                    }
+                }
                 dirty = false;
             }
 
@@ -113,4 +457,82 @@ pub fn spawn_persistence(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_gate_coordinates_two_parties_and_propagates_failure() {
+        let broker = EventBroker::new((1, 1));
+
+        // 1) Both succeed -> delivers success reply once.
+        let gate_ok = SyncGate::new(2, 10, b"OK".to_vec(), b"ERR".to_vec());
+        gate_ok.complete(true, None, Some(&broker));
+        assert!(broker.drain(10).is_empty(), "one party remaining");
+        gate_ok.complete(true, None, Some(&broker));
+        assert_eq!(broker.drain(10), vec![b"OK".to_vec()]);
+
+        // 2) Persistence fails, replication succeeds -> delivers err_reply.
+        let gate_err = SyncGate::new(2, 11, b"OK".to_vec(), b"IOERR".to_vec());
+        gate_err.complete(false, None, Some(&broker));
+        assert!(broker.drain(11).is_empty());
+        gate_err.complete(true, None, Some(&broker));
+        assert_eq!(broker.drain(11), vec![b"IOERR".to_vec()]);
+
+        // 3) Override error (e.g. TimeoutException) wins over default err_reply.
+        let gate_ov = SyncGate::new(2, 12, b"OK".to_vec(), b"IOERR".to_vec());
+        gate_ov.complete(true, None, Some(&broker));
+        gate_ov.complete(false, Some(b"TIMEOUT".to_vec()), Some(&broker));
+        assert_eq!(broker.drain(12), vec![b"TIMEOUT".to_vec()]);
+    }
+
+    #[test]
+    fn deliver_waiters_propagates_fsync_failure_as_err_reply() {
+        let broker = EventBroker::new((1, 1));
+        let mut waiters = vec![
+            Waiter::Ack {
+                conn_id: 21,
+                reply: b"OK".to_vec(),
+                err_reply: b"EXPLICIT_IO_ERR".to_vec(),
+            },
+            Waiter::Ack {
+                conn_id: 22,
+                reply: vec![0u8; 20],
+                err_reply: Vec::new(),
+            },
+        ];
+        deliver_waiters(&mut waiters, false, Some(&broker));
+        assert_eq!(broker.drain(21), vec![b"EXPLICIT_IO_ERR".to_vec()]);
+        let fallback = broker.drain(22);
+        assert_eq!(fallback.len(), 1);
+        assert!(
+            fallback[0]
+                .windows(b"java.io.IOException".len())
+                .any(|w| w == b"java.io.IOException"),
+            "fallback error must encode java.io.IOException"
+        );
+    }
+
+    #[test]
+    fn persister_tracks_dropped_records_and_sync_backpressure_returns_false_when_full() {
+        let (p, _rx) = Persister::channel(2);
+        assert_eq!(p.dropped_records(), 0);
+        let d0 = Persister::thread_dropped_count();
+        p.map_put(1, 0, "m", b"k1", b"v1");
+        p.map_put(2, 0, "m", b"k2", b"v2");
+        p.map_put(3, 0, "m", b"k3", b"v3");
+        assert_eq!(p.dropped_records(), 1);
+        assert_eq!(Persister::thread_dropped_count(), d0 + 1);
+        assert!(!p.defer_until_fsync(1, b"ack".to_vec()));
+
+        let (sp, _srx) = Persister::sync_channel(2);
+        let d1 = Persister::thread_dropped_count();
+        sp.map_put(1, 0, "m", b"a", b"1");
+        sp.map_put(2, 0, "m", b"b", b"2");
+        sp.map_put(3, 0, "m", b"c", b"3");
+        assert_eq!(sp.dropped_records(), 1);
+        assert_eq!(Persister::thread_dropped_count(), d1 + 1);
+    }
 }

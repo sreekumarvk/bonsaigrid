@@ -28,7 +28,7 @@ use protocol::fixed::write_i32_le;
 use protocol::frame::{write_message, Frame, UNFRAGMENTED};
 use protocol::primitives::{data_frame, string_frame};
 use server::events::EventBroker;
-use server::handlers::{dispatch_bytes, Cfg};
+use server::handlers::{dispatch_bytes, Cfg, DispatchCtx};
 use server::membership::{Cluster, MemberInfo};
 use store::Store;
 
@@ -71,25 +71,22 @@ fn map_get_hot_path_is_zero_alloc() {
     // build it outside the loop. Admin short-circuits authorize() with no alloc.
     let mut principal = std::sync::Arc::new(security::Principal::anonymous_full());
 
+    let ctx = DispatchCtx {
+        store: &store,
+        cfg: &cfg,
+        broker: &broker,
+        schemas: &schemas,
+        cluster: &cluster,
+        replicator: None,
+        executor: &executor,
+        txn_service: &txn,
+        jet_service: &jet,
+    };
+
     // Warmup: intern the map name, settle buffers.
     for _ in 0..200 {
         out.clear();
-        dispatch_bytes(
-            &msg,
-            1,
-            &store,
-            &cfg,
-            &broker,
-            &schemas,
-            &cluster,
-            None,
-            &executor,
-            &txn,
-            &jet,
-            &mut principal,
-            None,
-            &mut out,
-        );
+        dispatch_bytes(&msg, 1, &ctx, &mut principal, None, &mut out);
     }
     assert!(
         out.windows(5).any(|w| w == b"value"),
@@ -99,22 +96,7 @@ fn map_get_hot_path_is_zero_alloc() {
     let before = ALLOCS.load(Ordering::Relaxed);
     for _ in 0..10_000 {
         out.clear();
-        dispatch_bytes(
-            &msg,
-            1,
-            &store,
-            &cfg,
-            &broker,
-            &schemas,
-            &cluster,
-            None,
-            &executor,
-            &txn,
-            &jet,
-            &mut principal,
-            None,
-            &mut out,
-        );
+        dispatch_bytes(&msg, 1, &ctx, &mut principal, None, &mut out);
     }
     let allocs = ALLOCS.load(Ordering::Relaxed) - before;
     assert_eq!(
@@ -138,22 +120,7 @@ fn map_get_hot_path_is_zero_alloc() {
     });
     for _ in 0..200 {
         out.clear();
-        dispatch_bytes(
-            &msg,
-            1,
-            &store,
-            &cfg,
-            &broker,
-            &schemas,
-            &cluster,
-            None,
-            &executor,
-            &txn,
-            &jet,
-            &mut granted,
-            None,
-            &mut out,
-        );
+        dispatch_bytes(&msg, 1, &ctx, &mut granted, None, &mut out);
     }
     assert!(
         out.windows(5).any(|w| w == b"value"),
@@ -162,22 +129,7 @@ fn map_get_hot_path_is_zero_alloc() {
     let before = ALLOCS.load(Ordering::Relaxed);
     for _ in 0..10_000 {
         out.clear();
-        dispatch_bytes(
-            &msg,
-            1,
-            &store,
-            &cfg,
-            &broker,
-            &schemas,
-            &cluster,
-            None,
-            &executor,
-            &txn,
-            &jet,
-            &mut granted,
-            None,
-            &mut out,
-        );
+        dispatch_bytes(&msg, 1, &ctx, &mut granted, None, &mut out);
     }
     let allocs = ALLOCS.load(Ordering::Relaxed) - before;
     assert_eq!(

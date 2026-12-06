@@ -1,15 +1,14 @@
-//! Durable per-target outbound buffer. Records are appended (framed, fsync'd) to
+//! Durable per-target outbound buffer. Records are appended (framed) to
 //! `records.log`; a committed cursor **per target** (target -> highest acked seq)
 //! lives in `cursors` and is fsync'd on advance. A record confirmed by *every*
-//! target is reclaimable: `reclaim()` drops it from memory and compacts it out of
-//! the log, so a long-running link doesn't grow the queue without bound. A persisted
-//! `base` (the seq before the first retained record) keeps absolute seqs — and thus
-//! the cursors — stable across compaction and reopen. Mirrors the persistence WAL
-//! discipline; a slow/lagging remote never pins a fast one.
+//! target is reclaimable: `reclaim()` drops it from memory and atomically compacts
+//! it out of the log, keeping `base` durable across crashes and reopens.
 
-use crate::record::{decode, encode, Decoded, WanRecord};
+use crate::record::{decode, encode_into, Decoded, WanRecord, MAX_WAN_RECORD_BYTES};
+use crate::wire::encode_batch_refs;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const LOG_FILE: &str = "records.log";
@@ -18,10 +17,49 @@ const BASE_FILE: &str = "base";
 /// The single-target convenience cursor (used by `ack`/`acked`/`unacked`).
 const DEFAULT_TARGET: &str = "";
 
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    File::open(dir)?.sync_all()
+}
+
+fn read_exact_or_torn(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    let mut off = 0;
+    while off < buf.len() {
+        match r.read(&mut buf[off..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn file_len_and_crc(path: &Path) -> io::Result<(u64, u32)> {
+    let f = File::open(path)?;
+    let mut r = BufReader::new(f);
+    let mut hasher = crc32fast::Hasher::new();
+    let mut len = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len += n as u64;
+    }
+    Ok((len, hasher.finalize()))
+}
+
 pub struct WanQueue {
     dir: PathBuf,
-    seg: std::fs::File,
-    records: Vec<(u64, WanRecord)>, // (seq, record); seqs are absolute (may start > 1)
+    seg: File,
+    records: Vec<(u64, WanRecord)>, // (seq, record); seqs are strictly increasing
     base_seq: u64,                  // seq of the record just before the first retained one
     next_seq: u64,
     cursors: HashMap<String, u64>, // target -> highest contiguously-acked seq
@@ -29,35 +67,88 @@ pub struct WanQueue {
 }
 
 impl WanQueue {
-    pub fn open(dir: &Path) -> std::io::Result<WanQueue> {
-        std::fs::create_dir_all(dir)?;
-        let base_seq = read_u64(&dir.join(BASE_FILE))?;
-        let mut buf = Vec::new();
-        match std::fs::File::open(dir.join(LOG_FILE)) {
-            Ok(mut f) => {
-                f.read_to_end(&mut buf)?;
+    pub fn open(dir: &Path) -> io::Result<WanQueue> {
+        fs::create_dir_all(dir)?;
+        let (base_seq, pending_log) = read_base_meta(&dir.join(BASE_FILE))?;
+
+        let log_path = dir.join(LOG_FILE);
+        let tmp_log_path = dir.join("records.tmp");
+        let _ = fs::remove_file(dir.join("base.tmp"));
+        let _ = fs::remove_file(dir.join("cursors.tmp"));
+        if tmp_log_path.exists() {
+            let committed = match pending_log {
+                Some((exp_len, exp_crc)) => file_len_and_crc(&tmp_log_path)
+                    .map(|(l, c)| l == exp_len && c == exp_crc)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if committed {
+                fs::rename(&tmp_log_path, &log_path)?;
+                fsync_dir(dir)?;
+            } else {
+                let _ = fs::remove_file(&tmp_log_path);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
         }
+        if pending_log.is_some() {
+            // Either we just completed the swap above, or the previous reclaim
+            // crashed between swapping `records.tmp -> records.log` and clearing
+            // the pending marker in `base`. Clear it now without touching `records.log`.
+            write_base_committed(dir, base_seq)?;
+        }
+
         let mut records = Vec::new();
-        let mut off = 0;
+        let mut valid_len = 0u64;
         let mut seq = base_seq;
-        while off < buf.len() {
-            match decode(&buf[off..]) {
-                Decoded::Record { rec, consumed } => {
-                    seq += 1;
-                    records.push((seq, rec));
-                    off += consumed;
+        if log_path.exists() {
+            let rw = OpenOptions::new().read(true).write(true).open(&log_path)?;
+            let file_len = rw.metadata()?.len();
+            {
+                let mut r = BufReader::new(rw.try_clone()?);
+                let mut hdr = [0u8; 8];
+                let mut frame = Vec::new();
+                loop {
+                    if !read_exact_or_torn(&mut r, &mut hdr)? {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                    if !(4 + 17..=MAX_WAN_RECORD_BYTES).contains(&len) {
+                        break;
+                    }
+                    let Some(total) = 4usize.checked_add(len) else {
+                        break;
+                    };
+                    frame.resize(total, 0);
+                    frame[..8].copy_from_slice(&hdr);
+                    if !read_exact_or_torn(&mut r, &mut frame[8..])? {
+                        break;
+                    }
+                    match decode(&frame) {
+                        Decoded::Record { rec, consumed } if consumed == total => {
+                            seq += 1;
+                            records.push((seq, rec));
+                            valid_len += total as u64;
+                        }
+                        _ => break,
+                    }
                 }
-                _ => break, // torn / short tail
+            }
+            if valid_len < file_len {
+                rw.set_len(valid_len)?;
+                rw.sync_all()?;
+                fsync_dir(dir)?;
             }
         }
+
         let cursors = read_cursors(&dir.join(CURSOR_FILE))?;
-        let seg = std::fs::OpenOptions::new()
+        let existed = log_path.exists();
+        let seg = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join(LOG_FILE))?;
+            .open(&log_path)?;
+        if !existed {
+            fsync_dir(dir)?;
+        }
+
         Ok(WanQueue {
             dir: dir.to_path_buf(),
             seg,
@@ -65,14 +156,16 @@ impl WanQueue {
             base_seq,
             next_seq: seq + 1,
             cursors,
-            bytes: off as u64,
+            bytes: valid_len,
         })
     }
 
-    pub fn append(&mut self, rec: &WanRecord) -> std::io::Result<u64> {
-        let framed = encode(rec);
+    /// Append a record to the segment buffer without fsyncing (call [`Self::sync`]
+    /// to make a batch durable).
+    pub fn append_buffered(&mut self, rec: &WanRecord) -> io::Result<u64> {
+        let mut framed = Vec::new();
+        encode_into(&mut framed, rec);
         self.seg.write_all(&framed)?;
-        self.seg.sync_data()?;
         self.bytes += framed.len() as u64;
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -80,11 +173,36 @@ impl WanQueue {
         Ok(seq)
     }
 
-    /// Register the full target set so reclaim accounts for every one (an unacked
-    /// target sits at seq 0, pinning the reclaim floor). Idempotent.
+    /// Durably flush buffered appends to disk.
+    pub fn sync(&self) -> io::Result<()> {
+        self.seg.sync_data()
+    }
+
+    /// Append a single record and fsync immediately.
+    pub fn append(&mut self, rec: &WanRecord) -> io::Result<u64> {
+        let seq = self.append_buffered(rec)?;
+        self.sync()?;
+        Ok(seq)
+    }
+
+    /// Register the active target set: prunes removed targets so they cannot
+    /// permanently pin `min_acked()`, and initializes newly added targets at
+    /// `base_seq`.
     pub fn set_targets(&mut self, targets: &[String]) {
+        let mut changed = false;
+        let prev_len = self.cursors.len();
+        self.cursors.retain(|k, _| targets.iter().any(|t| t == k));
+        if self.cursors.len() != prev_len {
+            changed = true;
+        }
         for t in targets {
-            self.cursors.entry(t.clone()).or_insert(0);
+            if !self.cursors.contains_key(t) {
+                self.cursors.insert(t.clone(), self.base_seq);
+                changed = true;
+            }
+        }
+        if changed && !self.cursors.is_empty() {
+            let _ = self.persist_cursors();
         }
     }
 
@@ -93,15 +211,32 @@ impl WanQueue {
     /// Records still unacked by `target` (its own tail).
     pub fn unacked_for(&self, target: &str) -> Vec<(u64, WanRecord)> {
         let c = self.target_acked(target);
-        self.records
-            .iter()
-            .filter(|(s, _)| *s > c)
-            .cloned()
-            .collect()
+        let start = self.records.partition_point(|(s, _)| *s <= c);
+        self.records[start..].to_vec()
+    }
+
+    /// Encode the next unacked batch (up to `max_records`) for `target` strictly
+    /// after `after_seq` without cloning `WanRecord`s. Returns `Some((up_to_seq, wire_bytes))`.
+    pub fn encode_batch_for(
+        &self,
+        target: &str,
+        after_seq: u64,
+        max_records: usize,
+    ) -> Option<(u64, Vec<u8>)> {
+        let floor = self.target_acked(target).max(after_seq);
+        let start = self.records.partition_point(|(s, _)| *s <= floor);
+        if start >= self.records.len() {
+            return None;
+        }
+        let end = (start + max_records.max(1)).min(self.records.len());
+        let slice = &self.records[start..end];
+        let up_to = slice.last()?.0;
+        let refs: Vec<&WanRecord> = slice.iter().map(|(_, r)| r).collect();
+        Some((up_to, encode_batch_refs(up_to, &refs)))
     }
 
     /// Advance `target`'s cursor and persist it.
-    pub fn ack_target(&mut self, target: &str, up_to_seq: u64) -> std::io::Result<()> {
+    pub fn ack_target(&mut self, target: &str, up_to_seq: u64) -> io::Result<()> {
         let capped = up_to_seq.min(self.next_seq.saturating_sub(1));
         let cur = self.cursors.entry(target.to_string()).or_insert(0);
         if capped > *cur {
@@ -116,38 +251,118 @@ impl WanQueue {
     }
 
     /// Lowest cursor across all known targets — records at or below it are confirmed
-    /// everywhere (reclaimable). 0 if no target has acked yet.
+    /// everywhere (reclaimable). 0 if no target is registered.
     pub fn min_acked(&self) -> u64 {
         self.cursors.values().copied().min().unwrap_or(0)
     }
 
     /// Drop records confirmed by every known target from memory and the on-disk log,
-    /// advancing the durable base. Safe: `set_targets` ensures a not-yet-acked target
-    /// keeps the floor at its cursor. Returns how many records were reclaimed.
-    pub fn reclaim(&mut self) -> std::io::Result<usize> {
+    /// advancing the durable base atomically. Returns how many records were reclaimed.
+    pub fn reclaim(&mut self) -> io::Result<usize> {
         let floor = self.min_acked();
         if floor <= self.base_seq {
             return Ok(0);
         }
+        self.reclaim_up_to(floor)
+    }
+
+    /// Drop oldest records under `Backpressure::DropOldest` until the durable
+    /// segment size is strictly below `max_bytes` (or at least 1 record if `bytes >= max_bytes`),
+    /// advancing real target cursors without polluting `DEFAULT_TARGET`.
+    pub fn drop_oldest_for_limit(&mut self, max_bytes: u64) -> io::Result<usize> {
+        if !self.would_exceed(max_bytes) || self.records.is_empty() {
+            return Ok(0);
+        }
+        let mut remaining = self.bytes;
+        let mut drop_up_to = self.base_seq;
+        let mut scratch = Vec::new();
+        for (seq, rec) in &self.records {
+            scratch.clear();
+            encode_into(&mut scratch, rec);
+            remaining = remaining.saturating_sub(scratch.len() as u64);
+            drop_up_to = *seq;
+            if remaining < max_bytes {
+                break;
+            }
+        }
+        if drop_up_to <= self.base_seq {
+            return Ok(0);
+        }
+        if !self.cursors.is_empty() {
+            let mut changed = false;
+            for cur in self.cursors.values_mut() {
+                if *cur < drop_up_to {
+                    *cur = drop_up_to;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.persist_cursors()?;
+            }
+        }
+        self.reclaim_up_to(drop_up_to)
+    }
+
+    fn reclaim_up_to(&mut self, floor: u64) -> io::Result<usize> {
+        if floor <= self.base_seq {
+            return Ok(0);
+        }
+        let tmp_log = self.dir.join("records.tmp");
+        let tmp_base = self.dir.join("base.tmp");
+        let log_path = self.dir.join(LOG_FILE);
+        let base_path = self.dir.join(BASE_FILE);
+
+        // 1) Write compacted log to `records.tmp` and fsync it.
+        let mut compacted_bytes = 0u64;
+        let mut hasher = crc32fast::Hasher::new();
+        {
+            let f = File::create(&tmp_log)?;
+            let mut bw = BufWriter::new(f);
+            let mut framed = Vec::new();
+            for (seq, rec) in &self.records {
+                if *seq > floor {
+                    framed.clear();
+                    encode_into(&mut framed, rec);
+                    bw.write_all(&framed)?;
+                    hasher.update(&framed);
+                    compacted_bytes += framed.len() as u64;
+                }
+            }
+            bw.flush()?;
+            bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        }
+        let compacted_crc = hasher.finalize();
+
+        // 2) Atomically commit `base` (`base.tmp -> sync_all -> rename -> fsync_dir`)
+        //    recording `(floor, compacted_bytes, compacted_crc)` so a crash before
+        //    the `records.tmp -> records.log` rename completes cleanly on reopen.
+        {
+            let mut f = File::create(&tmp_base)?;
+            let mut meta = [0u8; 20];
+            meta[0..8].copy_from_slice(&floor.to_le_bytes());
+            meta[8..16].copy_from_slice(&compacted_bytes.to_le_bytes());
+            meta[16..20].copy_from_slice(&compacted_crc.to_le_bytes());
+            f.write_all(&meta)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_base, &base_path)?;
+        fsync_dir(&self.dir)?;
+
+        // 3) Atomically swap `records.tmp -> records.log` and fsync_dir.
+        fs::rename(&tmp_log, &log_path)?;
+        fsync_dir(&self.dir)?;
+
+        // 4) Clear the pending marker in `base` so a future crash while creating
+        //    an empty `records.tmp` cannot match stale `(0, 0)` metadata.
+        write_base_committed(&self.dir, floor)?;
+
+        // 5) Reopen append handle and update in-memory state only after disk is durable.
+        let seg = OpenOptions::new().append(true).open(&log_path)?;
         let before = self.records.len();
         self.records.retain(|(s, _)| *s > floor);
-        // Rewrite the log with only the retained records (atomic tmp + rename).
-        let tmp = self.dir.join("records.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        let mut bytes = 0u64;
-        for (_, rec) in &self.records {
-            let framed = encode(rec);
-            f.write_all(&framed)?;
-            bytes += framed.len() as u64;
-        }
-        f.sync_data()?;
-        std::fs::rename(&tmp, self.dir.join(LOG_FILE))?;
         self.base_seq = floor;
-        write_u64(&self.dir.join(BASE_FILE), self.base_seq)?;
-        self.seg = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.dir.join(LOG_FILE))?;
-        self.bytes = bytes;
+        self.bytes = compacted_bytes;
+        self.seg = seg;
         Ok(before - self.records.len())
     }
 
@@ -155,7 +370,7 @@ impl WanQueue {
     pub fn unacked(&self) -> Vec<(u64, WanRecord)> {
         self.unacked_for(DEFAULT_TARGET)
     }
-    pub fn ack(&mut self, up_to_seq: u64) -> std::io::Result<()> {
+    pub fn ack(&mut self, up_to_seq: u64) -> io::Result<()> {
         self.ack_target(DEFAULT_TARGET, up_to_seq)
     }
     pub fn acked(&self) -> u64 {
@@ -165,7 +380,8 @@ impl WanQueue {
     /// Count of records not yet confirmed by every target.
     pub fn len(&self) -> usize {
         let c = self.min_acked();
-        self.records.iter().filter(|(s, _)| *s > c).count()
+        let start = self.records.partition_point(|(s, _)| *s <= c);
+        self.records.len() - start
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -179,57 +395,76 @@ impl WanQueue {
         self.bytes >= max_bytes
     }
 
-    fn persist_cursors(&self) -> std::io::Result<()> {
+    fn persist_cursors(&self) -> io::Result<()> {
         let mut b = Vec::new();
         for (t, s) in &self.cursors {
-            b.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            let len = u32::try_from(t.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "target name exceeds u32")
+            })?;
+            b.extend_from_slice(&len.to_le_bytes());
             b.extend_from_slice(t.as_bytes());
             b.extend_from_slice(&s.to_le_bytes());
         }
         let tmp = self.dir.join("cursors.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&b)?;
-        f.sync_data()?;
-        std::fs::rename(&tmp, self.dir.join(CURSOR_FILE))
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&b)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, self.dir.join(CURSOR_FILE))?;
+        fsync_dir(&self.dir)
     }
 }
 
-fn read_cursors(path: &Path) -> std::io::Result<HashMap<String, u64>> {
-    let b = match std::fs::read(path) {
+fn read_cursors(path: &Path) -> io::Result<HashMap<String, u64>> {
+    let b = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(e) => return Err(e),
     };
     let mut m = HashMap::new();
-    let mut p = 0;
-    while p + 4 <= b.len() {
-        let n = u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) as usize;
-        p += 4;
-        if p + n + 8 > b.len() {
-            break; // torn tail
+    let mut p = 0usize;
+    while let Some(hdr_end) = p.checked_add(4) {
+        if hdr_end > b.len() {
+            break;
         }
-        let target = String::from_utf8_lossy(&b[p..p + n]).into_owned();
-        p += n;
-        let seq = u64::from_le_bytes(b[p..p + 8].try_into().unwrap());
-        p += 8;
+        let n = u32::from_le_bytes(b[p..hdr_end].try_into().unwrap()) as usize;
+        let Some(rec_end) = hdr_end.checked_add(n).and_then(|x| x.checked_add(8)) else {
+            break;
+        };
+        if rec_end > b.len() {
+            break;
+        }
+        let target = String::from_utf8_lossy(&b[hdr_end..hdr_end + n]).into_owned();
+        let seq = u64::from_le_bytes(b[hdr_end + n..rec_end].try_into().unwrap());
         m.insert(target, seq);
+        p = rec_end;
     }
     Ok(m)
 }
 
-fn read_u64(path: &Path) -> std::io::Result<u64> {
-    match std::fs::read(path) {
-        Ok(b) if b.len() >= 8 => Ok(u64::from_le_bytes(b[0..8].try_into().unwrap())),
-        Ok(_) => Ok(0),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
+fn write_base_committed(dir: &Path, base_seq: u64) -> io::Result<()> {
+    let tmp_base = dir.join("base.tmp");
+    {
+        let mut f = File::create(&tmp_base)?;
+        f.write_all(&base_seq.to_le_bytes())?;
+        f.sync_all()?;
     }
+    fs::rename(&tmp_base, dir.join(BASE_FILE))?;
+    fsync_dir(dir)
 }
 
-fn write_u64(path: &Path, v: u64) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(&v.to_le_bytes())?;
-    f.sync_data()?;
-    std::fs::rename(&tmp, path)
+fn read_base_meta(path: &Path) -> io::Result<(u64, Option<(u64, u32)>)> {
+    match fs::read(path) {
+        Ok(b) if b.len() >= 20 => {
+            let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            let crc = u32::from_le_bytes(b[16..20].try_into().unwrap());
+            Ok((base, Some((len, crc))))
+        }
+        Ok(b) if b.len() >= 8 => Ok((u64::from_le_bytes(b[0..8].try_into().unwrap()), None)),
+        Ok(_) => Ok((0, None)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((0, None)),
+        Err(e) => Err(e),
+    }
 }

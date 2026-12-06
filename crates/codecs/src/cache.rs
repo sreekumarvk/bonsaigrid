@@ -1,21 +1,21 @@
-use protocol::fixed::{read_i32_le, write_i32_le};
+use protocol::fixed::{try_read_i32_le, write_i32_le};
 use protocol::frame::Frame;
 use protocol::primitives::{data_frame, decode_string, initial_frame, null_frame};
 
-pub fn decode_cache_put(frames: &[Frame]) -> (String, Vec<u8>, Vec<u8>, bool) {
-    let c = &frames[0].content;
-    let get = c[16] == 1;
-    let _completion_id = read_i32_le(c, 17);
-    let name = decode_string(&frames[1]);
-    let key = frames[2].content.clone();
-    let value = frames[3].content.clone();
-    (name, key, value, get)
+pub fn decode_cache_put(frames: &[Frame]) -> Option<(String, Vec<u8>, Vec<u8>, bool)> {
+    let c = &frames.first()?.content;
+    let get = *c.get(16)? == 1;
+    let _completion_id = try_read_i32_le(c, 17)?;
+    let name = decode_string(frames.get(1)?).ok()?;
+    let key = frames.get(2)?.content.clone();
+    let value = frames.get(3)?.content.clone();
+    Some((name, key, value, get))
 }
 
-pub fn decode_cache_get(frames: &[Frame]) -> (String, Vec<u8>) {
-    let name = decode_string(&frames[1]);
-    let key = frames[2].content.clone();
-    (name, key)
+pub fn decode_cache_get(frames: &[Frame]) -> Option<(String, Vec<u8>)> {
+    let name = decode_string(frames.get(1)?).ok()?;
+    let key = frames.get(2)?.content.clone();
+    Some((name, key))
 }
 
 pub fn encode_cache_put_response(old: Option<&[u8]>) -> Vec<Frame> {
@@ -38,15 +38,14 @@ pub fn encode_cache_get_response(val: Option<&[u8]>) -> Vec<Frame> {
     }
 }
 
-pub fn decode_cache_remove(frames: &[Frame]) -> (String, Vec<u8>, Option<Vec<u8>>) {
-    let name = decode_string(&frames[1]);
-    let key = frames[2].content.clone();
-    let current_val = if frames.len() > 3 && !frames[3].content.is_empty() {
-        Some(frames[3].content.clone())
-    } else {
-        None
-    };
-    (name, key, current_val)
+pub fn decode_cache_remove(frames: &[Frame]) -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    let name = decode_string(frames.get(1)?).ok()?;
+    let key = frames.get(2)?.content.clone();
+    let current_val = frames
+        .get(3)
+        .filter(|f| !f.is_null() && !f.content.is_empty())
+        .map(|f| f.content.clone());
+    Some((name, key, current_val))
 }
 
 pub fn encode_cache_remove_response(removed: bool) -> Vec<Frame> {

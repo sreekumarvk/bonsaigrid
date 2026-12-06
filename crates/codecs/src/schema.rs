@@ -5,27 +5,54 @@
 //!   FieldDescriptor = BEGIN, initial[kind i32 @0], fieldName(string), END
 //!   List<T>         = BEGIN, items..., END   (ListMultiFrame)
 
-use protocol::fixed::{read_i32_le, write_i32_le, write_uuid};
+use protocol::fixed::{try_read_i32_le, write_i32_le, write_uuid};
 use protocol::frame::Frame;
 use protocol::primitives::{decode_string, initial_frame};
 use serialization::schema::{FieldDescriptor, Schema};
 
+pub const MAX_SCHEMA_FIELDS: usize = 65_536;
+
 /// Decode a `Schema` whose BEGIN frame is at `start` (e.g. `start = 1` for a
 /// ClientSendSchema request, right after the header frame).
-pub fn decode_schema(frames: &[Frame], start: usize) -> Schema {
-    // frames[start] = schema BEGIN
-    let type_name = decode_string(&frames[start + 1]);
-    // frames[start + 2] = field-list BEGIN; fields start at start + 3.
-    let mut i = start + 3;
+pub fn decode_schema(frames: &[Frame], start: usize) -> Option<Schema> {
+    if !frames.get(start)?.is_begin() {
+        return None;
+    }
+    let name_idx = start.checked_add(1)?;
+    let list_begin_idx = start.checked_add(2)?;
+    let mut i = start.checked_add(3)?;
+    let type_name = decode_string(frames.get(name_idx)?).ok()?;
+    if !frames.get(list_begin_idx)?.is_begin() {
+        return None;
+    }
     let mut fields = Vec::new();
     while i < frames.len() && !frames[i].is_end() {
+        if fields.len() >= MAX_SCHEMA_FIELDS {
+            return None;
+        }
         // FieldDescriptor = BEGIN(i), initial[kind@0](i+1), fieldName(i+2), END(i+3)
-        let kind = read_i32_le(&frames[i + 1].content, 0);
-        let name = decode_string(&frames[i + 2]);
+        if !frames.get(i)?.is_begin() {
+            return None;
+        }
+        let kind_idx = i.checked_add(1)?;
+        let fname_idx = i.checked_add(2)?;
+        let end_idx = i.checked_add(3)?;
+        let kind = try_read_i32_le(&frames.get(kind_idx)?.content, 0)?;
+        let name = decode_string(frames.get(fname_idx)?).ok()?;
+        if !frames.get(end_idx)?.is_end() {
+            return None;
+        }
         fields.push(FieldDescriptor::new(name, kind));
-        i += 4;
+        i = i.checked_add(4)?;
     }
-    Schema::new(type_name, fields)
+    if !frames.get(i)?.is_end() {
+        return None;
+    }
+    let schema_end_idx = i.checked_add(1)?;
+    if !frames.get(schema_end_idx)?.is_end() {
+        return None;
+    }
+    Some(Schema::new(type_name, fields))
 }
 
 /// Encode a `Schema` custom type (BEGIN, typeName, field list, END) into `out`.
@@ -117,7 +144,7 @@ mod tests {
         frames.push(end_frame()); // list END
         frames.push(end_frame()); // schema END
 
-        let s = decode_schema(&frames, 1);
+        let s = decode_schema(&frames, 1).unwrap();
         assert_eq!(s.type_name, "person");
         assert_eq!(s.fields.len(), 2);
         // Schema::new sorts fields by name; look them up by name.

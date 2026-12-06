@@ -11,8 +11,41 @@
 
 use codecs::map::{encode_entry_event, encode_invalidation_event, encode_topic_event};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// RAII wrapper around a Linux non-blocking `eventfd(2)` used to wake an
+/// `io_uring` reactor thread immediately when cross-thread events or async auth
+/// completions arrive.
+pub struct EventFd {
+    fd: RawFd,
+}
+
+impl EventFd {
+    pub fn new() -> std::io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn notify(&self) {
+        let val: u64 = 1;
+        let _ = unsafe { libc::write(self.fd, (&val as *const u64).cast(), 8) };
+    }
+}
+
+impl Drop for EventFd {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
 
 struct Listener {
     conn_id: u64,
@@ -39,6 +72,8 @@ pub struct EventBroker {
     inner: Mutex<Inner>,
     member_uuid: (i64, i64),
     nc_seq: AtomicI64, // monotonic invalidation sequence
+    has_wakeups: AtomicBool,
+    wakeups: Mutex<Vec<Weak<EventFd>>>,
 }
 
 impl EventBroker {
@@ -53,6 +88,46 @@ impl EventBroker {
             }),
             member_uuid,
             nc_seq: AtomicI64::new(1),
+            has_wakeups: AtomicBool::new(false),
+            wakeups: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn register_wakeup(&self, efd: &Arc<EventFd>) {
+        let mut g = self.wakeups.lock().unwrap();
+        g.retain(|w| w.strong_count() > 0);
+        if !g
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|e| e.raw_fd() == efd.raw_fd()))
+        {
+            g.push(Arc::downgrade(efd));
+        }
+        self.has_wakeups.store(true, Ordering::Release);
+    }
+
+    pub fn unregister_wakeup(&self, fd: RawFd) {
+        let mut g = self.wakeups.lock().unwrap();
+        g.retain(|w| w.upgrade().is_some_and(|e| e.raw_fd() != fd));
+        if g.is_empty() {
+            self.has_wakeups.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn wake_reactors(&self) {
+        if !self.has_wakeups.load(Ordering::Acquire) {
+            return;
+        }
+        let mut g = self.wakeups.lock().unwrap();
+        g.retain(|w| {
+            if let Some(efd) = w.upgrade() {
+                efd.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if g.is_empty() {
+            self.has_wakeups.store(false, Ordering::Release);
         }
     }
 
@@ -80,21 +155,28 @@ impl EventBroker {
     pub fn invalidate(&self, map: &str, key: &[u8]) {
         let seq = self.nc_seq.fetch_add(1, Ordering::Relaxed);
         let uuid = self.member_uuid;
-        let mut g = self.inner.lock().unwrap();
-        let Some(subs) = g.near_caches.get(map) else {
-            return;
+        let queued = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(subs) = g.near_caches.get(map) else {
+                return;
+            };
+            let to_queue: Vec<(u64, Vec<u8>)> = subs
+                .iter()
+                .map(|s| {
+                    (
+                        s.conn_id,
+                        encode_invalidation_event(s.corr, uuid, uuid, seq, key),
+                    )
+                })
+                .collect();
+            let any = !to_queue.is_empty();
+            for (conn_id, bytes) in to_queue {
+                g.queues.entry(conn_id).or_default().push(bytes);
+            }
+            any
         };
-        let to_queue: Vec<(u64, Vec<u8>)> = subs
-            .iter()
-            .map(|s| {
-                (
-                    s.conn_id,
-                    encode_invalidation_event(s.corr, uuid, uuid, seq, key),
-                )
-            })
-            .collect();
-        for (conn_id, bytes) in to_queue {
-            g.queues.entry(conn_id).or_default().push(bytes);
+        if queued {
+            self.wake_reactors();
         }
     }
 
@@ -159,43 +241,50 @@ impl EventBroker {
         old: Option<&[u8]>,
         schemas: &serialization::schema::SchemaService,
     ) {
-        let mut g = self.inner.lock().unwrap();
-        let uuid = self.member_uuid;
-        let Some(listeners) = g.listeners.get(map) else {
-            return;
-        };
-        // Encode per listener (each needs its own correlation id), then queue.
-        let mut to_queue: Vec<(u64, Vec<u8>)> = Vec::new();
-        for l in listeners {
-            if event_type & l.flags == 0 {
-                continue;
-            }
-            if let Some(pred) = &l.predicate {
-                // If the predicate doesn't match the new value (or old for remove), skip.
-                let val_to_check = if event_type == codecs::map::REMOVED {
-                    old
-                } else {
-                    value
-                };
-                if let Some(v) = val_to_check {
-                    let ex = serialization::compact::AutoExtractor;
-                    if !query::eval(pred, v, schemas, &ex) {
-                        continue;
-                    }
-                } else {
-                    continue; // can't evaluate without value
-                }
-            }
-            let (v, o) = if l.include_value {
-                (value, old)
-            } else {
-                (None, None)
+        let queued = {
+            let mut g = self.inner.lock().unwrap();
+            let uuid = self.member_uuid;
+            let Some(listeners) = g.listeners.get(map) else {
+                return;
             };
-            let bytes = encode_entry_event(l.corr, event_type, uuid, Some(key), v, o);
-            to_queue.push((l.conn_id, bytes));
-        }
-        for (conn_id, bytes) in to_queue {
-            g.queues.entry(conn_id).or_default().push(bytes);
+            // Encode per listener (each needs its own correlation id), then queue.
+            let mut to_queue: Vec<(u64, Vec<u8>)> = Vec::new();
+            for l in listeners {
+                if event_type & l.flags == 0 {
+                    continue;
+                }
+                if let Some(pred) = &l.predicate {
+                    // If the predicate doesn't match the new value (or old for remove), skip.
+                    let val_to_check = if event_type == codecs::map::REMOVED {
+                        old
+                    } else {
+                        value
+                    };
+                    if let Some(v) = val_to_check {
+                        let ex = serialization::compact::AutoExtractor;
+                        if !query::eval(pred, v, schemas, &ex) {
+                            continue;
+                        }
+                    } else {
+                        continue; // can't evaluate without value
+                    }
+                }
+                let (v, o) = if l.include_value {
+                    (value, old)
+                } else {
+                    (None, None)
+                };
+                let bytes = encode_entry_event(l.corr, event_type, uuid, Some(key), v, o);
+                to_queue.push((l.conn_id, bytes));
+            }
+            let any = !to_queue.is_empty();
+            for (conn_id, bytes) in to_queue {
+                g.queues.entry(conn_id).or_default().push(bytes);
+            }
+            any
+        };
+        if queued {
+            self.wake_reactors();
         }
     }
 
@@ -211,30 +300,40 @@ impl EventBroker {
     }
 
     pub fn publish_topic(&self, name: &str, item: &[u8]) {
-        let mut g = self.inner.lock().unwrap();
-        let uuid = self.member_uuid;
-        let Some(subs) = g.topics.get(name) else {
-            return;
+        let queued = {
+            let mut g = self.inner.lock().unwrap();
+            let uuid = self.member_uuid;
+            let Some(subs) = g.topics.get(name) else {
+                return;
+            };
+            let to_queue: Vec<(u64, Vec<u8>)> = subs
+                .iter()
+                .map(|s| (s.conn_id, encode_topic_event(s.corr, 0, uuid, item)))
+                .collect();
+            let any = !to_queue.is_empty();
+            for (conn_id, bytes) in to_queue {
+                g.queues.entry(conn_id).or_default().push(bytes);
+            }
+            any
         };
-        let to_queue: Vec<(u64, Vec<u8>)> = subs
-            .iter()
-            .map(|s| (s.conn_id, encode_topic_event(s.corr, 0, uuid, item)))
-            .collect();
-        for (conn_id, bytes) in to_queue {
-            g.queues.entry(conn_id).or_default().push(bytes);
+        if queued {
+            self.wake_reactors();
         }
     }
 
     /// Queue an already-encoded message for a connection (e.g. a deferred
     /// blocking-lock grant). Delivered by the reactor like any other event.
     pub fn enqueue(&self, conn_id: u64, bytes: Vec<u8>) {
-        self.inner
-            .lock()
-            .unwrap()
-            .queues
-            .entry(conn_id)
-            .or_default()
-            .push(bytes);
+        {
+            self.inner
+                .lock()
+                .unwrap()
+                .queues
+                .entry(conn_id)
+                .or_default()
+                .push(bytes);
+        }
+        self.wake_reactors();
     }
 
     // ---- Cluster-view listeners (membership-change push) ----

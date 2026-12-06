@@ -2,20 +2,36 @@
 //! Header offsets in the initial frame content: type @0 (i32), correlationId @4 (i64),
 //! partitionId @12 (i32, requests) / backupAcks @12 (u8, responses).
 
-use crate::fixed::{read_i32_le, read_i64_le, write_i64_le};
+use crate::fixed::{try_read_i32_le, try_read_i64_le, try_write_i64_le};
 use crate::frame::Frame;
 
+pub fn try_msg_type(frames: &[Frame]) -> Option<i32> {
+    try_read_i32_le(&frames.first()?.content, 0)
+}
+pub fn try_correlation_id(frames: &[Frame]) -> Option<i64> {
+    try_read_i64_le(&frames.first()?.content, 4)
+}
+pub fn try_set_correlation_id(frames: &mut [Frame], id: i64) -> bool {
+    let Some(first) = frames.first_mut() else {
+        return false;
+    };
+    try_write_i64_le(&mut first.content, 4, id)
+}
+pub fn try_partition_id(frames: &[Frame]) -> Option<i32> {
+    try_read_i32_le(&frames.first()?.content, 12)
+}
+
 pub fn msg_type(frames: &[Frame]) -> i32 {
-    read_i32_le(&frames[0].content, 0)
+    try_msg_type(frames).unwrap_or(0)
 }
 pub fn correlation_id(frames: &[Frame]) -> i64 {
-    read_i64_le(&frames[0].content, 4)
+    try_correlation_id(frames).unwrap_or(0)
 }
 pub fn set_correlation_id(frames: &mut [Frame], id: i64) {
-    write_i64_le(&mut frames[0].content, 4, id);
+    let _ = try_set_correlation_id(frames, id);
 }
 pub fn partition_id(frames: &[Frame]) -> i32 {
-    read_i32_le(&frames[0].content, 12)
+    try_partition_id(frames).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -46,5 +62,25 @@ mod tests {
         }];
         set_correlation_id(&mut frames, 99);
         assert_eq!(correlation_id(&frames), 99);
+    }
+
+    #[test]
+    fn empty_or_short_frames_do_not_panic() {
+        let mut empty: Vec<Frame> = Vec::new();
+        assert_eq!(try_msg_type(&empty), None);
+        assert_eq!(try_correlation_id(&empty), None);
+        assert_eq!(try_partition_id(&empty), None);
+        assert!(!try_set_correlation_id(&mut empty, 5));
+        assert_eq!(msg_type(&empty), 0);
+
+        let mut short = vec![Frame {
+            flags: UNFRAGMENTED,
+            content: vec![1, 2],
+        }];
+        assert_eq!(try_msg_type(&short), None);
+        assert_eq!(try_correlation_id(&short), None);
+        assert_eq!(try_partition_id(&short), None);
+        assert!(!try_set_correlation_id(&mut short, 5));
+        set_correlation_id(&mut short, 5);
     }
 }

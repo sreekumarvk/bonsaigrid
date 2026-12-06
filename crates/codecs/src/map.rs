@@ -4,7 +4,7 @@
 //! key (Data), value (Data). Get request: threadId@16; var-frames: name, key.
 //! Responses carry a single nullable Data (the previous/looked-up value).
 
-use protocol::fixed::{read_i32_le, read_i64_le, write_i32_le, write_i64_le, write_uuid};
+use protocol::fixed::{try_read_i32_le, try_read_i64_le, write_i32_le, write_i64_le, write_uuid};
 use protocol::frame::{write_message, Frame, IS_EVENT, UNFRAGMENTED};
 use protocol::primitives::{data_frame, decode_string, initial_frame, null_frame};
 
@@ -15,27 +15,30 @@ pub const UPDATED: i32 = 4;
 
 /// MapAddEntryListener request (71936): includeValue@16, listenerFlags@17,
 /// localOnly@21; var-frame name. Returns (name, flags, include_value).
-pub fn decode_add_entry_listener(frames: &[Frame]) -> (String, i32, bool) {
-    let c = &frames[0].content;
-    let include_value = c[16] == 1;
-    let flags = read_i32_le(c, 17);
-    (decode_string(&frames[1]), flags, include_value)
+pub fn decode_add_entry_listener(frames: &[Frame]) -> Option<(String, i32, bool)> {
+    let c = &frames.first()?.content;
+    let include_value = *c.get(16)? == 1;
+    let flags = try_read_i32_le(c, 17)?;
+    let name = decode_string(frames.get(1)?).ok()?;
+    Some((name, flags, include_value))
 }
 
-pub fn decode_add_entry_listener_with_predicate(frames: &[Frame]) -> (String, i32, bool, &[u8]) {
-    let c = &frames[0].content;
-    let include_value = c[16] == 1;
-    let flags = read_i32_le(c, 17);
-    let name = decode_string(&frames[1]);
-    let predicate = &frames[2].content;
-    (name, flags, include_value, predicate)
+pub fn decode_add_entry_listener_with_predicate(
+    frames: &[Frame],
+) -> Option<(String, i32, bool, &[u8])> {
+    let c = &frames.first()?.content;
+    let include_value = *c.get(16)? == 1;
+    let flags = try_read_i32_le(c, 17)?;
+    let name = decode_string(frames.get(1)?).ok()?;
+    let predicate = &frames.get(2)?.content;
+    Some((name, flags, include_value, predicate))
 }
 
-pub fn decode_add_partition_lost_listener(frames: &[Frame]) -> (String, bool) {
-    let c = &frames[0].content;
-    let local_only = c[16] == 1;
-    let name = decode_string(&frames[1]);
-    (name, local_only)
+pub fn decode_add_partition_lost_listener(frames: &[Frame]) -> Option<(String, bool)> {
+    let c = &frames.first()?.content;
+    let local_only = *c.get(16)? == 1;
+    let name = decode_string(frames.get(1)?).ok()?;
+    Some((name, local_only))
 }
 
 fn push_nullable(frames: &mut Vec<Frame>, v: Option<&[u8]>) {
@@ -75,31 +78,45 @@ pub fn encode_entry_event(
 }
 
 /// name-only request (Size/IsEmpty/Clear/KeySet/Values/EntrySet): map name @[1].
-pub fn decode_name(frames: &[Frame]) -> String {
-    decode_string(&frames[1])
+pub fn decode_name(frames: &[Frame]) -> Option<String> {
+    decode_string(frames.get(1)?).ok()
 }
 
 /// Decode a `List<Data>` starting at frame `start` (frames[start] is BEGIN).
-pub fn decode_data_list(frames: &[Frame], start: usize) -> Vec<Vec<u8>> {
+pub fn decode_data_list(frames: &[Frame], start: usize) -> Option<Vec<Vec<u8>>> {
+    if !frames.get(start)?.is_begin() {
+        return None;
+    }
     let mut out = Vec::new();
-    let mut i = start + 1; // skip BEGIN
+    let mut i = start.checked_add(1)?; // skip BEGIN
     while i < frames.len() && !frames[i].is_end() {
         out.push(frames[i].content.clone());
         i += 1;
     }
-    out
+    if !frames.get(i)?.is_end() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Decode an `EntryList<Data,Data>` starting at frame `start` (BEGIN, then
 /// key,value pairs, END).
-pub fn decode_entry_list(frames: &[Frame], start: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut i = start + 1; // skip BEGIN
-    while i + 1 < frames.len() && !frames[i].is_end() {
-        out.push((frames[i].content.clone(), frames[i + 1].content.clone()));
-        i += 2;
+pub fn decode_entry_list(frames: &[Frame], start: usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    if !frames.get(start)?.is_begin() {
+        return None;
     }
-    out
+    let mut out = Vec::new();
+    let mut i = start.checked_add(1)?; // skip BEGIN
+    while i < frames.len() && !frames[i].is_end() {
+        let next = i.checked_add(1)?;
+        let v = frames.get(next)?;
+        out.push((frames[i].content.clone(), v.content.clone()));
+        i = i.checked_add(2)?;
+    }
+    if !frames.get(i)?.is_end() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Response carrying a `List<Data>` (KeySet/Values).
@@ -128,13 +145,19 @@ pub fn encode_entry_list_response(msg_type: i32, entries: &[(Vec<u8>, Vec<u8>)])
 }
 
 /// name + value request (ContainsValue / SetAdd / QueueOffer): no threadId.
-pub fn decode_name_value(frames: &[Frame]) -> (String, Vec<u8>) {
-    (decode_string(&frames[1]), frames[2].content.clone())
+pub fn decode_name_value(frames: &[Frame]) -> Option<(String, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+    ))
 }
 
 /// name + key request (MultiMapGet / Lock): key is the data frame @[2].
-pub fn decode_name_key(frames: &[Frame]) -> (String, Vec<u8>) {
-    (decode_string(&frames[1]), frames[2].content.clone())
+pub fn decode_name_key(frames: &[Frame]) -> Option<(String, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+    ))
 }
 
 /// Near-cache invalidation event (81666): sourceUuid@16, partitionUuid@33,
@@ -205,13 +228,14 @@ pub struct ReplaceRequest {
     pub thread_id: i64,
 }
 
-pub fn decode_replace(frames: &[Frame]) -> ReplaceRequest {
-    ReplaceRequest {
-        thread_id: read_i64_le(&frames[0].content, 16),
-        name: decode_string(&frames[1]),
-        key: frames[2].content.clone(),
-        value: frames[3].content.clone(),
-    }
+pub fn decode_replace(frames: &[Frame]) -> Option<ReplaceRequest> {
+    let initial = &frames.first()?.content;
+    Some(ReplaceRequest {
+        thread_id: try_read_i64_le(initial, 16)?,
+        name: decode_string(frames.get(1)?).ok()?,
+        key: frames.get(2)?.content.clone(),
+        value: frames.get(3)?.content.clone(),
+    })
 }
 
 /// Response carrying a single nullable Data (remove/putIfAbsent/replace).
@@ -288,15 +312,15 @@ pub struct PutRequest {
     pub ttl: i64,
 }
 
-pub fn decode_put(frames: &[Frame]) -> PutRequest {
-    let initial = &frames[0].content;
-    PutRequest {
-        thread_id: read_i64_le(initial, 16),
-        ttl: read_i64_le(initial, 24),
-        name: decode_string(&frames[1]),
-        key: frames[2].content.clone(),
-        value: frames[3].content.clone(),
-    }
+pub fn decode_put(frames: &[Frame]) -> Option<PutRequest> {
+    let initial = &frames.first()?.content;
+    Some(PutRequest {
+        thread_id: try_read_i64_le(initial, 16)?,
+        ttl: try_read_i64_le(initial, 24)?,
+        name: decode_string(frames.get(1)?).ok()?,
+        key: frames.get(2)?.content.clone(),
+        value: frames.get(3)?.content.clone(),
+    })
 }
 
 pub struct GetRequest {
@@ -305,13 +329,13 @@ pub struct GetRequest {
     pub thread_id: i64,
 }
 
-pub fn decode_get(frames: &[Frame]) -> GetRequest {
-    let initial = &frames[0].content;
-    GetRequest {
-        thread_id: read_i64_le(initial, 16),
-        name: decode_string(&frames[1]),
-        key: frames[2].content.clone(),
-    }
+pub fn decode_get(frames: &[Frame]) -> Option<GetRequest> {
+    let initial = &frames.first()?.content;
+    Some(GetRequest {
+        thread_id: try_read_i64_le(initial, 16)?,
+        name: decode_string(frames.get(1)?).ok()?,
+        key: frames.get(2)?.content.clone(),
+    })
 }
 
 fn response(msg_type: i32, value: Option<&[u8]>) -> Vec<Frame> {
@@ -334,14 +358,12 @@ pub fn encode_get_response(val: Option<&[u8]>) -> Vec<Frame> {
 }
 
 /// Decode MapAddIndex request. Returns (map_name, type, attributes).
-pub fn decode_add_index(frames: &[Frame]) -> (String, i32, Vec<String>) {
-    use protocol::fixed::read_i32_le;
-    let map_name = decode_string(&frames[1]);
-    let ty = if frames.len() > 3 && frames[3].content.len() >= 4 {
-        read_i32_le(&frames[3].content, 0)
-    } else {
-        0
-    };
+pub fn decode_add_index(frames: &[Frame]) -> Option<(String, i32, Vec<String>)> {
+    let map_name = decode_string(frames.get(1)?).ok()?;
+    let ty = frames
+        .get(3)
+        .and_then(|f| try_read_i32_le(&f.content, 0))
+        .unwrap_or(0);
     let mut attributes = Vec::new();
     let mut idx = 6;
     while idx < frames.len() {
@@ -349,11 +371,11 @@ pub fn decode_add_index(frames: &[Frame]) -> (String, i32, Vec<String>) {
             break;
         }
         if !frames[idx].is_null() {
-            attributes.push(decode_string(&frames[idx]));
+            attributes.push(decode_string(&frames[idx]).ok()?);
         }
         idx += 1;
     }
-    (map_name, ty, attributes)
+    Some((map_name, ty, attributes))
 }
 
 pub fn encode_add_index_response() -> Vec<Frame> {
@@ -362,28 +384,34 @@ pub fn encode_add_index_response() -> Vec<Frame> {
     vec![initial_frame(c)]
 }
 
-pub fn decode_project(frames: &[Frame]) -> (String, Vec<u8>) {
-    (decode_string(&frames[1]), frames[2].content.clone())
+pub fn decode_project(frames: &[Frame]) -> Option<(String, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+    ))
 }
 
-pub fn decode_project_with_predicate(frames: &[Frame]) -> (String, Vec<u8>, Vec<u8>) {
-    (
-        decode_string(&frames[1]),
-        frames[2].content.clone(),
-        frames[3].content.clone(),
-    )
+pub fn decode_project_with_predicate(frames: &[Frame]) -> Option<(String, Vec<u8>, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+        frames.get(3)?.content.clone(),
+    ))
 }
 
-pub fn decode_aggregate(frames: &[Frame]) -> (String, Vec<u8>) {
-    (decode_string(&frames[1]), frames[2].content.clone())
+pub fn decode_aggregate(frames: &[Frame]) -> Option<(String, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+    ))
 }
 
-pub fn decode_aggregate_with_predicate(frames: &[Frame]) -> (String, Vec<u8>, Vec<u8>) {
-    (
-        decode_string(&frames[1]),
-        frames[2].content.clone(),
-        frames[3].content.clone(),
-    )
+pub fn decode_aggregate_with_predicate(frames: &[Frame]) -> Option<(String, Vec<u8>, Vec<u8>)> {
+    Some((
+        decode_string(frames.get(1)?).ok()?,
+        frames.get(2)?.content.clone(),
+        frames.get(3)?.content.clone(),
+    ))
 }
 
 pub fn encode_project_response(list: &[Vec<u8>]) -> Vec<Frame> {
@@ -406,13 +434,13 @@ pub fn encode_aggregate_response(val: &[u8]) -> Vec<Frame> {
     out
 }
 
-pub fn decode_execute_on_key(frames: &[Frame]) -> (String, &[u8], &[u8], u64) {
-    let c = &frames[0].content;
-    let thread_id = read_i64_le(c, 16);
-    let name = decode_string(&frames[1]);
-    let entry_processor = &frames[2].content;
-    let key = &frames[3].content;
-    (name, entry_processor, key, thread_id as u64)
+pub fn decode_execute_on_key(frames: &[Frame]) -> Option<(String, &[u8], &[u8], u64)> {
+    let c = &frames.first()?.content;
+    let thread_id = try_read_i64_le(c, 16)?;
+    let name = decode_string(frames.get(1)?).ok()?;
+    let entry_processor = &frames.get(2)?.content;
+    let key = &frames.get(3)?.content;
+    Some((name, entry_processor, key, thread_id as u64))
 }
 
 pub fn encode_execute_on_key_response(val: Option<&[u8]>) -> Vec<Frame> {

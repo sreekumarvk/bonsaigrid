@@ -27,6 +27,8 @@ pub struct Coordinator {
     self_uuid: (i64, i64),
     /// join_id -> last tick a heartbeat was seen.
     last_seen: HashMap<u64, u64>,
+    /// Highest generation observed from any peer (ensures healed views win).
+    max_peer_gen: u64,
     tick: u64,
     hb_interval: u64,
     hb_timeout: u64,
@@ -43,14 +45,20 @@ impl Coordinator {
         hb_interval: u64,
         hb_timeout: u64,
     ) -> Coordinator {
-        // last_seen starts empty: a member is only eligible for death once we've
-        // actually heard a heartbeat from it. Otherwise a freshly-joined member
-        // (whom the others don't heartbeat yet) would falsely declare them dead.
-        let last_seen = HashMap::new();
+        // Initialize last_seen for all initial live peers at tick 0 so a member
+        // that is dead from startup is detected after hb_timeout ticks. (A
+        // dynamically joining member clears this via set_pending_join until admitted.)
+        let mut last_seen = HashMap::new();
+        for (m, &alive) in cluster.members.iter().zip(&cluster.alive) {
+            if alive && m.uuid != self_uuid {
+                last_seen.insert(m.join_id, 0);
+            }
+        }
         Coordinator {
             cluster,
             self_uuid,
             last_seen,
+            max_peer_gen: 0,
             tick: 0,
             hb_interval,
             hb_timeout,
@@ -60,10 +68,19 @@ impl Coordinator {
         }
     }
 
+    pub fn self_uuid(&self) -> (i64, i64) {
+        self.self_uuid
+    }
+
+    pub fn self_index(&self) -> Option<usize> {
+        self.cluster.index_of_uuid(self.self_uuid)
+    }
+
     /// Mark this member as a joiner that must request admission from the master.
     pub fn set_pending_join(&mut self, info: MemberInfo) {
         self.pending_join = Some(info);
         self.joined = false;
+        self.last_seen.clear();
     }
 
     fn self_join_id(&self) -> u64 {
@@ -76,6 +93,12 @@ impl Coordinator {
     fn alive_peer_indices(&self) -> Vec<usize> {
         (0..self.cluster.len())
             .filter(|&i| self.cluster.alive[i] && self.cluster.members[i].uuid != self.self_uuid)
+            .collect()
+    }
+
+    fn all_peer_indices(&self) -> Vec<usize> {
+        (0..self.cluster.len())
+            .filter(|&i| self.cluster.members[i].uuid != self.self_uuid)
             .collect()
     }
 
@@ -123,8 +146,73 @@ impl Coordinator {
         migration::plan(old, &self.cluster, PARTITION_COUNT, self.self_uuid)
     }
 
-    pub fn on_heartbeat(&mut self, from_join_id: u64, _generation: u64) {
+    pub fn on_heartbeat(&mut self, from_join_id: u64, generation: u64) {
+        let mut ignored = Vec::new();
+        let _ = self.on_heartbeat_msg(from_join_id, generation, &mut ignored);
+    }
+
+    /// Process a peer heartbeat, including split-brain heal/rejoin detection:
+    /// - If a tombstoned peer is reachable again, the quorum-holding master (or
+    ///   lower-join_id side when neither has quorum) revives it with a strictly
+    ///   higher generation, broadcasts the healed view, and plans migrations.
+    /// - A minority / higher-join_id side sends a `JoinRequest` to prompt view
+    ///   convergence if needed.
+    pub fn on_heartbeat_msg(
+        &mut self,
+        from_join_id: u64,
+        generation: u64,
+        outbox: &mut Vec<(usize, Msg)>,
+    ) -> Change {
         self.last_seen.insert(from_join_id, self.tick);
+        self.max_peer_gen = self.max_peer_gen.max(generation);
+
+        let Some(peer_idx) = self.cluster.index_of_join(from_join_id) else {
+            return Change::default();
+        };
+        if self.cluster.alive[peer_idx] {
+            if generation < self.cluster.generation && self.is_master() {
+                outbox.push((
+                    peer_idx,
+                    Msg::MemberView {
+                        generation: self.cluster.generation,
+                        members: self.recs(),
+                    },
+                ));
+            }
+            return Change::default();
+        }
+
+        // The sender is marked dead (tombstoned) in our view -> split-brain heal
+        // or restarted peer.
+        if self.is_master() && self.cluster.has_quorum() {
+            let old = self.cluster.clone();
+            let peer_uuid = self.cluster.members[peer_idx].uuid;
+            if self
+                .cluster
+                .revive_member_by_uuid(peer_uuid, self.max_peer_gen)
+            {
+                self.last_seen.insert(from_join_id, self.tick);
+                self.broadcast_view(outbox);
+                return Change {
+                    changed: true,
+                    migrations: self.outgoing(&old),
+                };
+            }
+        } else if !self.cluster.has_quorum() && from_join_id < self.self_join_id() {
+            if let Some(self_idx) = self.self_index() {
+                let me = &self.cluster.members[self_idx];
+                outbox.push((
+                    peer_idx,
+                    Msg::JoinRequest {
+                        uuid: me.uuid,
+                        host: me.host.clone(),
+                        client_port: me.client_port,
+                        member_port: me.member_port,
+                    },
+                ));
+            }
+        }
+        Change::default()
     }
 
     /// Master handling a JoinRequest: admit the member, broadcast the new view,
@@ -135,6 +223,16 @@ impl Coordinator {
         }
         let old = self.cluster.clone();
         let added = self.cluster.add_member(info).is_some();
+        if added {
+            if self.cluster.generation <= self.max_peer_gen {
+                self.cluster.generation = self.max_peer_gen + 1;
+            }
+            for (m, &alive) in self.cluster.members.iter().zip(&self.cluster.alive) {
+                if alive && m.uuid != self.self_uuid {
+                    self.last_seen.insert(m.join_id, self.tick);
+                }
+            }
+        }
         // Always (re)broadcast the current view so a joiner recovers a lost view by
         // re-requesting; only an actual admission plans migrations.
         self.broadcast_view(outbox);
@@ -145,6 +243,40 @@ impl Coordinator {
             }
         } else {
             Change::default()
+        }
+    }
+
+    /// Manual promote: mark `dead_id` dead through the coordinator's view path,
+    /// broadcast the new view, and plan migrations.
+    pub fn on_promote(&mut self, dead_id: usize, outbox: &mut Vec<(usize, Msg)>) -> Change {
+        let old = self.cluster.clone();
+        if !self.cluster.promote_by_id(dead_id as u64) {
+            return Change::default();
+        }
+        self.broadcast_view(outbox);
+        Change {
+            changed: true,
+            migrations: self.outgoing(&old),
+        }
+    }
+
+    /// Adopt an externally updated cluster view (e.g. `MemberJob::Membership`)
+    /// through the single authoritative change path.
+    pub fn adopt_cluster(&mut self, cluster: Cluster, outbox: &mut Vec<(usize, Msg)>) -> Change {
+        let old = self.cluster.clone();
+        if cluster.generation <= self.cluster.generation && cluster.alive == self.cluster.alive {
+            return Change::default();
+        }
+        self.cluster = cluster;
+        for (m, &alive) in self.cluster.members.iter().zip(&self.cluster.alive) {
+            if alive && m.uuid != self.self_uuid {
+                self.last_seen.entry(m.join_id).or_insert(self.tick);
+            }
+        }
+        self.broadcast_view(outbox);
+        Change {
+            changed: true,
+            migrations: self.outgoing(&old),
         }
     }
 
@@ -159,14 +291,22 @@ impl Coordinator {
         if !self.cluster.set_view(generation, infos, alive) {
             return Change::default();
         }
-        for m in &self.cluster.members {
-            if m.uuid != self.self_uuid {
+        self.max_peer_gen = self.max_peer_gen.max(generation);
+        for (m, &is_alive) in self.cluster.members.iter().zip(&self.cluster.alive) {
+            if is_alive && m.uuid != self.self_uuid {
                 self.last_seen.insert(m.join_id, self.tick);
             }
         }
-        if self.cluster.index_of_uuid(self.self_uuid).is_some() {
-            self.joined = true;
-            self.pending_join = None;
+        if let Some(self_idx) = self.cluster.index_of_uuid(self.self_uuid) {
+            if self.cluster.alive[self_idx] {
+                self.joined = true;
+                self.pending_join = None;
+            } else {
+                // We were marked dead in this view (e.g., after a partition);
+                // ask the master to re-admit us.
+                self.joined = false;
+                self.pending_join = Some(self.cluster.members[self_idx].clone());
+            }
         }
         Change {
             changed: true,
@@ -181,7 +321,9 @@ impl Coordinator {
             self.last_hb_sent = self.tick;
             let generation = self.cluster.generation;
             let from = self.self_join_id();
-            for i in self.alive_peer_indices() {
+            // Heartbeat all peers (including tombstoned ones) so healed
+            // partitions discover each other and rejoin cleanly.
+            for i in self.all_peer_indices() {
                 outbox.push((
                     i,
                     Msg::Heartbeat {
@@ -190,23 +332,25 @@ impl Coordinator {
                     },
                 ));
             }
-            // A joiner re-asks the master to admit it until it appears in a view.
+            // A joiner (or recently-exiled member) asks the master to admit it.
             if !self.joined {
                 if let (Some(info), Some(mi)) = (self.pending_join.clone(), self.cluster.master()) {
-                    outbox.push((
-                        mi,
-                        Msg::JoinRequest {
-                            uuid: info.uuid,
-                            host: info.host,
-                            client_port: info.client_port,
-                            member_port: info.member_port,
-                        },
-                    ));
+                    if self.cluster.members[mi].uuid != self.self_uuid {
+                        outbox.push((
+                            mi,
+                            Msg::JoinRequest {
+                                uuid: info.uuid,
+                                host: info.host,
+                                client_port: info.client_port,
+                                member_port: info.member_port,
+                            },
+                        ));
+                    }
                 }
             }
         }
 
-        if self.tick <= self.hb_timeout {
+        if !self.joined || self.tick <= self.hb_timeout {
             return Change::default();
         }
 
@@ -216,8 +360,12 @@ impl Coordinator {
             .iter()
             .zip(&self.cluster.alive)
             .filter(|(m, &a)| a && m.uuid != self.self_uuid)
-            // Only a member we've actually heard from can be declared dead.
-            .filter(|(m, _)| matches!(self.last_seen.get(&m.join_id), Some(&seen) if self.tick - seen > self.hb_timeout))
+            .filter(|(m, _)| {
+                matches!(
+                    self.last_seen.get(&m.join_id),
+                    Some(&seen) if self.tick - seen > self.hb_timeout
+                )
+            })
             .map(|(m, _)| m.uuid)
             .collect();
 
@@ -228,11 +376,7 @@ impl Coordinator {
             return Change::default();
         }
         let old = self.cluster.clone();
-        let mut changed = false;
-        for uuid in &suspects {
-            changed |= self.cluster.remove_member_by_uuid(*uuid);
-        }
-        if !changed {
+        if !self.cluster.remove_members_by_uuid(&suspects) {
             return Change::default();
         }
         self.broadcast_view(outbox);
@@ -336,5 +480,123 @@ mod tests {
             !ch.migrations.is_empty(),
             "join must plan migrations from the master"
         );
+    }
+
+    #[test]
+    fn dead_from_startup_member_is_detected() {
+        // Member 2 never sends a single heartbeat from tick 0.
+        let cluster = Cluster::new(vec![m(0), m(1), m(2)], 1, 1);
+        let mut co = Coordinator::new(cluster, (1, 1), 5, 20);
+        let mut outbox = Vec::new();
+        let mut changed = false;
+        for t in 1..=25 {
+            if t % 5 == 0 {
+                co.on_heartbeat_msg(1, 1, &mut outbox);
+            }
+            changed |= co.on_tick(&mut outbox).changed;
+        }
+        assert!(changed, "member dead from startup must be detected");
+        assert!(!co.cluster.alive[2], "member 2 must be tombstoned");
+        assert!(co.cluster.alive[1], "member 1 stayed alive");
+    }
+
+    #[test]
+    fn simultaneous_deaths_bump_generation_once() {
+        let cluster = Cluster::new(vec![m(0), m(1), m(2)], 1, 1);
+        let mut co = Coordinator::new(cluster, (1, 1), 5, 20);
+        let g0 = co.cluster.generation;
+        let mut outbox = Vec::new();
+        for _ in 1..=21 {
+            co.on_tick(&mut outbox);
+        }
+        assert_eq!(co.cluster.live_count(), 1);
+        assert_eq!(
+            co.cluster.generation,
+            g0 + 1,
+            "simultaneous removals in one tick must bump generation once"
+        );
+    }
+
+    #[test]
+    fn split_brain_heal_revives_and_merges_with_migrations() {
+        let base = Cluster::new(vec![m(0), m(1), m(2)], 1, 2);
+        let mut c0 = Coordinator::new(base.clone(), (1, 1), 2, 10);
+        let mut c1 = Coordinator::new(base.clone(), (1, 2), 2, 10);
+        let mut c2 = Coordinator::new(base, (1, 3), 2, 10);
+
+        let mut out0 = Vec::new();
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+
+        // Partition {0,1} vs {2}: run 15 ticks.
+        for _ in 0..15 {
+            let ch0 = c0.on_tick(&mut out0);
+            let ch1 = c1.on_tick(&mut out1);
+            let _ = c2.on_tick(&mut out2);
+            // Deliver {0,1} intra-partition messages only.
+            for (to, msg) in out0.drain(..) {
+                if to == 1 {
+                    match msg {
+                        Msg::Heartbeat {
+                            from_join_id,
+                            generation,
+                        } => {
+                            c1.on_heartbeat_msg(from_join_id, generation, &mut out1);
+                        }
+                        Msg::MemberView {
+                            generation,
+                            members,
+                        } => {
+                            c1.on_view(generation, members);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (to, msg) in out1.drain(..) {
+                if to == 0 {
+                    if let Msg::Heartbeat {
+                        from_join_id,
+                        generation,
+                    } = msg
+                    {
+                        c0.on_heartbeat_msg(from_join_id, generation, &mut out0);
+                    }
+                }
+            }
+            out2.clear();
+            let _ = (ch0, ch1);
+        }
+        assert_eq!(c0.cluster.live_count(), 2);
+        assert!(!c0.cluster.alive[2]);
+        assert_eq!(c2.cluster.live_count(), 1);
+
+        // Heal: deliver c2's heartbeat to c0; c0 revives c2 and broadcasts healed view.
+        let ch_heal = c0.on_heartbeat_msg(2, c2.cluster.generation, &mut out0);
+        assert!(ch_heal.changed);
+        assert!(
+            !ch_heal.migrations.is_empty(),
+            "heal must plan migrations back to revived member"
+        );
+        assert_eq!(c0.cluster.live_count(), 3);
+        let view = out0
+            .iter()
+            .find_map(|(to, m)| {
+                if *to == 2 {
+                    if let Msg::MemberView {
+                        generation,
+                        members,
+                    } = m
+                    {
+                        return Some((*generation, members.clone()));
+                    }
+                }
+                None
+            })
+            .expect("healed MemberView sent to member 2");
+        let ch2 = c2.on_view(view.0, view.1);
+        assert!(ch2.changed);
+        assert_eq!(c2.cluster.live_count(), 3);
+        assert!(c2.joined);
     }
 }

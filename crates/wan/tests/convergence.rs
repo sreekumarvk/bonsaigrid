@@ -17,15 +17,15 @@ fn tmp(name: &str) -> PathBuf {
 /// One cluster: store + capture ring consumer + durable queue.
 struct Cluster {
     store: std::sync::Arc<Store>,
-    rx: spsc::Consumer<WanRecord>,
+    rx: spsc::MpscConsumer<WanRecord>,
     queue: WanQueue,
 }
 
 impl Cluster {
     fn new(dir: PathBuf) -> Cluster {
         let store = std::sync::Arc::new(Store::new());
-        let (tx, rx) = spsc::channel::<WanRecord>(4096);
-        store.set_wan_sink(std::sync::Arc::new(WanPublisher::new(tx)));
+        let (pub_, rx) = WanPublisher::channel(4096);
+        store.set_wan_sink(std::sync::Arc::new(pub_));
         Cluster {
             store,
             rx,
@@ -34,8 +34,13 @@ impl Cluster {
     }
     /// Drain captured records into the durable outbound queue.
     fn pump(&mut self) {
+        let mut drained = false;
         while let Some(r) = self.rx.pop() {
-            self.queue.append(&r).unwrap();
+            self.queue.append_buffered(&r).unwrap();
+            drained = true;
+        }
+        if drained {
+            self.queue.sync().unwrap();
         }
     }
 }

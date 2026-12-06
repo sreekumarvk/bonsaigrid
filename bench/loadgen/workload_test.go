@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReadFraction(t *testing.T) {
@@ -79,5 +82,41 @@ func TestIsReadHonorsFraction(t *testing.T) {
 	}
 	if frac := float64(reads) / N; frac < 0.78 || frac > 0.82 {
 		t.Fatalf("IsRead fraction %.3f, want ~0.80", frac)
+	}
+}
+
+type slowMockStore struct {
+	delay time.Duration
+	calls atomic.Int64
+}
+
+func (m *slowMockStore) Set(_ context.Context, _ string, _ []byte, _ time.Duration) error {
+	m.calls.Add(1)
+	time.Sleep(m.delay)
+	return nil
+}
+
+func (m *slowMockStore) Get(_ context.Context, _ string) ([]byte, error) {
+	m.calls.Add(1)
+	time.Sleep(m.delay)
+	return nil, nil
+}
+
+func (m *slowMockStore) Close() error { return nil }
+
+func TestRunOpenDoesNotBlockOnWorkerSaturation(t *testing.T) {
+	s := &slowMockStore{delay: 15 * time.Millisecond}
+	cfg := WLCfg{KeyMax: 100, ZipfS: 1.1, DataSize: 16, ReadFrac: 0.5}
+	t0 := time.Now()
+	out := runOpenWithCap(context.Background(), s, cfg, 2, 4, 2000, 100*time.Millisecond, time.Second)
+	elapsed := time.Since(t0)
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("runOpenWithCap took %v, expected non-blocking pacer exit near stage dur", elapsed)
+	}
+	if out.dropped == 0 {
+		t.Fatalf("expected dropped > 0 under worker saturation, got 0 (calls=%d)", s.calls.Load())
+	}
+	if out.achieved >= 500 {
+		t.Fatalf("expected achieved throughput bounded by worker saturation (<500), got %.1f", out.achieved)
 	}
 }

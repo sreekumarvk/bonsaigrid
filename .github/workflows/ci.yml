@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust fmt, clippy, tests & wire verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Wire correctness check (1000 keys)
+        run: bench/verify-correctness.sh 1000
+
+  conformance-python:
+    name: Python conformance & syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Syntax check all Python scripts
+        run: python3 -m py_compile conformance-python/*.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python client dependencies
+        run: |
+          python3 -m venv conformance-python/.venv
+          conformance-python/.venv/bin/pip install --upgrade pip
+          conformance-python/.venv/bin/pip install -r conformance-python/requirements.txt
+      - name: Build BonsaiGrid server
+        run: cargo build --release -p server
+      - name: Run Python smoke suite against live server
+        run: |
+          set -euo pipefail
+          BONSAI_CORES=2 ./target/release/server >/tmp/ci_python_server.log 2>&1 &
+          SRV=$!
+          cleanup() {
+            kill "$SRV" 2>/dev/null || true
+            wait "$SRV" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          timeout 30 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/5701) 2>/dev/null; do sleep 0.2; done'
+          for s in \
+            smoke.py \
+            api_smoke.py \
+            bulk_smoke.py \
+            auth_smoke.py \
+            structures_smoke.py \
+            queue_smoke.py \
+            query_smoke.py \
+            sql_smoke.py \
+            listener_smoke.py \
+            listener_xconn_smoke.py \
+            lock_smoke.py \
+            blocking_lock_smoke.py \
+            nearcache_smoke.py \
+            topic_smoke.py \
+            epic6_smoke.py; do
+            echo "==> conformance-python/$s"
+            conformance-python/.venv/bin/python "conformance-python/$s"
+          done
+
+  conformance-java:
+    name: Java JNI compile & conformance suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Compile Java JNI wrapper
+        run: javac java/com/bonsaigrid/BonsaiGrid.java
+      - name: Compile Java conformance tests
+        run: mvn -f conformance-java/pom.xml test-compile
+      - name: Build BonsaiGrid server
+        run: cargo build --release -p server
+      - name: Run Java conformance tests against live server
+        run: |
+          set -euo pipefail
+          BONSAI_CORES=2 ./target/release/server >/tmp/ci_java_server.log 2>&1 &
+          SRV=$!
+          cleanup() {
+            kill "$SRV" 2>/dev/null || true
+            wait "$SRV" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          timeout 30 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/5701) 2>/dev/null; do sleep 0.2; done'
+          mvn -f conformance-java/pom.xml test
+
+  go-loadgen-and-scripts:
+    name: Go loadgen tests & bench shell check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: bench/loadgen/go.sum
+      - name: Run Go loadgen unit tests
+        working-directory: bench/loadgen
+        run: go test -v ./...
+      - name: Check bench shell script syntax
+        run: bash -n bench/*.sh conformance-python/*.sh

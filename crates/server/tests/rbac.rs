@@ -5,10 +5,11 @@
 use protocol::fixed::write_i32_le;
 use protocol::frame::{write_message, Frame, UNFRAGMENTED};
 use protocol::primitives::{data_frame, string_frame};
+use security::optable::*;
 use security::permission::{Action, ActionSet, Permission, ResourceType};
 use security::Principal;
 use server::events::EventBroker;
-use server::handlers::{dispatch_bytes, Cfg};
+use server::handlers::{dispatch_bytes, Cfg, DispatchCtx};
 use server::membership::{Cluster, MemberInfo};
 use store::Store;
 
@@ -52,23 +53,22 @@ fn run(principal: Principal, msg: &[u8]) -> Vec<u8> {
     let schemas = serialization::schema::SchemaService::new();
     let cl = cluster();
     let mut principal = std::sync::Arc::new(principal);
+    let executor = server::executor::ExecutorService::new();
+    let txn_service = server::txn::TransactionService::new();
+    let jet_service = jet::executor::JetService::new();
+    let ctx = DispatchCtx {
+        store: &store,
+        cfg: &cfg,
+        broker: &broker,
+        schemas: &schemas,
+        cluster: &cl,
+        replicator: None,
+        executor: &executor,
+        txn_service: &txn_service,
+        jet_service: &jet_service,
+    };
     let mut out = Vec::new();
-    dispatch_bytes(
-        msg,
-        1,
-        &store,
-        &cfg,
-        &broker,
-        &schemas,
-        &cl,
-        None,
-        &server::executor::ExecutorService::new(),
-        &server::txn::TransactionService::new(),
-        &jet::executor::JetService::new(),
-        &mut principal,
-        None,
-        &mut out,
-    );
+    dispatch_bytes(msg, 1, &ctx, &mut principal, None, &mut out);
     out
 }
 
@@ -140,4 +140,224 @@ fn non_admin_denied_admin_only_op() {
         contains(&out, ACCESS_CONTROL_CLASS),
         "AdminOnly op must be denied for a non-admin principal"
     );
+}
+
+fn build_create_proxy_msg(name: &str, service_name: &str) -> Vec<u8> {
+    let mut c = vec![0u8; 16];
+    write_i32_le(&mut c, 0, OP_CLIENT_CREATE_PROXY);
+    write_message(&[
+        Frame {
+            flags: UNFRAGMENTED,
+            content: c,
+        },
+        string_frame(name),
+        string_frame(service_name),
+    ])
+}
+
+fn build_sql_msg(sql: &str) -> Vec<u8> {
+    write_message(&codecs::sql::encode_execute_request(sql, [1u8; 32], 10))
+}
+
+#[test]
+fn create_proxy_authorizes_using_service_name_and_fails_closed() {
+    let p = Principal {
+        name: "creator".into(),
+        grants: vec![Permission {
+            resource_type: ResourceType::Map,
+            name: "orders*".into(),
+            actions: ActionSet::of(Action::Create),
+        }],
+        is_admin: false,
+    };
+
+    assert!(!contains(
+        &run(
+            p.clone(),
+            &build_create_proxy_msg("orders1", "hz:impl:mapService")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            p.clone(),
+            &build_create_proxy_msg("secrets1", "hz:impl:mapService")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            p.clone(),
+            &build_create_proxy_msg("orders1", "hz:impl:queueService")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            p,
+            &build_create_proxy_msg("orders1", "hz:impl:unknownService")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            Principal::unauthenticated(),
+            &build_create_proxy_msg("orders1", "hz:impl:mapService")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+}
+
+#[test]
+fn sql_rbac_checks_ast_tables_and_denies_malformed_sql() {
+    let sql_actions = ActionSet::of(Action::Read)
+        .with(Action::Put)
+        .with(Action::Create);
+    let orders_actions = ActionSet::of(Action::Read).with(Action::Put);
+
+    let sql_user = Principal {
+        name: "sql_app".into(),
+        grants: vec![
+            Permission {
+                resource_type: ResourceType::Sql,
+                name: "*".into(),
+                actions: sql_actions,
+            },
+            Permission {
+                resource_type: ResourceType::Map,
+                name: "orders*".into(),
+                actions: orders_actions,
+            },
+            Permission {
+                resource_type: ResourceType::Map,
+                name: "users*".into(),
+                actions: ActionSet::of(Action::Read),
+            },
+        ],
+        is_admin: false,
+    };
+
+    assert!(!contains(
+        &run(sql_user.clone(), &build_sql_msg("SELECT * FROM orders1")),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(sql_user.clone(), &build_sql_msg("SELECT * FROM secrets1")),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(!contains(
+        &run(
+            sql_user.clone(),
+            &build_sql_msg("SELECT * FROM orders1 JOIN users1 ON id = uid")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            sql_user.clone(),
+            &build_sql_msg("SELECT * FROM orders1 JOIN secrets1 ON id = uid")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(!contains(
+        &run(
+            sql_user.clone(),
+            &build_sql_msg("INSERT INTO orders1 VALUES ('1', 'x')")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            sql_user.clone(),
+            &build_sql_msg("INSERT INTO users1 VALUES ('1', 'x')")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(
+            sql_user.clone(),
+            &build_sql_msg("CREATE MAPPING orders_new (id VARCHAR) TYPE IMap")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    // Malformed / unrecognized SQL must be denied cleanly
+    assert!(contains(
+        &run(sql_user.clone(), &build_sql_msg("DROP TABLE orders1")),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(sql_user, &build_sql_msg("SELEC ???")),
+        ACCESS_CONTROL_CLASS
+    ));
+
+    // Missing ResourceType::Sql grant denies SQL even when Map grant is present
+    assert!(contains(
+        &run(
+            read_only_on_orders(),
+            &build_sql_msg("SELECT * FROM orders1")
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+}
+
+#[test]
+fn non_map_structures_and_authenticated_infra_enforce_rbac() {
+    let q_actions = ActionSet::of(Action::Read).with(Action::Offer);
+    let c_actions = ActionSet::of(Action::Read).with(Action::Put);
+    let p = Principal {
+        name: "worker".into(),
+        grants: vec![
+            Permission {
+                resource_type: ResourceType::Queue,
+                name: "q*".into(),
+                actions: q_actions,
+            },
+            Permission {
+                resource_type: ResourceType::Cache,
+                name: "c*".into(),
+                actions: c_actions,
+            },
+        ],
+        is_admin: false,
+    };
+
+    // Queue: Offer/Peek allowed, Poll denied
+    assert!(!contains(
+        &run(p.clone(), &build_msg(OP_QUEUE_OFFER, "q1", b"v", None)),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(!contains(
+        &run(p.clone(), &build_msg(OP_QUEUE_PEEK, "q1", b"", None)),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(p.clone(), &build_msg(OP_QUEUE_POLL, "q1", b"", None)),
+        ACCESS_CONTROL_CLASS
+    ));
+
+    // Cache: Put allowed, Remove denied
+    assert!(!contains(
+        &run(p.clone(), &build_msg(OP_CACHE_PUT, "c1", b"k", Some(b"v"))),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(contains(
+        &run(p.clone(), &build_msg(OP_CACHE_REMOVE, "c1", b"k", None)),
+        ACCESS_CONTROL_CLASS
+    ));
+
+    // Authenticated infra ops: denied for unauthenticated, allowed for authenticated
+    assert!(contains(
+        &run(
+            Principal::unauthenticated(),
+            &build_msg(OP_CLIENT_ADD_CLUSTER_VIEW_LISTENER, "", b"", None)
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
+    assert!(!contains(
+        &run(
+            p,
+            &build_msg(OP_CLIENT_ADD_CLUSTER_VIEW_LISTENER, "", b"", None)
+        ),
+        ACCESS_CONTROL_CLASS
+    ));
 }

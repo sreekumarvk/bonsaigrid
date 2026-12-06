@@ -3,7 +3,6 @@
 pub mod catalog;
 pub mod cdc;
 pub mod cluster_coordinator;
-pub mod connection;
 pub mod entry_processor;
 pub mod events;
 pub mod executor;
@@ -21,5 +20,6 @@ pub mod reactor;
 pub mod resp;
 #[cfg(test)]
 mod sim;
+pub mod sql_stream;
 pub mod txn;
 pub mod wan_thread;

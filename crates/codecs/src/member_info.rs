@@ -9,6 +9,7 @@
 //!   addressMap Map (BEGIN/END — empty here)
 //!   END
 
+use crate::auth::MemberTuple;
 use crate::{address, begin_frame, end_frame};
 use protocol::fixed::write_uuid;
 use protocol::frame::Frame;
@@ -55,10 +56,7 @@ pub fn encode(
 }
 
 /// Encode a List<MemberInfo> (ListMultiFrame: BEGIN, items..., END).
-pub fn encode_list(
-    out: &mut Vec<Frame>,
-    members: &[((i64, i64), String, i32, bool, (u8, u8, u8))],
-) {
+pub fn encode_list(out: &mut Vec<Frame>, members: &[MemberTuple]) {
     out.push(begin_frame());
     for (uuid, host, port, lite, version) in members {
         encode(out, *uuid, host, *port, *lite, *version);

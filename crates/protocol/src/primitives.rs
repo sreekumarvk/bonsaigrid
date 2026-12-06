@@ -9,8 +9,8 @@ pub fn string_frame(s: &str) -> Frame {
         content: s.as_bytes().to_vec(),
     }
 }
-pub fn decode_string(f: &Frame) -> String {
-    String::from_utf8(f.content.clone()).expect("utf8")
+pub fn decode_string(f: &Frame) -> Result<String, std::str::Utf8Error> {
+    std::str::from_utf8(&f.content).map(str::to_owned)
 }
 
 /// A Data field is a frame whose content is the serialized blob, verbatim and opaque.
@@ -44,7 +44,16 @@ mod tests {
     fn string_frame_is_utf8_content() {
         let f = string_frame("dev");
         assert_eq!(f.content, b"dev");
-        assert_eq!(decode_string(&f), "dev");
+        assert_eq!(decode_string(&f).unwrap(), "dev");
+    }
+
+    #[test]
+    fn decode_string_rejects_invalid_utf8_without_panicking() {
+        let f = Frame {
+            flags: 0,
+            content: vec![0xff, 0xfe, 0x80],
+        };
+        assert!(decode_string(&f).is_err());
     }
 
     #[test]

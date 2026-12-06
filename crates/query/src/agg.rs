@@ -36,16 +36,16 @@ pub fn decode_aggregator(data: &[u8]) -> Option<Aggregator> {
 
     let is_present = payload[9];
     let attribute_path = if is_present != 0 {
-        if payload.len() >= 14 {
-            let len = i32::from_be_bytes(payload[10..14].try_into().unwrap()) as usize;
-            if 14 + len <= payload.len() {
-                Some(String::from_utf8_lossy(&payload[14..14 + len]).into_owned())
-            } else {
-                None
-            }
-        } else {
-            None
+        if payload.len() < 14 {
+            return None;
         }
+        let len = i32::from_be_bytes(payload[10..14].try_into().ok()?);
+        if len < 0 {
+            return None;
+        }
+        let end = 14usize.checked_add(len as usize)?;
+        let bytes = payload.get(14..end)?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
     } else {
         None
     };
@@ -193,18 +193,41 @@ pub fn execute_projection(
 }
 
 pub fn extract_attribute_from_projection(data: &[u8]) -> Option<String> {
-    if data.len() < 12 {
-        return None;
-    }
-    let payload = &data[8..];
-    if payload[0] == 1 && payload.len() >= 15 {
+    let payload = data.get(8..)?;
+    if payload.first().copied() == Some(1) && payload.len() >= 14 {
         let is_present = payload[9];
         if is_present != 0 {
-            let len = i32::from_be_bytes(payload[10..14].try_into().unwrap()) as usize;
-            if 14 + len <= payload.len() {
-                return Some(String::from_utf8_lossy(&payload[14..14 + len]).into_owned());
+            let len = i32::from_be_bytes(payload[10..14].try_into().ok()?);
+            if len < 0 {
+                return None;
             }
+            let end = 14usize.checked_add(len as usize)?;
+            let bytes = payload.get(14..end)?;
+            return Some(String::from_utf8_lossy(bytes).into_owned());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_i32_len_does_not_panic_or_loop() {
+        let mut agg = vec![0u8; 8];
+        agg.push(1); // identified
+        agg.extend_from_slice(&0i32.to_be_bytes());
+        agg.extend_from_slice(&4i32.to_be_bytes()); // Count
+        agg.push(1); // is_present
+        agg.extend_from_slice(&(-1i32).to_be_bytes());
+        assert!(decode_aggregator(&agg).is_none());
+
+        let mut min_agg = agg.clone();
+        min_agg[18..22].copy_from_slice(&i32::MIN.to_be_bytes());
+        assert!(decode_aggregator(&min_agg).is_none());
+
+        assert!(extract_attribute_from_projection(&agg).is_none());
+        assert!(extract_attribute_from_projection(&min_agg).is_none());
+    }
 }

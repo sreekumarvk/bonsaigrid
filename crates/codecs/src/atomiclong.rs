@@ -10,7 +10,7 @@
 //! v1 targets one default CP group, so the `RaftGroupId` seed/id are parsed but
 //! not used for routing; only the object name selects the AtomicLong.
 
-use protocol::fixed::{read_i64_le, write_i32_le, write_i64_le};
+use protocol::fixed::{try_read_i64_le, write_i32_le, write_i64_le};
 use protocol::frame::Frame;
 use protocol::primitives::{decode_string, initial_frame, string_frame};
 
@@ -70,16 +70,22 @@ pub fn is_atomiclong(req_type: i32) -> bool {
 /// Decode a request. The op's long args are in the initial frame at offset 16
 /// (and 24 for compare-and-set); the object name is the final frame.
 pub fn decode_request(req_type: i32, frames: &[Frame]) -> Option<AtomicLongRequest> {
+    if frames.len() < 2 {
+        return None;
+    }
     let init = &frames.first()?.content;
-    let name = decode_string(frames.last()?);
+    if init.len() < 16 {
+        return None;
+    }
+    let name = decode_string(frames.last()?).ok()?;
     let op = match req_type {
         GET_REQ => AtomicLongOp::Get,
-        SET_REQ => AtomicLongOp::Set(read_i64_le(init, 16)),
-        GET_AND_SET_REQ => AtomicLongOp::GetAndSet(read_i64_le(init, 16)),
-        ADD_AND_GET_REQ => AtomicLongOp::AddAndGet(read_i64_le(init, 16)),
-        GET_AND_ADD_REQ => AtomicLongOp::GetAndAdd(read_i64_le(init, 16)),
+        SET_REQ => AtomicLongOp::Set(try_read_i64_le(init, 16)?),
+        GET_AND_SET_REQ => AtomicLongOp::GetAndSet(try_read_i64_le(init, 16)?),
+        ADD_AND_GET_REQ => AtomicLongOp::AddAndGet(try_read_i64_le(init, 16)?),
+        GET_AND_ADD_REQ => AtomicLongOp::GetAndAdd(try_read_i64_le(init, 16)?),
         COMPARE_AND_SET_REQ => {
-            AtomicLongOp::CompareAndSet(read_i64_le(init, 16), read_i64_le(init, 24))
+            AtomicLongOp::CompareAndSet(try_read_i64_le(init, 16)?, try_read_i64_le(init, 24)?)
         }
         _ => return None,
     };
@@ -143,7 +149,7 @@ pub fn encode_request(req_type: i32, group: &str, name: &str, op: &AtomicLongOp)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::fixed::read_i32_le;
+    use protocol::fixed::{read_i32_le, read_i64_le};
 
     fn roundtrip(req_type: i32, op: AtomicLongOp) {
         let frames = encode_request(req_type, "default", "counter", &op);

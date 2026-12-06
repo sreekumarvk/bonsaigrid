@@ -53,6 +53,17 @@ fn captures_inserts_updates_deletes_in_commit_order() {
     // A second poll after no further writes is empty (the slot advanced).
     assert!(cdc.poll().unwrap().is_empty(), "slot consumed the changes");
 
-    cdc.drop_slot().ok();
+    // Reconnecting with the same slot name preserves unconsumed WAL changes (non-destructive).
+    db.execute("INSERT INTO bonsai_cdc VALUES (2, 'bob')")
+        .unwrap();
+    drop(cdc);
+    let mut cdc2 = CdcSource::connect(&conn, "bonsai_cdc_slot")
+        .expect("reconnect existing slot non-destructively");
+    let reconnected = cdc2.poll().unwrap();
+    assert_eq!(reconnected.len(), 1, "reused slot kept unconsumed insert");
+    assert_eq!(reconnected[0].op, ChangeOp::Insert);
+    assert_eq!(reconnected[0].get("name"), Some("bob"));
+
+    cdc2.drop_slot().ok();
     db.execute("DROP TABLE bonsai_cdc").ok();
 }

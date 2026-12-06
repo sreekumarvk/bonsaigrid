@@ -26,8 +26,8 @@ impl Hll {
     /// Fold a 64-bit hash into the sketch.
     pub fn add(&mut self, hash: u64) {
         let idx = (hash >> (64 - P)) as usize; // top p bits → register index
-        // remaining (64-p) bits sit in the high end of `w`; the guard bit bounds
-        // the rank when they are all zero.
+                                               // remaining (64-p) bits sit in the high end of `w`; the guard bit bounds
+                                               // the rank when they are all zero.
         let w = (hash << P) | (1u64 << (P - 1));
         let rank = (w.leading_zeros() + 1) as u8; // leftmost 1-bit position (1-based)
         if rank > self.regs[idx] {
@@ -97,7 +97,10 @@ mod tests {
         }
         let est = h.estimate() as f64;
         let err = (est - n as f64).abs() / n as f64;
-        assert!(err < 0.02, "HLL relative error {err:.4} for n={n} (est {est})");
+        assert!(
+            err < 0.02,
+            "HLL relative error {err:.4} for n={n} (est {est})"
+        );
     }
 
     #[test]
@@ -127,7 +130,10 @@ mod tests {
         }
         a.merge(&b);
         let est = a.estimate() as f64;
-        assert!((est - 75_000.0).abs() / 75_000.0 < 0.02, "merged estimate {est}");
+        assert!(
+            (est - 75_000.0).abs() / 75_000.0 < 0.02,
+            "merged estimate {est}"
+        );
     }
 
     #[test]

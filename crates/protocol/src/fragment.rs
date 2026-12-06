@@ -11,13 +11,17 @@
 //! first frame and is handled directly — the reactor only calls this for
 //! fragmented messages.
 
-use crate::fixed::read_i64_le;
+use crate::fixed::try_read_i64_le;
 use crate::frame::{read_message, write_message, Frame, END_FRAGMENT, IS_FINAL};
 use std::collections::HashMap;
+
+pub const MAX_PARTIAL_GROUPS: usize = 1024;
+pub const MAX_PARTIAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Reassembler {
     partial: HashMap<u64, Vec<Frame>>,
+    total_bytes: usize,
 }
 
 impl Reassembler {
@@ -25,15 +29,45 @@ impl Reassembler {
         Reassembler::default()
     }
 
+    pub fn partial_groups(&self) -> usize {
+        self.partial.len()
+    }
+
+    pub fn partial_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     /// Feed one complete fragment's wire bytes. Returns the assembled message's
     /// wire bytes once END_FRAGMENT arrives, else None.
     pub fn push(&mut self, fragment: &[u8]) -> Option<Vec<u8>> {
         let (frames, _) = read_message(fragment)?;
-        if frames.is_empty() {
+        let header = frames.first()?;
+        if header.content.len() < 8 {
             return None;
         }
-        let frag_flags = frames[0].flags;
-        let frag_id = read_i64_le(&frames[0].content, 0) as u64;
+        let frag_flags = header.flags;
+        let frag_id = try_read_i64_le(&header.content, 0)? as u64;
+
+        let mut incoming_bytes = 0usize;
+        for f in &frames[1..] {
+            incoming_bytes = incoming_bytes.checked_add(f.content.len())?;
+        }
+
+        let exists = self.partial.contains_key(&frag_id);
+        if !exists && self.partial.len() >= MAX_PARTIAL_GROUPS {
+            return None;
+        }
+
+        let new_total = match self.total_bytes.checked_add(incoming_bytes) {
+            Some(t) if t <= MAX_PARTIAL_BYTES => t,
+            _ => {
+                if let Some(dropped) = self.partial.remove(&frag_id) {
+                    let dropped_bytes: usize = dropped.iter().map(|f| f.content.len()).sum();
+                    self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
+                }
+                return None;
+            }
+        };
 
         // Drop the fragmentation frame; accumulate the real frames, clearing the
         // per-fragment IS_FINAL terminator (write_message re-adds it once).
@@ -44,9 +78,12 @@ impl Reassembler {
                 content: f.content.clone(),
             });
         }
+        self.total_bytes = new_total;
 
         if frag_flags & END_FRAGMENT != 0 {
             let full = self.partial.remove(&frag_id).unwrap_or_default();
+            let removed_bytes: usize = full.iter().map(|f| f.content.len()).sum();
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
             Some(write_message(&full))
         } else {
             None
@@ -121,5 +158,80 @@ mod tests {
         assert!(r.push(&f1).is_none());
         assert!(r.push(&f2).is_none());
         assert_eq!(r.push(&f3).unwrap(), expected);
+        assert_eq!(r.partial_groups(), 0);
+        assert_eq!(r.partial_bytes(), 0);
+    }
+
+    #[test]
+    fn short_fragment_header_is_ignored_without_panic() {
+        let short_hdr = write_message(&[
+            Frame {
+                flags: BEGIN_FRAGMENT,
+                content: vec![1, 2, 3], // < 8 bytes
+            },
+            Frame {
+                flags: 0,
+                content: vec![9],
+            },
+        ]);
+        let mut r = Reassembler::new();
+        assert!(r.push(&short_hdr).is_none());
+        assert_eq!(r.partial_groups(), 0);
+        assert_eq!(r.partial_bytes(), 0);
+    }
+
+    #[test]
+    fn partial_groups_capped_at_max() {
+        let mut r = Reassembler::new();
+        for id in 0..MAX_PARTIAL_GROUPS as u64 {
+            let frag = write_message(&[
+                frag_frame(BEGIN_FRAGMENT, id),
+                Frame {
+                    flags: 0,
+                    content: vec![1],
+                },
+            ]);
+            assert!(r.push(&frag).is_none());
+        }
+        assert_eq!(r.partial_groups(), MAX_PARTIAL_GROUPS);
+
+        let extra = write_message(&[
+            frag_frame(BEGIN_FRAGMENT, MAX_PARTIAL_GROUPS as u64 + 1),
+            Frame {
+                flags: 0,
+                content: vec![1],
+            },
+        ]);
+        assert!(r.push(&extra).is_none());
+        assert_eq!(r.partial_groups(), MAX_PARTIAL_GROUPS);
+    }
+
+    #[test]
+    fn partial_bytes_capped_at_max() {
+        let mut r = Reassembler::new();
+        let chunk = vec![0xABu8; 32 * 1024 * 1024];
+        let f1 = write_message(&[
+            frag_frame(BEGIN_FRAGMENT, 1),
+            Frame {
+                flags: 0,
+                content: chunk.clone(),
+            },
+        ]);
+        assert!(r.push(&f1).is_none());
+        assert_eq!(r.partial_bytes(), 32 * 1024 * 1024);
+
+        // Another 32 MiB + 1 byte exceeds MAX_PARTIAL_BYTES (64 MiB) -> dropped cleanly
+        let mut big = chunk;
+        big.push(1);
+        let f2 = write_message(&[
+            frag_frame(0, 1),
+            Frame {
+                flags: 0,
+                content: big,
+            },
+        ]);
+        assert!(r.push(&f2).is_none());
+        assert_eq!(r.partial_groups(), 0);
+        assert_eq!(r.partial_bytes(), 0);
     }
 }

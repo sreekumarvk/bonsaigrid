@@ -14,6 +14,19 @@ pub struct MemberRec {
     pub alive: bool,
 }
 
+/// Maximum single member-plane frame body length (64 MiB).
+pub const MAX_MEMBER_FRAME_LEN: usize = 64 * 1024 * 1024;
+const MAX_VEC_PREALLOC: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    Incomplete,
+    Malformed(&'static str),
+}
+
+/// One migrated map entry: `(map, key, value, ttl_ms, stamp)`.
+pub type MigrateEntry = (String, Vec<u8>, Vec<u8>, u64, u64);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     /// First message on each new connection; identifies the sender's member index.
@@ -25,12 +38,14 @@ pub enum Msg {
         key: Vec<u8>,
         value: Vec<u8>,
         ttl_ms: u64,
+        stamp: u64,
     },
     /// Replicate a remove to a backup.
     BackupRemove {
         op_id: u64,
         name: String,
         key: Vec<u8>,
+        stamp: u64,
     },
     /// Backup → primary acknowledgement for `op_id`.
     Ack { op_id: u64 },
@@ -50,14 +65,22 @@ pub enum Msg {
     },
     /// Begin migrating `partition` (at `generation`) to the receiver.
     MigrateStart { generation: u64, partition: i32 },
-    /// A batch of `(map, key, value, stamp)` entries for `partition`.
+    /// A batch of `(map, key, value, ttl_ms, stamp)` entries for `partition`.
     MigrateChunk {
         generation: u64,
         partition: i32,
-        entries: Vec<(String, Vec<u8>, Vec<u8>, u64)>,
+        entries: Vec<MigrateEntry>,
+    },
+    /// Receiver → sender acknowledgement for a `MigrateChunk`.
+    MigrateChunkAck {
+        generation: u64,
+        partition: i32,
+        ok: bool,
     },
     /// Migration of `partition` is complete.
     MigrateEnd { generation: u64, partition: i32 },
+    /// Receiver → sender acknowledgement for `MigrateEnd`.
+    MigrateEndAck { generation: u64 },
     /// Synchronous backup of a partition's auxiliary-structure state.
     BackupState {
         op_id: u64,
@@ -111,6 +134,8 @@ const KIND_MIG_MM: u8 = 13;
 const KIND_CP: u8 = 14;
 const KIND_SQL_SCATTER: u8 = 15;
 const KIND_SQL_PARTIAL: u8 = 16;
+const KIND_MIG_CHUNK_ACK: u8 = 17;
+const KIND_MIG_END_ACK: u8 = 18;
 
 fn put_values(out: &mut Vec<u8>, values: &[Vec<u8>]) {
     put_u32(out, values.len() as u32);
@@ -159,6 +184,7 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             key,
             value,
             ttl_ms,
+            stamp,
         } => {
             body.push(KIND_PUT);
             put_u64(&mut body, *op_id);
@@ -166,12 +192,19 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             put_blob(&mut body, key);
             put_blob(&mut body, value);
             put_u64(&mut body, *ttl_ms);
+            put_u64(&mut body, *stamp);
         }
-        Msg::BackupRemove { op_id, name, key } => {
+        Msg::BackupRemove {
+            op_id,
+            name,
+            key,
+            stamp,
+        } => {
             body.push(KIND_REMOVE);
             put_u64(&mut body, *op_id);
             put_blob(&mut body, name.as_bytes());
             put_blob(&mut body, key);
+            put_u64(&mut body, *stamp);
         }
         Msg::Ack { op_id } => {
             body.push(KIND_ACK);
@@ -225,12 +258,23 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             put_u64(&mut body, *generation);
             put_u32(&mut body, *partition as u32);
             put_u32(&mut body, entries.len() as u32);
-            for (map, key, val, stamp) in entries {
+            for (map, key, val, ttl_ms, stamp) in entries {
                 put_blob(&mut body, map.as_bytes());
                 put_blob(&mut body, key);
                 put_blob(&mut body, val);
+                put_u64(&mut body, *ttl_ms);
                 put_u64(&mut body, *stamp);
             }
+        }
+        Msg::MigrateChunkAck {
+            generation,
+            partition,
+            ok,
+        } => {
+            body.push(KIND_MIG_CHUNK_ACK);
+            put_u64(&mut body, *generation);
+            put_u32(&mut body, *partition as u32);
+            body.push(*ok as u8);
         }
         Msg::MigrateEnd {
             generation,
@@ -239,6 +283,10 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             body.push(KIND_MIG_END);
             put_u64(&mut body, *generation);
             put_u32(&mut body, *partition as u32);
+        }
+        Msg::MigrateEndAck { generation } => {
+            body.push(KIND_MIG_END_ACK);
+            put_u64(&mut body, *generation);
         }
         Msg::BackupState {
             op_id,
@@ -313,41 +361,51 @@ struct Reader<'a> {
     pos: usize,
 }
 impl Reader<'_> {
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.pos)
+    }
     fn u8(&mut self) -> Option<u8> {
         let v = *self.b.get(self.pos)?;
         self.pos += 1;
         Some(v)
     }
     fn u32(&mut self) -> Option<u32> {
-        let s = self.b.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
+        let end = self.pos.checked_add(4)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(u32::from_be_bytes(s.try_into().unwrap()))
     }
     fn u64(&mut self) -> Option<u64> {
-        let s = self.b.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let end = self.pos.checked_add(8)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(u64::from_be_bytes(s.try_into().unwrap()))
     }
     fn blob(&mut self) -> Option<Vec<u8>> {
         let len = self.u32()? as usize;
-        let s = self.b.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(s.to_vec())
     }
     fn string(&mut self) -> Option<String> {
-        Some(String::from_utf8_lossy(&self.blob()?).into_owned())
+        String::from_utf8(self.blob()?).ok()
     }
     fn i64(&mut self) -> Option<i64> {
-        let s = self.b.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let end = self.pos.checked_add(8)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(i64::from_be_bytes(s.try_into().unwrap()))
     }
     fn uuid(&mut self) -> Option<(i64, i64)> {
         Some((self.i64()?, self.i64()?))
     }
     fn values(&mut self) -> Option<Vec<Vec<u8>>> {
-        let c = self.u32()?;
-        let mut out = Vec::with_capacity(c as usize);
+        let c = self.u32()? as usize;
+        if c > self.remaining() / 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(c.min(MAX_VEC_PREALLOC));
         for _ in 0..c {
             out.push(self.blob()?);
         }
@@ -365,21 +423,33 @@ impl Reader<'_> {
     }
 }
 
-/// Decode one frame at the start of `buf`. Returns `(msg, bytes_consumed)`, or
-/// `None` if a full frame isn't buffered yet (or the frame is malformed).
-pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
+/// Decode one frame at the start of `buf`, distinguishing incomplete buffers
+/// from malformed frames so callers can drop malformed peers immediately.
+pub fn try_decode(buf: &[u8]) -> Result<(Msg, usize), DecodeError> {
     if buf.len() < 4 {
-        return None;
+        return Err(DecodeError::Incomplete);
     }
     let len = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
-    let total = 4 + len;
+    if len == 0 || len > MAX_MEMBER_FRAME_LEN {
+        return Err(DecodeError::Malformed("frame length out of bounds"));
+    }
+    let total = 4usize
+        .checked_add(len)
+        .ok_or(DecodeError::Malformed("frame length overflow"))?;
     if buf.len() < total {
-        return None;
+        return Err(DecodeError::Incomplete);
     }
     let body = &buf[4..total];
     let mut r = Reader { b: body, pos: 0 };
-    let kind = *body.first()?;
-    r.pos = 1;
+    let kind = r.u8().ok_or(DecodeError::Malformed("empty frame"))?;
+    let msg = decode_body(kind, &mut r).ok_or(DecodeError::Malformed("invalid frame body"))?;
+    if r.pos != body.len() {
+        return Err(DecodeError::Malformed("trailing frame bytes"));
+    }
+    Ok((msg, total))
+}
+
+fn decode_body(kind: u8, r: &mut Reader<'_>) -> Option<Msg> {
     let msg = match kind {
         KIND_HELLO => Msg::Hello { index: r.u32()? },
         KIND_PUT => Msg::BackupPut {
@@ -388,11 +458,13 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
             key: r.blob()?,
             value: r.blob()?,
             ttl_ms: r.u64()?,
+            stamp: r.u64()?,
         },
         KIND_REMOVE => Msg::BackupRemove {
             op_id: r.u64()?,
             name: r.string()?,
             key: r.blob()?,
+            stamp: r.u64()?,
         },
         KIND_ACK => Msg::Ack { op_id: r.u64()? },
         KIND_HEARTBEAT => Msg::Heartbeat {
@@ -408,7 +480,10 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
         KIND_VIEW => {
             let generation = r.u64()?;
             let count = r.u32()? as usize;
-            let mut members = Vec::with_capacity(count);
+            if count > r.remaining() / 37 {
+                return None;
+            }
+            let mut members = Vec::with_capacity(count.min(MAX_VEC_PREALLOC));
             for _ in 0..count {
                 members.push(r.member()?);
             }
@@ -425,9 +500,12 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
             let generation = r.u64()?;
             let partition = r.u32()? as i32;
             let count = r.u32()? as usize;
-            let mut entries = Vec::with_capacity(count);
+            if count > r.remaining() / 28 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(count.min(MAX_VEC_PREALLOC));
             for _ in 0..count {
-                entries.push((r.string()?, r.blob()?, r.blob()?, r.u64()?));
+                entries.push((r.string()?, r.blob()?, r.blob()?, r.u64()?, r.u64()?));
             }
             Msg::MigrateChunk {
                 generation,
@@ -435,9 +513,17 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
                 entries,
             }
         }
+        KIND_MIG_CHUNK_ACK => Msg::MigrateChunkAck {
+            generation: r.u64()?,
+            partition: r.u32()? as i32,
+            ok: r.u8()? != 0,
+        },
         KIND_MIG_END => Msg::MigrateEnd {
             generation: r.u64()?,
             partition: r.u32()? as i32,
+        },
+        KIND_MIG_END_ACK => Msg::MigrateEndAck {
+            generation: r.u64()?,
         },
         KIND_BACKUP_STATE => Msg::BackupState {
             op_id: r.u64()?,
@@ -459,7 +545,10 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
             let generation = r.u64()?;
             let partition = r.u32()? as i32;
             let count = r.u32()? as usize;
-            let mut entries = Vec::with_capacity(count);
+            if count > r.remaining() / 12 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(count.min(MAX_VEC_PREALLOC));
             for _ in 0..count {
                 entries.push((r.string()?, r.blob()?, r.values()?));
             }
@@ -480,7 +569,13 @@ pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
         },
         _ => return None,
     };
-    Some((msg, total))
+    Some(msg)
+}
+
+/// Decode one frame at the start of `buf`. Returns `(msg, bytes_consumed)`, or
+/// `None` if a full frame isn't buffered yet (or the frame is malformed).
+pub fn decode(buf: &[u8]) -> Option<(Msg, usize)> {
+    try_decode(buf).ok()
 }
 
 #[cfg(test)]
@@ -508,12 +603,14 @@ mod tests {
                 name: "m".into(),
                 key: b"k".to_vec(),
                 value: b"v".to_vec(),
-                ttl_ms: 0,
+                ttl_ms: 500,
+                stamp: 12345,
             },
             Msg::BackupRemove {
                 op_id: 3,
                 name: "people".into(),
                 key: b"alice".to_vec(),
+                stamp: 67890,
             },
             Msg::Heartbeat {
                 from_join_id: 2,
@@ -553,12 +650,18 @@ mod tests {
             Msg::MigrateChunk {
                 generation: 4,
                 partition: 17,
-                entries: vec![("people".into(), b"k".to_vec(), b"v".to_vec(), 42)],
+                entries: vec![("people".into(), b"k".to_vec(), b"v".to_vec(), 250, 42)],
+            },
+            Msg::MigrateChunkAck {
+                generation: 4,
+                partition: 17,
+                ok: true,
             },
             Msg::MigrateEnd {
                 generation: 4,
                 partition: 17,
             },
+            Msg::MigrateEndAck { generation: 4 },
             Msg::BackupState {
                 op_id: 8,
                 partition: 5,
@@ -591,6 +694,7 @@ mod tests {
 
     #[test]
     fn incomplete_frame_is_none() {
+        assert_eq!(try_decode(&[0, 0, 0, 9]), Err(DecodeError::Incomplete));
         assert!(decode(&[0, 0, 0, 9]).is_none()); // declares 9 body bytes, has 0
         assert!(decode(&[0, 0]).is_none());
     }
@@ -603,5 +707,59 @@ mod tests {
         assert_eq!(m1, Msg::Ack { op_id: 1 });
         let (m2, _) = decode(&buf[n1..]).unwrap();
         assert_eq!(m2, Msg::Ack { op_id: 2 });
+    }
+
+    #[test]
+    fn rejects_adversarial_counts_and_lengths() {
+        // Zero-length frame.
+        assert!(matches!(
+            try_decode(&[0, 0, 0, 0]),
+            Err(DecodeError::Malformed(_))
+        ));
+        // Oversize frame (> MAX_MEMBER_FRAME_LEN).
+        let huge = ((MAX_MEMBER_FRAME_LEN + 1) as u32).to_be_bytes();
+        assert!(matches!(try_decode(&huge), Err(DecodeError::Malformed(_))));
+
+        // Huge member count in MemberView (OOM guard).
+        let mut body = vec![KIND_VIEW];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Huge chunk count in MigrateChunk.
+        let mut body = vec![KIND_MIG_CHUNK];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Huge values count in BackupMm.
+        let mut body = vec![KIND_BACKUP_MM];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        put_blob(&mut body, b"mm");
+        put_blob(&mut body, b"k");
+        body.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Invalid UTF-8 in string field.
+        let mut body = vec![KIND_SQL_SCATTER];
+        body.extend_from_slice(&1u64.to_be_bytes());
+        put_blob(&mut body, &[0xFF, 0xFE, 0xFD]);
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(matches!(try_decode(&frame), Err(DecodeError::Malformed(_))));
+
+        // Trailing garbage bytes inside declared frame length.
+        let mut valid = encode(&Msg::Ack { op_id: 7 });
+        let new_len = (valid.len() - 4 + 2) as u32;
+        valid[0..4].copy_from_slice(&new_len.to_be_bytes());
+        valid.extend_from_slice(&[0xAA, 0xBB]);
+        assert!(matches!(try_decode(&valid), Err(DecodeError::Malformed(_))));
     }
 }

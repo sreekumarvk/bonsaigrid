@@ -31,6 +31,7 @@ impl Handler for Sender {
                     key: b"k".to_vec(),
                     value: b"v".to_vec(),
                     ttl_ms: 0,
+                    stamp: 1,
                 },
             ));
             self.sent = true;

@@ -10,16 +10,15 @@ impl fmt::Display for ProcessorError {
     }
 }
 
+/// Result of processing an entry: `(new_value, client_result)`.
+pub type ProcessResult = Result<(Option<Vec<u8>>, Option<Vec<u8>>), ProcessorError>;
+
 /// A server-side mutator that applies to a map entry.
 pub trait EntryProcessor {
     /// Applies the processor to the entry.
     /// Returns `(new_value, result)` where `new_value` is the updated value (or None if unchanged/removed),
     /// and `result` is the object to send back to the client.
-    fn process(
-        &self,
-        key: &[u8],
-        value: Option<&[u8]>,
-    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), ProcessorError>;
+    fn process(&self, key: &[u8], value: Option<&[u8]>) -> ProcessResult;
 }
 
 /// Tries to parse a built-in IdentifiedDataSerializable entry processor.

@@ -30,7 +30,7 @@ mod tests {
         encode(&mut frames, "127.0.0.1", 5701);
         assert!(frames[0].flags & BEGIN_DS != 0);
         assert_eq!(read_i32_le(&frames[1].content, 0), 5701);
-        assert_eq!(decode_string(&frames[2]), "127.0.0.1");
+        assert_eq!(decode_string(&frames[2]).unwrap(), "127.0.0.1");
         assert!(frames[3].flags & END_DS != 0);
     }
 }

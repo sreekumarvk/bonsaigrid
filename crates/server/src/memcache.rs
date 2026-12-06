@@ -6,15 +6,58 @@
 //! flush_all, version, verbosity, quit, plus `noreply`, flags, and exptime.
 //! incr/decr/append/prepend are phase 2 (they must preserve the existing TTL).
 
+use crate::handlers::Cfg;
+use security::{Action, Principal, ResourceType};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use store::{McAction, Store};
 
 /// The store map memcached keys live in (isolated from Hazelcast maps).
 pub const MAP: &str = "memcache";
+/// Maximum memcached command line length (excluding `\r\n`).
+pub const MAX_LINE: usize = 4096;
 /// Item value cap, matching memcached's default 1 MiB.
 pub const MAX_VALUE: usize = 1 << 20;
 const MAX_KEY: usize = 250;
 const HDR: usize = 12; // value blob header: [flags: u32 LE][cas: u64 LE]
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Verify memcached `auth <user> <pass>` credentials against `Cfg`.
+pub fn verify_memcache_auth(cfg: &Cfg, user: &str, pass: &str) -> Option<Arc<Principal>> {
+    if !cfg.requires_auth() {
+        return Some(cfg.security.anonymous());
+    }
+    if cfg.security.requires_auth() {
+        return cfg.security.authenticate(Some(user), Some(pass));
+    }
+    if let Some(expected_user) = &cfg.username {
+        let expected_pass = cfg.password.as_deref().unwrap_or("");
+        let user_ok = !expected_user.is_empty()
+            && !user.is_empty()
+            && ct_eq(user.as_bytes(), expected_user.as_bytes());
+        let pass_ok = !expected_pass.is_empty()
+            && !pass.is_empty()
+            && ct_eq(pass.as_bytes(), expected_pass.as_bytes());
+        if user_ok && pass_ok {
+            return Some(Arc::new(Principal {
+                name: expected_user.clone(),
+                grants: Vec::new(),
+                is_admin: true,
+            }));
+        }
+    }
+    None
+}
 
 // ---- value header ----------------------------------------------------------
 
@@ -52,13 +95,13 @@ pub fn classify_exptime(exptime: i64, now_unix: u64) -> Ttl {
     } else if exptime < 0 {
         Ttl::Past
     } else if exptime <= 2_592_000 {
-        Ttl::Ms(exptime as u64 * 1000)
+        Ttl::Ms((exptime as u64).saturating_mul(1000))
     } else {
         let abs = exptime as u64;
         if abs <= now_unix {
             Ttl::Past
         } else {
-            Ttl::Ms((abs - now_unix) * 1000)
+            Ttl::Ms(abs.saturating_sub(now_unix).saturating_mul(1000))
         }
     }
 }
@@ -93,9 +136,16 @@ fn is_storage(verb: &[u8]) -> bool {
 /// data block for storage commands). `Need` if the buffer is short.
 pub fn frame(acc: &[u8]) -> Frame {
     let Some(eol) = find_crlf(acc) else {
-        return Frame::Need;
+        return if acc.len() > MAX_LINE {
+            Frame::Have(acc.len())
+        } else {
+            Frame::Need
+        };
     };
     let line_end = eol + 2;
+    if eol > MAX_LINE {
+        return Frame::Have(line_end);
+    }
     let toks = tokens(&acc[..eol]);
     if toks.first().map(|v| is_storage(v)).unwrap_or(false) {
         // <bytes> is the 5th token (verb key flags exptime bytes ...).
@@ -105,7 +155,13 @@ pub fn frame(acc: &[u8]) -> Frame {
             .and_then(|s| s.parse::<usize>().ok())
         {
             Some(bytes) => {
-                let need = line_end + bytes + 2; // data + trailing CRLF
+                if bytes > MAX_VALUE {
+                    // Reject oversize storage commands before buffering the body.
+                    return Frame::Have(line_end);
+                }
+                let Some(need) = line_end.checked_add(bytes).and_then(|n| n.checked_add(2)) else {
+                    return Frame::Have(line_end);
+                };
                 if acc.len() >= need {
                     Frame::Have(need)
                 } else {
@@ -161,6 +217,15 @@ pub enum Command {
         noreply: bool,
     },
     Quit,
+    Auth {
+        user: String,
+        pass: String,
+    },
+    /// Value exceeds `MAX_VALUE` (flagged before buffering when `close = true`).
+    TooLarge {
+        noreply: bool,
+        close: bool,
+    },
     /// Unknown command → `ERROR`.
     Error,
     /// Malformed command → `CLIENT_ERROR <msg>`.
@@ -184,6 +249,9 @@ fn is_noreply(t: Option<&&[u8]>) -> bool {
 /// Parse one complete command (the slice `frame` returned `Have(n)` for).
 pub fn parse(cmd: &[u8]) -> Command {
     let eol = find_crlf(cmd).unwrap_or(cmd.len());
+    if eol > MAX_LINE {
+        return Command::ClientError("command line too long");
+    }
     let toks = tokens(&cmd[..eol]);
     let Some(&verb) = toks.first() else {
         return Command::Error;
@@ -224,11 +292,25 @@ pub fn parse(cmd: &[u8]) -> Command {
                 (0, 5)
             };
             let noreply = is_noreply(toks.get(nr_idx));
-            let ds = eol + 2;
-            let Some(data) = cmd.get(ds..ds + bytes) else {
+            if bytes > MAX_VALUE {
+                // If `frame()` cut right after `\r\n`, unread payload bytes may
+                // remain on the wire, so close the connection after reporting.
+                let close = cmd.len() <= eol.saturating_add(2);
+                return Command::TooLarge { noreply, close };
+            }
+            let Some(ds) = eol.checked_add(2) else {
                 return Command::ClientError("bad data chunk");
             };
-            if cmd.get(ds + bytes..ds + bytes + 2) != Some(&b"\r\n"[..]) {
+            let Some(end) = ds.checked_add(bytes) else {
+                return Command::ClientError("bad data chunk");
+            };
+            let Some(end_crlf) = end.checked_add(2) else {
+                return Command::ClientError("bad data chunk");
+            };
+            let Some(data) = cmd.get(ds..end) else {
+                return Command::ClientError("bad data chunk");
+            };
+            if cmd.get(end..end_crlf) != Some(&b"\r\n"[..]) {
                 return Command::ClientError("bad data chunk");
             }
             let op = match verb {
@@ -277,6 +359,19 @@ pub fn parse(cmd: &[u8]) -> Command {
         b"verbosity" => Command::Verbosity {
             noreply: is_noreply(toks.last()),
         },
+        b"auth" => {
+            if toks.len() != 3 {
+                return Command::ClientError("bad command line format");
+            }
+            let (Ok(user), Ok(pass)) = (std::str::from_utf8(toks[1]), std::str::from_utf8(toks[2]))
+            else {
+                return Command::ClientError("bad command line format");
+            };
+            Command::Auth {
+                user: user.to_string(),
+                pass: pass.to_string(),
+            }
+        }
         b"quit" => Command::Quit,
         _ => Command::Error,
     }
@@ -284,8 +379,8 @@ pub fn parse(cmd: &[u8]) -> Command {
 
 // ---- execution -------------------------------------------------------------
 
-/// Execute one parsed command against the store. Returns the reply bytes (empty
-/// when suppressed by `noreply`) and whether the connection should close (`quit`).
+/// Execute one parsed command against the store without auth enforcement
+/// (open mode). Returns the reply bytes and whether the connection should close.
 pub fn execute(
     store: &Store,
     cmd: &Command,
@@ -293,7 +388,102 @@ pub fn execute(
     cas_ctr: &AtomicU64,
     version: &str,
 ) -> (Vec<u8>, bool) {
+    execute_inner(store, cmd, now_unix, cas_ctr, version, None)
+}
+
+/// Per-connection auth & RBAC context for [`execute_with_auth`].
+pub struct AuthCtx<'a> {
+    pub cfg: &'a Cfg,
+    pub principal: &'a mut Arc<Principal>,
+    pub peer_cert: Option<&'a [u8]>,
+}
+
+/// Execute one parsed command against the store with authentication and RBAC
+/// enforcement against `auth.cfg`, `auth.principal`, and optional mTLS `auth.peer_cert`.
+pub fn execute_with_auth(
+    store: &Store,
+    cmd: &Command,
+    now_unix: u64,
+    cas_ctr: &AtomicU64,
+    version: &str,
+    auth: AuthCtx<'_>,
+) -> (Vec<u8>, bool) {
+    execute_inner(store, cmd, now_unix, cas_ctr, version, Some(auth))
+}
+
+fn required_action(cmd: &Command) -> Option<Action> {
+    match cmd {
+        Command::Get { .. } => Some(Action::Read),
+        Command::Store { .. } | Command::Touch { .. } => Some(Action::Put),
+        Command::Delete { .. } | Command::FlushAll { .. } => Some(Action::Remove),
+        _ => None,
+    }
+}
+
+fn execute_inner(
+    store: &Store,
+    cmd: &Command,
+    now_unix: u64,
+    cas_ctr: &AtomicU64,
+    version: &str,
+    mut auth: Option<AuthCtx<'_>>,
+) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
+
+    if let Some(a) = auth.as_mut() {
+        if a.cfg.requires_auth() && !a.principal.is_authenticated() {
+            if let Some(der) = a.peer_cert {
+                if let Some(p) = a.cfg.security.authenticate_cert(der) {
+                    *a.principal = p;
+                }
+            }
+        }
+    }
+
+    match cmd {
+        Command::Quit => return (out, true),
+        Command::TooLarge { noreply, close } => {
+            if !noreply {
+                out.extend_from_slice(b"SERVER_ERROR object too large for cache\r\n");
+            }
+            return (out, *close);
+        }
+        Command::ClientError(msg) => {
+            out.extend_from_slice(format!("CLIENT_ERROR {msg}\r\n").as_bytes());
+            return (out, false);
+        }
+        Command::Auth { user, pass } => {
+            if let Some(a) = auth {
+                match verify_memcache_auth(a.cfg, user, pass) {
+                    Some(p) => {
+                        *a.principal = p;
+                        out.extend_from_slice(b"OK\r\n");
+                    }
+                    None => {
+                        out.extend_from_slice(b"CLIENT_ERROR authentication failed\r\n");
+                    }
+                }
+            } else {
+                out.extend_from_slice(b"OK\r\n");
+            }
+            return (out, false);
+        }
+        _ => {}
+    }
+
+    if let Some(a) = auth {
+        if a.cfg.requires_auth() && !a.principal.is_authenticated() {
+            out.extend_from_slice(b"CLIENT_ERROR authentication required\r\n");
+            return (out, false);
+        }
+        if let Some(action) = required_action(cmd) {
+            if !a.principal.authorize(ResourceType::Map, MAP, action) {
+                out.extend_from_slice(b"CLIENT_ERROR unauthorized\r\n");
+                return (out, false);
+            }
+        }
+    }
+
     let next_cas = || cas_ctr.fetch_add(1, Ordering::Relaxed) + 1;
     match cmd {
         Command::Get { keys, with_cas } => {
@@ -425,7 +615,13 @@ pub fn execute(
                 out.extend_from_slice(b"OK\r\n");
             }
         }
-        Command::Quit => return (out, true),
+        Command::Quit | Command::Auth { .. } => return (out, true),
+        Command::TooLarge { noreply, close } => {
+            if !noreply {
+                out.extend_from_slice(b"SERVER_ERROR object too large for cache\r\n");
+            }
+            return (out, *close);
+        }
         Command::Error | Command::NotImplemented => out.extend_from_slice(b"ERROR\r\n"),
         Command::ClientError(msg) => {
             out.extend_from_slice(format!("CLIENT_ERROR {msg}\r\n").as_bytes());

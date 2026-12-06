@@ -1,21 +1,21 @@
 //! Single-core io_uring reactor.
 //!
 //! Replaces the blocking thread-per-connection model with one event loop driving
-//! many connections via io_uring. Per-connection buffers are allocated once at
-//! accept and reused across every request — the recv/parse/send hot path makes
-//! no per-request socket-buffer allocation. (The codec/dispatch layer still
-//! allocates response frames; eliminating that is a later refactor.)
-//!
-//! Designed to be run once (increment 2) or spawned once per pinned core over a
-//! SO_REUSEPORT listener (increment 3).
+//! many connections via io_uring. Per-connection buffers start small and grow
+//! adaptively (shrinking back once drained) so idle sockets use minimal memory
+//! while the recv/parse/send hot path avoids per-request socket-buffer
+//! allocations.
 
-use io_uring::{opcode, types, IoUring};
+use crate::events::{EventBroker, EventFd};
+use io_uring::{opcode, squeue, types, IoUring};
 use protocol::fixed::read_u16_le;
 use protocol::fragment::Reassembler;
 use protocol::frame::{message_len, UNFRAGMENTED};
 use security::tls::{Handshake, TlsAcceptor, TlsMode};
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Per-connection transport-security state.
 enum ConnTls {
@@ -25,6 +25,9 @@ enum ConnTls {
     Detect,
     /// TLS handshake in progress (userspace rustls).
     Handshaking(Box<Handshake>),
+    /// Handshake finished, but final handshake bytes are still draining from
+    /// `out`/`sendbuf` before we can install kTLS on the socket.
+    Draining(Box<Handshake>),
     /// kTLS installed — the io_uring data path carries plaintext, kernel crypts.
     Ktls,
 }
@@ -33,21 +36,230 @@ enum ConnTls {
 // connection across reactor threads.
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const OP_MASK: u64 = 0b111;
+const OP_RECV: u64 = 0;
+const OP_SEND: u64 = 1;
+const OP_CANCEL: u64 = 2;
+const OP_EVENTFD: u64 = 3;
+
 // Accepts use the top of the user_data range, one slot per listener.
 const ACCEPT_BASE: u64 = u64::MAX - 255;
 // Periodic timer used to flush cross-connection events even when a connection
 // has no socket activity of its own.
 const TIMEOUT_UD: u64 = ACCEPT_BASE - 1;
-const RECV_BUF: usize = 64 * 1024;
-const OUT_CAP: usize = 4 * 1024 * 1024; // reserved so appends never realloc mid-send
+const EVENTFD_UD: u64 = ((ACCEPT_BASE - 8) & !OP_MASK) | OP_EVENTFD;
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+const RECV_BUF: usize = 64 * 1024;
+const INIT_OUT_CAP: usize = 8 * 1024;
+const SHRINK_THRESHOLD: usize = 256 * 1024;
+const MAX_OUT_CAP: usize = 8 * 1024 * 1024;
+const MAX_ACC_LEN: usize = 64 * 1024 * 1024;
+const MAX_HTTP_BUF: usize = 64 * 1024;
+const SNIFF_LIMIT: usize = 64;
+
+fn encode_ud(slot: usize, op: u64) -> u64 {
+    ((slot as u64) << 3) | (op & OP_MASK)
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Mode {
     Unknown,  // haven't seen the preamble yet
     Binary,   // CP2 client protocol
-    Http,     // REST (health endpoints)
+    Http,     // REST (health/admin endpoints)
     Memcache, // memcached ASCII text protocol
     Resp,     // RESP2 (Redis protocol)
+}
+
+/// Bounded worker pool for offloading slow PBKDF2 authentication checks off
+/// the reactor thread.
+pub struct AuthPool {
+    inner: Arc<AuthPoolInner>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+struct AuthPoolInner {
+    state: Mutex<AuthPoolState>,
+    cvar: Condvar,
+}
+
+struct AuthPoolState {
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
+    max_queue: usize,
+    shutting_down: bool,
+}
+
+impl AuthPool {
+    /// Spawn `workers` background threads draining up to `max_queue` pending
+    /// authentication jobs.
+    pub fn new(workers: usize, max_queue: usize) -> Self {
+        let workers_n = workers.max(1);
+        let inner = Arc::new(AuthPoolInner {
+            state: Mutex::new(AuthPoolState {
+                queue: VecDeque::new(),
+                max_queue: max_queue.max(1),
+                shutting_down: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(workers_n);
+        for i in 0..workers_n {
+            let inner_w = inner.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("bonsai-auth-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut g = inner_w.state.lock().unwrap();
+                        while g.queue.is_empty() && !g.shutting_down {
+                            g = inner_w.cvar.wait(g).unwrap();
+                        }
+                        if g.shutting_down && g.queue.is_empty() {
+                            return;
+                        }
+                        g.queue.pop_front()
+                    };
+                    if let Some(j) = job {
+                        j();
+                    }
+                })
+                .expect("spawn auth worker");
+            handles.push(handle);
+        }
+        Self {
+            inner,
+            workers: handles,
+        }
+    }
+
+    /// Enqueue an auth job without blocking; returns `false` if the bounded
+    /// queue is saturated or shutting down.
+    pub fn try_spawn(&self, job: Box<dyn FnOnce() + Send>) -> bool {
+        let mut g = self.inner.state.lock().unwrap();
+        if g.shutting_down || g.queue.len() >= g.max_queue {
+            return false;
+        }
+        g.queue.push_back(job);
+        self.inner.cvar.notify_one();
+        true
+    }
+}
+
+impl Drop for AuthPool {
+    fn drop(&mut self) {
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            g.shutting_down = true;
+            self.inner.cvar.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Outcome of attempting to offload an incoming message/command to `AuthPool`.
+pub enum OffloadResult {
+    /// Not an auth command (or offloading disabled); execute synchronously.
+    PassThrough,
+    /// Submitted to background `AuthPool`; pause further dispatch on this
+    /// connection until `drain_completions` delivers the reply.
+    Submitted,
+    /// Saturated or immediate error: send `Vec<u8>` immediately without pausing.
+    ImmediateReply(Vec<u8>),
+}
+
+/// Optional per-reactor hook for offloading PBKDF2 authentication off the
+/// `io_uring` thread.
+pub trait AuthOffload {
+    fn offload_binary(
+        &mut self,
+        conn_id: u64,
+        msg: &[u8],
+        peer_cert: Option<&[u8]>,
+        wake: &Arc<EventFd>,
+    ) -> OffloadResult;
+
+    fn offload_memcache(
+        &mut self,
+        conn_id: u64,
+        cmd: &[u8],
+        peer_cert: Option<&[u8]>,
+        wake: &Arc<EventFd>,
+    ) -> OffloadResult;
+
+    fn offload_resp(
+        &mut self,
+        conn_id: u64,
+        cmd: &[u8],
+        peer_cert: Option<&[u8]>,
+        wake: &Arc<EventFd>,
+    ) -> OffloadResult;
+
+    fn drain_completions(&mut self, on_done: &mut dyn FnMut(u64, Vec<u8>));
+}
+
+/// Configuration for [`run_ex`]. Construct via [`ReactorConfig::new`] so
+/// closure lifetimes infer cleanly, then attach optional TLS, broker, and auth offload.
+pub struct ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick> {
+    pub dispatch: FDisp,
+    pub http: FHttp,
+    pub memcache: FMc,
+    pub resp: FResp,
+    pub drain_events: FDrain,
+    pub on_close: FClose,
+    pub on_tick: FTick,
+    pub tls: Option<TlsAcceptor>,
+    pub broker: Option<Arc<EventBroker>>,
+    pub auth_offload: Option<Box<dyn AuthOffload>>,
+}
+
+impl<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>
+    ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>
+where
+    FDisp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
+    FHttp: Fn(&str, &str, Option<&str>) -> (u16, &'static str, String),
+    FMc: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FResp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FDrain: Fn(u64, &mut Vec<u8>),
+    FClose: Fn(u64),
+    FTick: FnMut(),
+{
+    pub fn new(
+        dispatch: FDisp,
+        http: FHttp,
+        memcache: FMc,
+        resp: FResp,
+        drain_events: FDrain,
+        on_close: FClose,
+        on_tick: FTick,
+    ) -> Self {
+        Self {
+            dispatch,
+            http,
+            memcache,
+            resp,
+            drain_events,
+            on_close,
+            on_tick,
+            tls: None,
+            broker: None,
+            auth_offload: None,
+        }
+    }
+
+    pub fn with_tls(mut self, tls: Option<TlsAcceptor>) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    pub fn with_broker(mut self, broker: Option<Arc<EventBroker>>) -> Self {
+        self.broker = broker;
+        self
+    }
+
+    pub fn with_auth_offload(mut self, auth_offload: Option<Box<dyn AuthOffload>>) -> Self {
+        self.auth_offload = auth_offload;
+        self
+    }
 }
 
 struct Conn {
@@ -59,105 +271,177 @@ struct Conn {
     // Bytes currently being sent. Separate from `out` so appends to `out` can't
     // reallocate the memory an in-flight io_uring Send still references.
     sendbuf: Vec<u8>,
-    inflight_send: usize, // bytes currently being sent (0 == no send in flight)
-    mode: Mode,
+    inflight_recv: u32,
+    inflight_send: u32,
+    closing: bool,
+    cancel_submitted: bool,
     close_after_flush: bool,
-    open: bool,
+    mode: Mode,
+    http_scan_pos: usize,
+    auth_inflight: bool,
     frag: Reassembler,
     tls: ConnTls,
     /// The mTLS client's leaf certificate (DER), captured at handshake completion;
-    /// `None` for plaintext or one-way TLS. Lets `ClientAuthentication` resolve the
-    /// cert identity to a principal.
+    /// `None` for plaintext or one-way TLS.
     peer_cert: Option<Vec<u8>>,
 }
 
 impl Conn {
     fn new(fd: RawFd, tls: ConnTls) -> Conn {
-        let mut out = Vec::new();
-        out.reserve_exact(OUT_CAP);
-        let mut sendbuf = Vec::new();
-        sendbuf.reserve_exact(OUT_CAP);
         Conn {
             fd,
             conn_id: CONN_SEQ.fetch_add(1, Ordering::Relaxed),
             rbuf: vec![0u8; RECV_BUF].into_boxed_slice(),
-            acc: Vec::with_capacity(RECV_BUF),
-            out,
-            sendbuf,
+            acc: Vec::with_capacity(INIT_OUT_CAP),
+            out: Vec::with_capacity(INIT_OUT_CAP),
+            sendbuf: Vec::with_capacity(INIT_OUT_CAP),
+            inflight_recv: 0,
             inflight_send: 0,
-            mode: Mode::Unknown,
+            closing: false,
+            cancel_submitted: false,
             close_after_flush: false,
-            open: true,
+            mode: Mode::Unknown,
+            http_scan_pos: 0,
+            auth_inflight: false,
             frag: Reassembler::new(),
             tls,
             peer_cert: None,
         }
     }
+
+    fn has_inflight(&self) -> bool {
+        self.inflight_recv > 0 || self.inflight_send > 0
+    }
+
+    fn out_exceeded(&self) -> bool {
+        self.out.len().saturating_add(self.sendbuf.len()) > MAX_OUT_CAP
+    }
+}
+
+fn shrink_if_needed(buf: &mut Vec<u8>) {
+    if buf.is_empty() && buf.capacity() > SHRINK_THRESHOLD {
+        buf.shrink_to(INIT_OUT_CAP);
+    }
 }
 
 /// The initial per-connection TLS state implied by the node's acceptor.
-fn initial_tls(acceptor: &Option<TlsAcceptor>) -> ConnTls {
+/// Never falls back to plaintext under `TlsMode::Required`.
+fn initial_tls(acceptor: &Option<TlsAcceptor>) -> std::io::Result<ConnTls> {
     match acceptor {
-        None => ConnTls::Plain,
+        None => Ok(ConnTls::Plain),
         Some(a) => match a.mode() {
-            TlsMode::Disabled => ConnTls::Plain,
-            TlsMode::Permissive => ConnTls::Detect,
-            TlsMode::Required => match a.handshake() {
-                Ok(hs) => ConnTls::Handshaking(Box::new(hs)),
-                Err(_) => ConnTls::Plain, // config error; fall back (accept will still work)
-            },
+            TlsMode::Disabled => Ok(ConnTls::Plain),
+            TlsMode::Permissive => Ok(ConnTls::Detect),
+            TlsMode::Required => a.handshake().map(|hs| ConnTls::Handshaking(Box::new(hs))),
         },
     }
 }
 
-fn recv_ud(id: usize) -> u64 {
-    (id as u64) << 1
-}
-fn send_ud(id: usize) -> u64 {
-    ((id as u64) << 1) | 1
-}
-
-/// Run the reactor over `listener`, dispatching each parsed request message to
-/// `dispatch` (which returns zero or more reply messages). Never returns under
-/// normal operation.
-/// `dispatch(msg, out)` receives one complete binary request message and appends
-/// framed reply bytes to `out`. `http(path, out)` handles a REST request line
-/// (target path) and appends a full HTTP response to `out`.
+/// Backward-compatible reactor entrypoint used by `crates/jni` and existing
+/// integration tests.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     listeners: Vec<std::net::TcpListener>,
-    mut dispatch: impl FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
+    dispatch: impl FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
     http: impl Fn(&str) -> (u16, &'static str, String),
     mut memcache: impl FnMut(&[u8], &mut Vec<u8>) -> bool,
     mut resp: impl FnMut(&[u8], &mut Vec<u8>) -> bool,
     drain_events: impl Fn(u64, &mut Vec<u8>),
     on_close: impl Fn(u64),
-    mut on_tick: impl FnMut(),
+    on_tick: impl FnMut(),
     tls: Option<TlsAcceptor>,
 ) -> std::io::Result<()> {
+    run_ex(
+        listeners,
+        ReactorConfig::new(
+            dispatch,
+            move |_method, path, _auth| http(path),
+            move |cmd, _conn_id, _peer_cert, out| memcache(cmd, out),
+            move |cmd, _conn_id, _peer_cert, out| resp(cmd, out),
+            drain_events,
+            on_close,
+            on_tick,
+        )
+        .with_tls(tls),
+    )
+}
+
+struct DispatchHooks<'a, FDisp, FHttp, FMc, FResp, FDrain> {
+    dispatch: &'a mut FDisp,
+    http: &'a FHttp,
+    memcache: &'a mut FMc,
+    resp: &'a mut FResp,
+    drain_events: &'a FDrain,
+    tls: &'a Option<TlsAcceptor>,
+    wake_efd: &'a Arc<EventFd>,
+    auth_offload: &'a mut Option<Box<dyn AuthOffload>>,
+}
+
+struct WakeupGuard<'a> {
+    broker: Option<&'a EventBroker>,
+    fd: RawFd,
+}
+
+impl Drop for WakeupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.broker {
+            b.unregister_wakeup(self.fd);
+        }
+    }
+}
+
+/// Extended reactor entrypoint supporting HTTP `(method, path, auth_header)`,
+/// per-connection Memcache/RESP `(conn_id, peer_cert)` context, `EventBroker`
+/// `eventfd` wakeup, and off-reactor PBKDF2 `AuthOffload`.
+pub fn run_ex<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>(
+    listeners: Vec<std::net::TcpListener>,
+    mut cfg: ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>,
+) -> std::io::Result<()>
+where
+    FDisp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
+    FHttp: Fn(&str, &str, Option<&str>) -> (u16, &'static str, String),
+    FMc: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FResp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FDrain: Fn(u64, &mut Vec<u8>),
+    FClose: Fn(u64),
+    FTick: FnMut(),
+{
     let fds: Vec<RawFd> = listeners.iter().map(|l| l.as_raw_fd()).collect();
     let mut ring = IoUring::new(4096)?;
     let mut conns: Vec<Option<Conn>> = Vec::new();
+    let mut conn_slots: HashMap<u64, usize> = HashMap::new();
     let mut free: Vec<usize> = Vec::new();
-    let mut pending: Vec<io_uring::squeue::Entry> = Vec::new();
+    let mut pending: VecDeque<squeue::Entry> = VecDeque::new();
+
+    let wake_efd = Arc::new(EventFd::new()?);
+    if let Some(b) = cfg.broker.as_ref() {
+        b.register_wakeup(&wake_efd);
+    }
+    let _wake_guard = WakeupGuard {
+        broker: cfg.broker.as_deref(),
+        fd: wake_efd.raw_fd(),
+    };
+    let mut efd_buf: u64 = 0;
 
     // Prime one *multishot* accept per listener: a single SQE yields a stream of
     // accept completions, cutting submission churn under connection load.
     for (i, fd) in fds.iter().enumerate() {
-        pending.push(
+        pending.push_back(
             opcode::AcceptMulti::new(types::Fd(*fd))
                 .build()
                 .user_data(ACCEPT_BASE + i as u64),
         );
     }
 
-    // Periodic 20ms timer to flush queued cross-connection events.
+    // Arm eventfd read for immediate cross-thread wakeups.
+    arm_eventfd(&wake_efd, &mut efd_buf, &mut pending);
+
+    // Periodic 20ms timer to flush queued cross-connection events / cluster views.
     let tick = types::Timespec::new().sec(0).nsec(20_000_000);
-    pending.push(opcode::Timeout::new(&tick).build().user_data(TIMEOUT_UD));
+    pending.push_back(opcode::Timeout::new(&tick).build().user_data(TIMEOUT_UD));
 
     let mut flush_events = false;
     loop {
-        // Submit everything queued, then wait for at least one completion.
         flush(&mut ring, &mut pending)?;
         ring.submit_and_wait(1)?;
 
@@ -169,14 +453,19 @@ pub fn run(
         for (ud, res, flags) in cqes {
             if ud == TIMEOUT_UD {
                 flush_events = true;
-                pending.push(opcode::Timeout::new(&tick).build().user_data(TIMEOUT_UD));
+                pending.push_back(opcode::Timeout::new(&tick).build().user_data(TIMEOUT_UD));
+                continue;
+            }
+            if ud == EVENTFD_UD {
+                flush_events = true;
+                arm_eventfd(&wake_efd, &mut efd_buf, &mut pending);
                 continue;
             }
             if ud >= ACCEPT_BASE {
                 let idx = (ud - ACCEPT_BASE) as usize;
                 // Multishot: only re-arm if the kernel won't keep delivering.
                 if !io_uring::cqueue::more(flags) {
-                    pending.push(
+                    pending.push_back(
                         opcode::AcceptMulti::new(types::Fd(fds[idx]))
                             .build()
                             .user_data(ud),
@@ -184,117 +473,278 @@ pub fn run(
                 }
                 if res >= 0 {
                     let fd = res as RawFd;
-                    // Disable Nagle on the accepted client socket. A pipelining
-                    // client (many in-flight requests per connection, e.g. the
-                    // Hazelcast smart client) otherwise hits Nagle + delayed-ACK
-                    // and eats milliseconds of latency; a strict ping-pong client
-                    // never triggers it, which is why it only shows under real
-                    // clients. (The member transport already sets this.)
-                    {
-                        let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-                        let _ = s.set_nodelay(true);
-                        let _ = s.into_raw_fd(); // keep fd open; the reactor owns it
+                    match initial_tls(&cfg.tls) {
+                        Ok(conn_tls) => {
+                            {
+                                let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+                                let _ = s.set_nodelay(true);
+                                let _ = s.into_raw_fd();
+                            }
+                            let c = Conn::new(fd, conn_tls);
+                            let cid = c.conn_id;
+                            let id = match free.pop() {
+                                Some(i) => {
+                                    conns[i] = Some(c);
+                                    i
+                                }
+                                None => {
+                                    conns.push(Some(c));
+                                    conns.len() - 1
+                                }
+                            };
+                            conn_slots.insert(cid, id);
+                            arm_recv(&mut conns, id, &mut pending);
+                        }
+                        Err(_) => {
+                            // Fail closed: never fall back to plaintext under Required TLS.
+                            unsafe { libc::close(fd) };
+                        }
                     }
-                    let id = match free.pop() {
-                        Some(i) => {
-                            conns[i] = Some(Conn::new(fd, initial_tls(&tls)));
-                            i
-                        }
-                        None => {
-                            conns.push(Some(Conn::new(fd, initial_tls(&tls))));
-                            conns.len() - 1
-                        }
-                    };
-                    arm_recv(&mut conns, id, &mut pending);
                 }
                 continue;
             }
 
-            let id = (ud >> 1) as usize;
-            let is_send = ud & 1 == 1;
+            let id = (ud >> 3) as usize;
+            let op = ud & OP_MASK;
             if conns.get(id).and_then(|c| c.as_ref()).is_none() {
                 continue;
             }
 
-            if is_send {
-                on_send(&mut conns, id, res, &mut pending);
-            } else {
-                on_recv(
-                    &mut conns,
-                    id,
-                    res,
-                    &mut pending,
-                    &mut dispatch,
-                    &http,
-                    &mut memcache,
-                    &mut resp,
-                    &drain_events,
-                    &tls,
-                );
-            }
-
-            if !conns[id].as_ref().map(|c| c.open).unwrap_or(false) {
-                if let Some(c) = conns[id].take() {
-                    on_close(c.conn_id);
-                    unsafe { libc::close(c.fd) };
+            match op {
+                OP_CANCEL => {
+                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
                 }
-                free.push(id);
+                OP_SEND => {
+                    {
+                        let c = conns[id].as_mut().unwrap();
+                        c.inflight_send = c.inflight_send.saturating_sub(1);
+                    }
+                    if conns[id].as_ref().unwrap().closing {
+                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                        continue;
+                    }
+                    if on_send(&mut conns, id, res, &mut pending) {
+                        let mut hooks = DispatchHooks {
+                            dispatch: &mut cfg.dispatch,
+                            http: &cfg.http,
+                            memcache: &mut cfg.memcache,
+                            resp: &mut cfg.resp,
+                            drain_events: &cfg.drain_events,
+                            tls: &cfg.tls,
+                            wake_efd: &wake_efd,
+                            auth_offload: &mut cfg.auth_offload,
+                        };
+                        process_acc(&mut conns, id, &mut pending, &mut hooks);
+                    }
+                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                }
+                OP_RECV => {
+                    {
+                        let c = conns[id].as_mut().unwrap();
+                        c.inflight_recv = c.inflight_recv.saturating_sub(1);
+                    }
+                    if conns[id].as_ref().unwrap().closing {
+                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                        continue;
+                    }
+                    let mut hooks = DispatchHooks {
+                        dispatch: &mut cfg.dispatch,
+                        http: &cfg.http,
+                        memcache: &mut cfg.memcache,
+                        resp: &mut cfg.resp,
+                        drain_events: &cfg.drain_events,
+                        tls: &cfg.tls,
+                        wake_efd: &wake_efd,
+                        auth_offload: &mut cfg.auth_offload,
+                    };
+                    on_recv(&mut conns, id, res, &mut pending, &mut hooks);
+                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                }
+                _ => {}
             }
         }
 
-        // On each timer tick, flush queued events to every binary connection
-        // (covers events published by *other* connections).
+        // Drain any completed off-reactor auth outcomes immediately.
+        if cfg.auth_offload.is_some() {
+            let mut completed = Vec::new();
+            if let Some(offload) = cfg.auth_offload.as_mut() {
+                offload.drain_completions(&mut |conn_id, reply| {
+                    completed.push((conn_id, reply));
+                });
+            }
+            for (conn_id, reply) in completed {
+                if let Some(&id) = conn_slots.get(&conn_id) {
+                    let action = if let Some(c) = conns.get_mut(id).and_then(|c| c.as_mut()) {
+                        if !c.closing {
+                            c.auth_inflight = false;
+                            c.out.extend_from_slice(&reply);
+                            Some((c.out_exceeded(), !c.acc.is_empty()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((exceeded, has_acc)) = action {
+                        if exceeded {
+                            start_close(&mut conns, id, &mut pending);
+                        } else {
+                            maybe_arm_send(&mut conns, id, &mut pending);
+                            if has_acc {
+                                let mut hooks = DispatchHooks {
+                                    dispatch: &mut cfg.dispatch,
+                                    http: &cfg.http,
+                                    memcache: &mut cfg.memcache,
+                                    resp: &mut cfg.resp,
+                                    drain_events: &cfg.drain_events,
+                                    tls: &cfg.tls,
+                                    wake_efd: &wake_efd,
+                                    auth_offload: &mut cfg.auth_offload,
+                                };
+                                process_acc(&mut conns, id, &mut pending, &mut hooks);
+                            }
+                        }
+                    }
+                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                }
+            }
+        }
+
+        // On timer tick or eventfd wakeup, run on_tick and flush queued events.
         if flush_events {
             flush_events = false;
-            // Membership maintenance: drain the member→reactor signal, update the
-            // authoritative cluster, and enqueue cluster-view events to listeners.
-            on_tick();
+            (cfg.on_tick)();
             for id in 0..conns.len() {
-                let ready =
-                    matches!(conns.get(id), Some(Some(c)) if c.open && c.mode == Mode::Binary);
+                let ready = matches!(
+                    conns.get(id),
+                    Some(Some(c))
+                        if !c.closing
+                            && c.mode == Mode::Binary
+                            && !matches!(c.tls, ConnTls::Handshaking(_) | ConnTls::Draining(_))
+                );
                 if !ready {
                     continue;
                 }
-                {
+                let exceeded = {
                     let c = conns[id].as_mut().unwrap();
-                    drain_events(c.conn_id, &mut c.out);
+                    (cfg.drain_events)(c.conn_id, &mut c.out);
+                    c.out_exceeded()
+                };
+                if exceeded {
+                    start_close(&mut conns, id, &mut pending);
+                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                } else {
+                    maybe_arm_send(&mut conns, id, &mut pending);
                 }
-                maybe_arm_send(&mut conns, id, &mut pending);
             }
         }
     }
 }
 
-fn flush(ring: &mut IoUring, pending: &mut Vec<io_uring::squeue::Entry>) -> std::io::Result<()> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let mut sq = ring.submission();
-    for e in pending.drain(..) {
-        // Ring is sized (4096) well above our in-flight op count.
-        unsafe {
-            let _ = sq.push(&e);
+fn arm_eventfd(efd: &EventFd, buf: &mut u64, pending: &mut VecDeque<squeue::Entry>) {
+    pending.push_back(
+        opcode::Read::new(types::Fd(efd.raw_fd()), (buf as *mut u64).cast::<u8>(), 8)
+            .build()
+            .user_data(EVENTFD_UD),
+    );
+}
+
+fn flush(ring: &mut IoUring, pending: &mut VecDeque<squeue::Entry>) -> std::io::Result<()> {
+    while !pending.is_empty() {
+        let pushed = {
+            let mut sq = ring.submission();
+            let mut count = 0usize;
+            while let Some(e) = pending.front() {
+                if unsafe { sq.push(e) }.is_err() {
+                    break;
+                }
+                pending.pop_front();
+                count += 1;
+            }
+            count
+        };
+        if pending.is_empty() {
+            break;
+        }
+        if pushed == 0 {
+            if let Err(err) = ring.submit() {
+                if err.raw_os_error() == Some(libc::EBUSY) {
+                    // Completion queue full: drain CQEs first on next loop turn.
+                    break;
+                }
+                return Err(err);
+            }
         }
     }
     Ok(())
 }
 
-fn arm_recv(conns: &mut [Option<Conn>], id: usize, pending: &mut Vec<io_uring::squeue::Entry>) {
-    let c = conns[id].as_mut().unwrap();
-    let entry = opcode::Recv::new(types::Fd(c.fd), c.rbuf.as_mut_ptr(), c.rbuf.len() as u32)
-        .build()
-        .user_data(recv_ud(id));
-    pending.push(entry);
+fn start_close(conns: &mut [Option<Conn>], id: usize, pending: &mut VecDeque<squeue::Entry>) {
+    let Some(c) = conns.get_mut(id).and_then(|c| c.as_mut()) else {
+        return;
+    };
+    c.closing = true;
+    if c.has_inflight() && !c.cancel_submitted {
+        c.cancel_submitted = true;
+        let cancel_ud = encode_ud(id, OP_CANCEL);
+        if c.inflight_recv > 0 {
+            pending.push_back(
+                opcode::AsyncCancel::new(encode_ud(id, OP_RECV))
+                    .build()
+                    .user_data(cancel_ud),
+            );
+        }
+        if c.inflight_send > 0 {
+            pending.push_back(
+                opcode::AsyncCancel::new(encode_ud(id, OP_SEND))
+                    .build()
+                    .user_data(cancel_ud),
+            );
+        }
+    }
 }
 
-fn maybe_arm_send(
+fn maybe_reap(
     conns: &mut [Option<Conn>],
+    conn_slots: &mut HashMap<u64, usize>,
+    free: &mut Vec<usize>,
+    on_close: &impl Fn(u64),
     id: usize,
-    pending: &mut Vec<io_uring::squeue::Entry>,
 ) {
-    let c = conns[id].as_mut().unwrap();
-    if c.inflight_send > 0 {
-        return; // a send is already in flight on `sendbuf`
+    let ready = conns
+        .get(id)
+        .and_then(|c| c.as_ref())
+        .is_some_and(|c| c.closing && !c.has_inflight());
+    if ready {
+        if let Some(c) = conns[id].take() {
+            conn_slots.remove(&c.conn_id);
+            on_close(c.conn_id);
+            unsafe { libc::close(c.fd) };
+        }
+        free.push(id);
+    }
+}
+
+fn arm_recv(conns: &mut [Option<Conn>], id: usize, pending: &mut VecDeque<squeue::Entry>) {
+    let Some(c) = conns.get_mut(id).and_then(|c| c.as_mut()) else {
+        return;
+    };
+    if c.closing || c.inflight_recv > 0 {
+        return;
+    }
+    c.inflight_recv += 1;
+    let entry = opcode::Recv::new(types::Fd(c.fd), c.rbuf.as_mut_ptr(), c.rbuf.len() as u32)
+        .build()
+        .user_data(encode_ud(id, OP_RECV));
+    pending.push_back(entry);
+}
+
+fn maybe_arm_send(conns: &mut [Option<Conn>], id: usize, pending: &mut VecDeque<squeue::Entry>) {
+    let Some(c) = conns.get_mut(id).and_then(|c| c.as_mut()) else {
+        return;
+    };
+    if c.closing || c.inflight_send > 0 {
+        return;
     }
     if c.sendbuf.is_empty() {
         if c.out.is_empty() {
@@ -304,86 +754,155 @@ fn maybe_arm_send(
         // appends without disturbing the in-flight send's memory.
         std::mem::swap(&mut c.sendbuf, &mut c.out);
     }
-    c.inflight_send = c.sendbuf.len();
-    let entry = opcode::Send::new(types::Fd(c.fd), c.sendbuf.as_ptr(), c.sendbuf.len() as u32)
+    c.inflight_send += 1;
+    let len = c.sendbuf.len().min(u32::MAX as usize) as u32;
+    let entry = opcode::Send::new(types::Fd(c.fd), c.sendbuf.as_ptr(), len)
         .build()
-        .user_data(send_ud(id));
-    pending.push(entry);
+        .user_data(encode_ud(id, OP_SEND));
+    pending.push_back(entry);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn on_recv(
+fn on_recv<FDisp, FHttp, FMc, FResp, FDrain>(
     conns: &mut [Option<Conn>],
     id: usize,
     res: i32,
-    pending: &mut Vec<io_uring::squeue::Entry>,
-    dispatch: &mut impl FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
-    http: &impl Fn(&str) -> (u16, &'static str, String),
-    memcache: &mut impl FnMut(&[u8], &mut Vec<u8>) -> bool,
-    resp: &mut impl FnMut(&[u8], &mut Vec<u8>) -> bool,
-    drain_events: &impl Fn(u64, &mut Vec<u8>),
-    tls: &Option<TlsAcceptor>,
-) {
+    pending: &mut VecDeque<squeue::Entry>,
+    hooks: &mut DispatchHooks<'_, FDisp, FHttp, FMc, FResp, FDrain>,
+) where
+    FDisp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
+    FHttp: Fn(&str, &str, Option<&str>) -> (u16, &'static str, String),
+    FMc: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FResp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FDrain: Fn(u64, &mut Vec<u8>),
+{
     if res <= 0 {
-        conns[id].as_mut().unwrap().open = false;
+        start_close(conns, id, pending);
         return;
     }
     let n = res as usize;
     // Turn this recv into plaintext in `acc` (driving the TLS handshake when
     // needed). If we're mid-handshake with nothing to dispatch yet, just wait.
-    if !tls_ingest(conns, id, n, pending, tls) {
-        if conns[id].as_ref().map(|c| c.open).unwrap_or(false) {
+    if !tls_ingest(conns, id, n, pending, hooks.tls) {
+        if conns[id].as_ref().is_some_and(|c| !c.closing) {
             arm_recv(conns, id, pending);
         }
         return;
     }
 
-    // Detect the protocol from the first bytes: "CP2" -> Hazelcast binary; an
-    // uppercase HTTP method (GET/POST/...) -> REST; a lowercase memcached verb
-    // (get/set/...) -> memcached ASCII. HTTP methods are uppercase and memcached
-    // verbs lowercase, so the first byte disambiguates the latter two.
-    let c = conns[id].as_mut().unwrap();
-    if c.mode == Mode::Unknown {
-        if c.acc.len() < 3 {
-            arm_recv(conns, id, pending);
+    process_acc(conns, id, pending, hooks);
+}
+
+fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
+    conns: &mut [Option<Conn>],
+    id: usize,
+    pending: &mut VecDeque<squeue::Entry>,
+    hooks: &mut DispatchHooks<'_, FDisp, FHttp, FMc, FResp, FDrain>,
+) where
+    FDisp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>),
+    FHttp: Fn(&str, &str, Option<&str>) -> (u16, &'static str, String),
+    FMc: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FResp: FnMut(&[u8], u64, Option<&[u8]>, &mut Vec<u8>) -> bool,
+    FDrain: Fn(u64, &mut Vec<u8>),
+{
+    {
+        let c = conns[id].as_mut().unwrap();
+        if c.closing || matches!(c.tls, ConnTls::Handshaking(_) | ConnTls::Draining(_)) {
             return;
         }
-        if &c.acc[..3] == b"CP2" {
-            c.mode = Mode::Binary;
-            c.acc.drain(0..3);
-        } else if c.acc[0] == b'*' {
-            c.mode = Mode::Resp; // RESP requests are arrays: *N\r\n...
-        } else if c.acc[0].is_ascii_uppercase() {
-            c.mode = Mode::Http;
-        } else {
-            c.mode = Mode::Memcache;
+        if c.mode == Mode::Unknown {
+            let Some(mode) = sniff_mode(&mut c.acc) else {
+                arm_recv(conns, id, pending);
+                return;
+            };
+            c.mode = mode;
+        }
+        if c.auth_inflight {
+            arm_recv(conns, id, pending);
+            return;
         }
     }
 
     match conns[id].as_ref().unwrap().mode {
         Mode::Http => {
             let c = conns[id].as_mut().unwrap();
-            // Wait for the end of the request headers.
-            if let Some(pos) = find_subslice(&c.acc, b"\r\n\r\n") {
-                let path = request_target(&c.acc[..pos]);
-                let (status, ctype, body) = http(&path);
+            let scan_from = c.http_scan_pos.saturating_sub(3);
+            if let Some(rel) = find_subslice(&c.acc[scan_from..], b"\r\n\r\n") {
+                let pos = scan_from + rel;
+                if pos > MAX_HTTP_BUF {
+                    write_http_response(
+                        &mut c.out,
+                        431,
+                        "text/plain",
+                        "Request Header Fields Too Large",
+                    );
+                    c.acc.clear();
+                    c.http_scan_pos = 0;
+                    c.close_after_flush = true;
+                    maybe_arm_send(conns, id, pending);
+                    return;
+                }
+                let (method, path, auth_header) = parse_http_request(&c.acc[..pos]);
+                let (status, ctype, body) = (hooks.http)(&method, &path, auth_header.as_deref());
                 write_http_response(&mut c.out, status, ctype, &body);
                 c.acc.clear();
+                c.http_scan_pos = 0;
+                shrink_if_needed(&mut c.acc);
                 c.close_after_flush = true; // HTTP/1.0-style: one request per connection
+                if c.out_exceeded() {
+                    start_close(conns, id, pending);
+                } else {
+                    maybe_arm_send(conns, id, pending);
+                }
+            } else if c.acc.len() > MAX_HTTP_BUF {
+                write_http_response(
+                    &mut c.out,
+                    431,
+                    "text/plain",
+                    "Request Header Fields Too Large",
+                );
+                c.acc.clear();
+                c.http_scan_pos = 0;
+                c.close_after_flush = true;
                 maybe_arm_send(conns, id, pending);
             } else {
+                c.http_scan_pos = c.acc.len();
                 arm_recv(conns, id, pending);
             }
         }
         Mode::Binary => {
+            let mut paused_for_auth = false;
             loop {
                 let c = conns[id].as_mut().unwrap();
+                if c.closing {
+                    return;
+                }
                 let Some(len) = message_len(&c.acc) else {
                     break;
                 };
-                // First-frame flags: both fragment bits set == a complete,
-                // unfragmented message (the common, fast path).
                 if read_u16_le(&c.acc, 4) & UNFRAGMENTED == UNFRAGMENTED {
+                    if let Some(offload) = hooks.auth_offload.as_mut() {
+                        match offload.offload_binary(
+                            c.conn_id,
+                            &c.acc[..len],
+                            c.peer_cert.as_deref(),
+                            hooks.wake_efd,
+                        ) {
+                            OffloadResult::PassThrough => {}
+                            OffloadResult::Submitted => {
+                                c.acc.drain(0..len);
+                                shrink_if_needed(&mut c.acc);
+                                c.auth_inflight = true;
+                                paused_for_auth = true;
+                                break;
+                            }
+                            OffloadResult::ImmediateReply(reply) => {
+                                c.out.extend_from_slice(&reply);
+                                c.acc.drain(0..len);
+                                shrink_if_needed(&mut c.acc);
+                                continue;
+                            }
+                        }
+                    }
                     let Conn {
                         acc,
                         out,
@@ -391,100 +910,338 @@ fn on_recv(
                         peer_cert,
                         ..
                     } = c;
-                    dispatch(&acc[..len], *conn_id, peer_cert.as_deref(), out);
+                    (hooks.dispatch)(&acc[..len], *conn_id, peer_cert.as_deref(), out);
                     acc.drain(0..len);
                 } else {
-                    // A fragment: reassemble; dispatch once the message completes.
                     let frag: Vec<u8> = c.acc[..len].to_vec();
                     c.acc.drain(0..len);
                     if let Some(assembled) = c.frag.push(&frag) {
+                        if let Some(offload) = hooks.auth_offload.as_mut() {
+                            match offload.offload_binary(
+                                c.conn_id,
+                                &assembled,
+                                c.peer_cert.as_deref(),
+                                hooks.wake_efd,
+                            ) {
+                                OffloadResult::PassThrough => {}
+                                OffloadResult::Submitted => {
+                                    shrink_if_needed(&mut c.acc);
+                                    c.auth_inflight = true;
+                                    paused_for_auth = true;
+                                    break;
+                                }
+                                OffloadResult::ImmediateReply(reply) => {
+                                    c.out.extend_from_slice(&reply);
+                                    shrink_if_needed(&mut c.acc);
+                                    continue;
+                                }
+                            }
+                        }
                         let Conn {
                             out,
                             conn_id,
                             peer_cert,
                             ..
                         } = c;
-                        dispatch(&assembled, *conn_id, peer_cert.as_deref(), out);
+                        (hooks.dispatch)(&assembled, *conn_id, peer_cert.as_deref(), out);
                     }
                 }
             }
-            // Flush any entry-listener events queued for this connection.
             let c = conns[id].as_mut().unwrap();
-            drain_events(c.conn_id, &mut c.out);
-            maybe_arm_send(conns, id, pending);
-            arm_recv(conns, id, pending);
+            shrink_if_needed(&mut c.acc);
+            if !paused_for_auth {
+                (hooks.drain_events)(c.conn_id, &mut c.out);
+            }
+            if c.out_exceeded() {
+                start_close(conns, id, pending);
+            } else {
+                maybe_arm_send(conns, id, pending);
+                arm_recv(conns, id, pending);
+            }
         }
         Mode::Memcache => {
             let mut close = false;
+            let mut paused_for_auth = false;
             loop {
                 let c = conns[id].as_mut().unwrap();
                 let crate::memcache::Frame::Have(len) = crate::memcache::frame(&c.acc) else {
                     break;
                 };
+                if let Some(offload) = hooks.auth_offload.as_mut() {
+                    match offload.offload_memcache(
+                        c.conn_id,
+                        &c.acc[..len],
+                        c.peer_cert.as_deref(),
+                        hooks.wake_efd,
+                    ) {
+                        OffloadResult::PassThrough => {}
+                        OffloadResult::Submitted => {
+                            c.acc.drain(0..len);
+                            shrink_if_needed(&mut c.acc);
+                            c.auth_inflight = true;
+                            paused_for_auth = true;
+                            break;
+                        }
+                        OffloadResult::ImmediateReply(reply) => {
+                            c.out.extend_from_slice(&reply);
+                            c.acc.drain(0..len);
+                            shrink_if_needed(&mut c.acc);
+                            continue;
+                        }
+                    }
+                }
                 let cmd: Vec<u8> = c.acc[..len].to_vec();
                 c.acc.drain(0..len);
-                if memcache(&cmd, &mut c.out) {
+                if (hooks.memcache)(&cmd, c.conn_id, c.peer_cert.as_deref(), &mut c.out) {
                     close = true;
                     break;
                 }
             }
             let c = conns[id].as_mut().unwrap();
+            shrink_if_needed(&mut c.acc);
             if close {
                 c.close_after_flush = true;
             }
-            maybe_arm_send(conns, id, pending);
-            if !close {
-                arm_recv(conns, id, pending);
+            if c.out_exceeded() {
+                start_close(conns, id, pending);
+            } else {
+                maybe_arm_send(conns, id, pending);
+                if !close || paused_for_auth {
+                    arm_recv(conns, id, pending);
+                }
             }
         }
         Mode::Resp => {
             let mut close = false;
+            let mut paused_for_auth = false;
             loop {
                 let c = conns[id].as_mut().unwrap();
                 let crate::resp::Frame::Have(len) = crate::resp::frame(&c.acc) else {
                     break;
                 };
+                if let Some(offload) = hooks.auth_offload.as_mut() {
+                    match offload.offload_resp(
+                        c.conn_id,
+                        &c.acc[..len],
+                        c.peer_cert.as_deref(),
+                        hooks.wake_efd,
+                    ) {
+                        OffloadResult::PassThrough => {}
+                        OffloadResult::Submitted => {
+                            c.acc.drain(0..len);
+                            shrink_if_needed(&mut c.acc);
+                            c.auth_inflight = true;
+                            paused_for_auth = true;
+                            break;
+                        }
+                        OffloadResult::ImmediateReply(reply) => {
+                            c.out.extend_from_slice(&reply);
+                            c.acc.drain(0..len);
+                            shrink_if_needed(&mut c.acc);
+                            continue;
+                        }
+                    }
+                }
                 let cmd: Vec<u8> = c.acc[..len].to_vec();
                 c.acc.drain(0..len);
-                if resp(&cmd, &mut c.out) {
+                if (hooks.resp)(&cmd, c.conn_id, c.peer_cert.as_deref(), &mut c.out) {
                     close = true;
                     break;
                 }
             }
             let c = conns[id].as_mut().unwrap();
+            shrink_if_needed(&mut c.acc);
             if close {
                 c.close_after_flush = true;
             }
-            maybe_arm_send(conns, id, pending);
-            if !close {
-                arm_recv(conns, id, pending);
+            if c.out_exceeded() {
+                start_close(conns, id, pending);
+            } else {
+                maybe_arm_send(conns, id, pending);
+                if !close || paused_for_auth {
+                    arm_recv(conns, id, pending);
+                }
             }
         }
         Mode::Unknown => unreachable!(),
     }
 }
 
+/// Sniff protocol mode from accumulated initial bytes. Returns `None` when more
+/// bytes are needed to disambiguate cleanly.
+fn sniff_mode(acc: &mut Vec<u8>) -> Option<Mode> {
+    if acc.is_empty() {
+        return None;
+    }
+    if acc[0] == b'*' {
+        return Some(Mode::Resp);
+    }
+    if acc.len() < 3 {
+        return None;
+    }
+    if &acc[..3] == b"CP2" {
+        acc.drain(0..3);
+        return Some(Mode::Binary);
+    }
+
+    // Buffer up to newline or SNIFF_LIMIT bytes before committing text protocol.
+    let nl_pos = acc.iter().position(|&b| b == b'\n');
+    if nl_pos.is_none() && acc.len() < SNIFF_LIMIT {
+        return None;
+    }
+    let line_end = nl_pos.unwrap_or(acc.len().min(SNIFF_LIMIT));
+    let mut line = &acc[..line_end];
+    if line.ends_with(b"\r") {
+        line = &line[..line.len() - 1];
+    }
+
+    if is_http_preamble(line) {
+        return Some(Mode::Http);
+    }
+    if is_resp_inline(line) {
+        return Some(Mode::Resp);
+    }
+    if is_memcache_verb(line) {
+        return Some(Mode::Memcache);
+    }
+    if find_subslice(line, b" HTTP/").is_some() {
+        return Some(Mode::Http);
+    }
+    if line.first().is_some_and(|b| b.is_ascii_uppercase()) {
+        return Some(Mode::Resp);
+    }
+    Some(Mode::Memcache)
+}
+
+fn first_word(line: &[u8]) -> &[u8] {
+    let trimmed = match line.iter().position(|&b| b != b' ') {
+        Some(i) => &line[i..],
+        None => &[],
+    };
+    match trimmed.iter().position(|&b| b == b' ') {
+        Some(i) => &trimmed[..i],
+        None => trimmed,
+    }
+}
+
+fn is_http_preamble(line: &[u8]) -> bool {
+    let mut parts = line.split(|&b| b == b' ').filter(|p| !p.is_empty());
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let is_http_method = matches!(
+        method,
+        b"GET" | b"POST" | b"PUT" | b"DELETE" | b"HEAD" | b"OPTIONS" | b"PATCH"
+    );
+    if !is_http_method {
+        return false;
+    }
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    target.starts_with(b"/") || find_subslice(line, b" HTTP/").is_some()
+}
+
+fn is_resp_inline(line: &[u8]) -> bool {
+    matches!(
+        first_word(line),
+        b"PING"
+            | b"QUIT"
+            | b"AUTH"
+            | b"HELLO"
+            | b"ECHO"
+            | b"INFO"
+            | b"COMMAND"
+            | b"SET"
+            | b"GET"
+            | b"DEL"
+            | b"EXISTS"
+            | b"INCR"
+            | b"DECR"
+            | b"TTL"
+            | b"MGET"
+            | b"MSET"
+            | b"FLUSHALL"
+            | b"FLUSHDB"
+            | b"DBSIZE"
+            | b"SELECT"
+            | b"CONFIG"
+            | b"RESET"
+            | b"CLIENT"
+    )
+}
+
+fn is_memcache_verb(line: &[u8]) -> bool {
+    matches!(
+        first_word(line),
+        b"get"
+            | b"gets"
+            | b"set"
+            | b"add"
+            | b"replace"
+            | b"append"
+            | b"prepend"
+            | b"cas"
+            | b"delete"
+            | b"incr"
+            | b"decr"
+            | b"touch"
+            | b"stats"
+            | b"flush_all"
+            | b"version"
+            | b"verbosity"
+            | b"quit"
+            | b"auth"
+    )
+}
+
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Extract the request-target from an HTTP request's first line
-/// (`GET /path HTTP/1.1`).
-fn request_target(headers: &[u8]) -> String {
-    let line_end = find_subslice(headers, b"\r\n").unwrap_or(headers.len());
-    let line = &headers[..line_end];
-    let mut parts = line.split(|&b| b == b' ');
-    let _method = parts.next();
-    match parts.next() {
-        Some(p) => String::from_utf8_lossy(p).into_owned(),
-        None => String::new(),
+/// Extract `(method, request_target, authorization_header)` from HTTP headers.
+fn parse_http_request(headers: &[u8]) -> (String, String, Option<String>) {
+    let mut lines = headers.split(|&b| b == b'\n');
+    let first = lines.next().unwrap_or(&[]);
+    let first = first.strip_suffix(b"\r").unwrap_or(first);
+    let mut parts = first.split(|&b| b == b' ').filter(|p| !p.is_empty());
+    let method = parts
+        .next()
+        .map(|m| String::from_utf8_lossy(m).into_owned())
+        .unwrap_or_default();
+    let path = parts
+        .next()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_default();
+
+    let mut auth = None;
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = std::str::from_utf8(&line[..colon]).unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("authorization") {
+                let val = std::str::from_utf8(&line[colon + 1..]).unwrap_or("").trim();
+                if !val.is_empty() {
+                    auth = Some(val.to_string());
+                }
+                break;
+            }
+        }
     }
+    (method, path, auth)
 }
 
 fn write_http_response(out: &mut Vec<u8>, status: u16, ctype: &str, body: &str) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let head = format!(
@@ -495,26 +1252,58 @@ fn write_http_response(out: &mut Vec<u8>, status: u16, ctype: &str, body: &str) 
     out.extend_from_slice(body.as_bytes());
 }
 
+/// Process an `OP_SEND` completion. Returns `true` when `ConnTls::Draining`
+/// just transitioned to `ConnTls::Ktls` and buffered plaintext in `c.acc` is
+/// now ready to be dispatched over the kTLS socket.
 fn on_send(
     conns: &mut [Option<Conn>],
     id: usize,
     res: i32,
-    pending: &mut Vec<io_uring::squeue::Entry>,
-) {
+    pending: &mut VecDeque<squeue::Entry>,
+) -> bool {
     if res < 0 {
-        conns[id].as_mut().unwrap().open = false;
-        return;
+        start_close(conns, id, pending);
+        return false;
     }
-    let c = conns[id].as_mut().unwrap();
-    let sent = res as usize;
-    c.sendbuf.drain(0..sent); // consume the acknowledged prefix (handles partial sends)
-    c.inflight_send = 0;
-    if c.sendbuf.is_empty() && c.out.is_empty() && c.close_after_flush {
-        c.open = false; // HTTP response fully sent -> close
-        return;
+    let mut ktls_just_installed = false;
+    {
+        let c = conns[id].as_mut().unwrap();
+        let sent = (res as usize).min(c.sendbuf.len());
+        c.sendbuf.drain(0..sent); // consume the acknowledged prefix (handles partial sends)
+        shrink_if_needed(&mut c.sendbuf);
+        shrink_if_needed(&mut c.out);
+
+        if c.sendbuf.is_empty() && c.out.is_empty() && c.inflight_send == 0 {
+            if matches!(c.tls, ConnTls::Draining(_)) {
+                let hs = match std::mem::replace(&mut c.tls, ConnTls::Plain) {
+                    ConnTls::Draining(hs) => hs,
+                    other => {
+                        c.tls = other;
+                        return false;
+                    }
+                };
+                match hs.into_ktls(c.fd) {
+                    Ok(()) => {
+                        c.tls = ConnTls::Ktls;
+                        ktls_just_installed = true;
+                    }
+                    Err(_) => {
+                        start_close(conns, id, pending);
+                        return false;
+                    }
+                }
+            }
+            if c.close_after_flush {
+                start_close(conns, id, pending);
+                return false;
+            }
+        }
     }
-    // If more queued (or a partial send), arm the next send.
     maybe_arm_send(conns, id, pending);
+    ktls_just_installed
+        && conns[id]
+            .as_ref()
+            .is_some_and(|c| !c.closing && !c.acc.is_empty())
 }
 
 /// Turn a recv into plaintext appended to the connection's `acc`, advancing the
@@ -524,7 +1313,7 @@ fn tls_ingest(
     conns: &mut [Option<Conn>],
     id: usize,
     n: usize,
-    pending: &mut Vec<io_uring::squeue::Entry>,
+    pending: &mut VecDeque<squeue::Entry>,
     tls: &Option<TlsAcceptor>,
 ) -> bool {
     let mut start_handshake = false;
@@ -533,27 +1322,35 @@ fn tls_ingest(
         match c.tls {
             // Plaintext (or kTLS: the kernel already decrypted the bytes).
             ConnTls::Plain | ConnTls::Ktls => {
+                if c.acc.len().saturating_add(n) > MAX_ACC_LEN {
+                    start_close(conns, id, pending);
+                    return false;
+                }
                 c.acc.extend_from_slice(&c.rbuf[..n]);
                 return true;
             }
             // Permissive: a leading 0x16 is a TLS handshake record; else plaintext.
             ConnTls::Detect => {
-                if n > 0 && c.rbuf[0] == 0x16 {
+                if c.rbuf[0] == 0x16 {
                     start_handshake = true;
                 } else {
                     c.tls = ConnTls::Plain;
+                    if c.acc.len().saturating_add(n) > MAX_ACC_LEN {
+                        start_close(conns, id, pending);
+                        return false;
+                    }
                     c.acc.extend_from_slice(&c.rbuf[..n]);
                     return true;
                 }
             }
-            ConnTls::Handshaking(_) => {}
+            ConnTls::Handshaking(_) | ConnTls::Draining(_) => {}
         }
     }
     if start_handshake {
         match tls.as_ref().and_then(|a| a.handshake().ok()) {
             Some(hs) => conns[id].as_mut().unwrap().tls = ConnTls::Handshaking(Box::new(hs)),
             None => {
-                conns[id].as_mut().unwrap().open = false;
+                start_close(conns, id, pending);
                 return false;
             }
         }
@@ -562,19 +1359,19 @@ fn tls_ingest(
 }
 
 /// Feed a recv into the in-progress rustls handshake; send its output; install
-/// kTLS at a clean record boundary once the handshake completes. Returns `true`
-/// if application plaintext was produced (proceed to dispatch).
+/// kTLS only once all handshake output has drained from `out`/`sendbuf`.
 fn pump_handshake(
     conns: &mut [Option<Conn>],
     id: usize,
     n: usize,
-    pending: &mut Vec<io_uring::squeue::Entry>,
+    pending: &mut VecDeque<squeue::Entry>,
 ) -> bool {
+    let mut failed = false;
     {
         let c = conns[id].as_mut().unwrap();
-        // Move the handshake out so we can borrow `rbuf`/`out` freely.
-        let mut hs = match std::mem::replace(&mut c.tls, ConnTls::Plain) {
-            ConnTls::Handshaking(hs) => hs,
+        let (mut hs, already_draining) = match std::mem::replace(&mut c.tls, ConnTls::Plain) {
+            ConnTls::Handshaking(hs) => (hs, false),
+            ConnTls::Draining(hs) => (hs, true),
             other => {
                 c.tls = other;
                 return true;
@@ -584,32 +1381,179 @@ fn pump_handshake(
         match hs.pump(&c.rbuf[..n], &mut send, &mut plain) {
             Ok(ready) => {
                 if !send.is_empty() {
-                    c.out.extend_from_slice(&send);
-                }
-                if !plain.is_empty() {
-                    c.acc.extend_from_slice(&plain);
-                }
-                if ready {
-                    // Capture the mTLS client cert before kTLS drops the session.
-                    c.peer_cert = hs.peer_cert_der();
-                    match hs.into_ktls(c.fd) {
-                        Ok(()) => c.tls = ConnTls::Ktls,
-                        Err(_) => c.open = false,
+                    if c.out
+                        .len()
+                        .saturating_add(c.sendbuf.len())
+                        .saturating_add(send.len())
+                        > MAX_OUT_CAP
+                    {
+                        failed = true;
+                    } else {
+                        c.out.extend_from_slice(&send);
                     }
-                } else {
-                    c.tls = ConnTls::Handshaking(hs);
+                }
+                if !failed && !plain.is_empty() {
+                    if c.acc.len().saturating_add(plain.len()) > MAX_ACC_LEN {
+                        failed = true;
+                    } else {
+                        c.acc.extend_from_slice(&plain);
+                    }
+                }
+                if !failed {
+                    if already_draining || ready {
+                        if c.peer_cert.is_none() {
+                            c.peer_cert = hs.peer_cert_der();
+                        }
+                        if c.out.is_empty() && c.sendbuf.is_empty() && c.inflight_send == 0 {
+                            match hs.into_ktls(c.fd) {
+                                Ok(()) => c.tls = ConnTls::Ktls,
+                                Err(_) => failed = true,
+                            }
+                        } else {
+                            c.tls = ConnTls::Draining(hs);
+                        }
+                    } else {
+                        c.tls = ConnTls::Handshaking(hs);
+                    }
                 }
             }
-            Err(_) => c.open = false,
+            Err(_) => failed = true,
         }
     }
-    // Flush any handshake output, then dispatch only if we produced plaintext.
-    if conns[id].as_ref().map(|c| c.open).unwrap_or(false) {
-        maybe_arm_send(conns, id, pending);
-        return conns[id]
-            .as_ref()
-            .map(|c| !c.acc.is_empty())
-            .unwrap_or(false);
+    if failed {
+        start_close(conns, id, pending);
+        return false;
     }
-    false
+    maybe_arm_send(conns, id, pending);
+    // Never dispatch buffered plaintext while still draining handshake bytes
+    // before `into_ktls()` runs; `on_send` will trigger `process_acc` once kTLS
+    // is installed.
+    conns[id].as_ref().is_some_and(|c| {
+        !c.closing
+            && !matches!(c.tls, ConnTls::Handshaking(_) | ConnTls::Draining(_))
+            && !c.acc.is_empty()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::ServerName;
+    use rustls::ClientConnection;
+    use security::tls;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn draining_defers_pipelined_plaintext_dispatch_until_ktls_installed() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let server_cfg = tls::server_config(
+            tls::load_certs(cert_pem.as_bytes()).unwrap(),
+            tls::load_private_key(key_pem.as_bytes()).unwrap(),
+            None,
+        )
+        .unwrap();
+        let acceptor = tls::TlsAcceptor::new(tls::TlsMode::Required, server_cfg);
+
+        let mut roots = rustls::RootCertStore::empty();
+        for c in tls::load_certs(cert_pem.as_bytes()).unwrap() {
+            roots.add(c).unwrap();
+        }
+        let client_cfg = tls::client_config(roots, None).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client_sock = TcpStream::connect(addr).unwrap();
+        let (srv_sock, _) = listener.accept().unwrap();
+
+        let mut cli =
+            ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let hs = acceptor.handshake().unwrap();
+
+        let conn = Conn::new(srv_sock.as_raw_fd(), ConnTls::Handshaking(Box::new(hs)));
+        let mut conns = vec![Some(conn)];
+        let mut pending = VecDeque::new();
+
+        // 1) Client emits ClientHello -> server pumps and queues ServerHello..Finished.
+        let mut c2s = Vec::new();
+        while cli.wants_write() {
+            cli.write_tls(&mut c2s).unwrap();
+        }
+        conns[0].as_mut().unwrap().rbuf[..c2s.len()].copy_from_slice(&c2s);
+        assert!(!pump_handshake(&mut conns, 0, c2s.len(), &mut pending));
+
+        // Simulate OP_SEND in flight for ServerHello..Finished: write those bytes
+        // to the TCP socket, leaving `inflight_send == 1` and `sendbuf` occupied
+        // until the send CQE arrives.
+        let mut srv_flight = Vec::new();
+        srv_flight.extend_from_slice(&conns[0].as_ref().unwrap().sendbuf);
+        assert!(!srv_flight.is_empty());
+        assert_eq!(conns[0].as_ref().unwrap().inflight_send, 1);
+
+        // Client reads ServerHello..Finished, then writes ClientFinished + early
+        // encrypted plaintext ("PING\r\n") in a single burst BEFORE server's send CQE!
+        let mut rd = &srv_flight[..];
+        cli.read_tls(&mut rd).unwrap();
+        cli.process_new_packets().unwrap();
+        cli.writer().write_all(b"PING\r\n").unwrap();
+        c2s.clear();
+        while cli.wants_write() {
+            cli.write_tls(&mut c2s).unwrap();
+        }
+
+        // Server receives ClientFinished + early encrypted "PING\r\n" while
+        // `inflight_send == 1` is still active.
+        conns[0].as_mut().unwrap().rbuf[..c2s.len()].copy_from_slice(&c2s);
+        let can_dispatch_now = pump_handshake(&mut conns, 0, c2s.len(), &mut pending);
+        assert!(
+            !can_dispatch_now,
+            "must NOT dispatch buffered plaintext while ConnTls::Draining awaits OP_SEND"
+        );
+        {
+            let c = conns[0].as_ref().unwrap();
+            assert!(matches!(c.tls, ConnTls::Draining(_)));
+            assert_eq!(c.acc, b"PING\r\n");
+            assert!(
+                c.out.is_empty(),
+                "no plaintext reply may be queued before into_ktls()"
+            );
+        }
+
+        // Complete the in-flight OP_SEND (`on_send`): kTLS is installed and
+        // `on_send` signals `c.acc` is now ready for dispatch.
+        let sent_len = srv_flight.len() as i32;
+        conns[0].as_mut().unwrap().inflight_send = 0;
+        let ready_to_process = on_send(&mut conns, 0, sent_len, &mut pending);
+        assert!(
+            ready_to_process,
+            "on_send must signal buffered plaintext is ready once Draining -> Ktls succeeds"
+        );
+        assert!(matches!(conns[0].as_ref().unwrap().tls, ConnTls::Ktls));
+
+        // Now writing a reply on `srv_sock` goes through kTLS encryption and the
+        // rustls client decrypts it cleanly!
+        (&srv_sock).write_all(b"+PONG\r\n").unwrap();
+        (&srv_sock).flush().unwrap();
+
+        client_sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut decrypted = Vec::new();
+        let mut tmp = [0u8; 64];
+        while decrypted.len() < 7 {
+            cli.read_tls(&mut client_sock).unwrap();
+            cli.process_new_packets().unwrap();
+            if let Ok(n) = cli.reader().read(&mut tmp) {
+                if n > 0 {
+                    decrypted.extend_from_slice(&tmp[..n]);
+                }
+            }
+        }
+        assert_eq!(&decrypted, b"+PONG\r\n");
+
+        // `srv_sock` owns `fd`, so drop `conns` cleanly without double-closing.
+        conns[0].take();
+    }
 }

@@ -39,14 +39,16 @@ fn put_opt(buf: &mut Vec<u8>, v: &Option<Vec<u8>>) {
 
 fn get_opt(b: &[u8], p: &mut usize) -> Option<Option<Vec<u8>>> {
     let tag = *b.get(*p)?;
-    *p += 1;
+    *p = p.checked_add(1)?;
     if tag == 0 {
         return Some(None);
     }
-    let len = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?) as usize;
-    *p += 4;
-    let v = b.get(*p..*p + len)?.to_vec();
-    *p += len;
+    let len_end = p.checked_add(4)?;
+    let len = u32::from_le_bytes(b.get(*p..len_end)?.try_into().ok()?) as usize;
+    *p = len_end;
+    let v_end = p.checked_add(len)?;
+    let v = b.get(*p..v_end)?.to_vec();
+    *p = v_end;
     Some(Some(v))
 }
 
@@ -157,6 +159,43 @@ impl AtomicReferenceSm {
     /// Current value of `name` (None if null/unset).
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
         self.values.get(name).cloned()
+    }
+
+    pub(crate) fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.values.len() as u32).to_le_bytes());
+        for (k, v) in &self.values {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+    }
+
+    pub(crate) fn decode_snapshot(b: &[u8], p: &mut usize) -> Option<AtomicReferenceSm> {
+        let n_end = p.checked_add(4)?;
+        let n = u32::from_le_bytes(b.get(*p..n_end)?.try_into().ok()?) as usize;
+        *p = n_end;
+        let rem = b.len().saturating_sub(*p);
+        if n > rem / 8 {
+            return None;
+        }
+        let mut values = HashMap::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let kl_end = p.checked_add(4)?;
+            let kl = u32::from_le_bytes(b.get(*p..kl_end)?.try_into().ok()?) as usize;
+            *p = kl_end;
+            let k_end = p.checked_add(kl)?;
+            let k = std::str::from_utf8(b.get(*p..k_end)?).ok()?.to_string();
+            *p = k_end;
+            let vl_end = p.checked_add(4)?;
+            let vl = u32::from_le_bytes(b.get(*p..vl_end)?.try_into().ok()?) as usize;
+            *p = vl_end;
+            let v_end = p.checked_add(vl)?;
+            let v = b.get(*p..v_end)?.to_vec();
+            *p = v_end;
+            values.insert(k, v);
+        }
+        Some(AtomicReferenceSm { values })
     }
 }
 

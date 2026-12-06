@@ -20,23 +20,41 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type openOut struct {
-	set, get                 []int64
-	errs, mism, hits, misses int64
-	achieved                 float64
+	set, get                          []int64
+	errs, mism, hits, misses, dropped int64
+	achieved                          float64
 }
 
 // runOpen drives `rate` ops/sec through `conns` workers for `dur`.
 func runOpen(ctx context.Context, s Store, cfg WLCfg, conns int, rate float64, dur, ttl time.Duration) openOut {
+	queueCap := conns * 64
+	if queueCap < 1024 {
+		queueCap = 1024
+	}
+	return runOpenWithCap(ctx, s, cfg, conns, queueCap, rate, dur, ttl)
+}
+
+func runOpenWithCap(ctx context.Context, s Store, cfg WLCfg, conns, queueCap int, rate float64, dur, ttl time.Duration) openOut {
+	if conns < 1 {
+		conns = 1
+	}
+	if queueCap < 1 {
+		queueCap = 1
+	}
+	if rate <= 0 {
+		rate = 1
+	}
 	type job struct {
 		ideal time.Time
 		read  bool
 		key   uint64
 	}
-	jobs := make(chan job, conns)
+	jobs := make(chan job, queueCap)
 	setL := make([][]int64, conns)
 	getL := make([][]int64, conns)
 	errs := make([]int64, conns)
@@ -44,15 +62,28 @@ func runOpen(ctx context.Context, s Store, cfg WLCfg, conns int, rate float64, d
 	hits := make([]int64, conns)
 	miss := make([]int64, conns)
 
+	start := time.Now()
+	deadline := start.Add(dur)
+	drainGrace := dur / 4
+	if drainGrace < 250*time.Millisecond {
+		drainGrace = 250 * time.Millisecond
+	}
+	drainDeadline := deadline.Add(drainGrace)
+	var extraDropped atomic.Int64
+
 	var wg sync.WaitGroup
 	for i := 0; i < conns; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			for j := range jobs {
+				if ctx.Err() != nil || time.Now().After(drainDeadline) {
+					extraDropped.Add(1)
+					continue
+				}
 				if j.read {
 					got, err := s.Get(ctx, KeyStr(j.key))
-					lat := time.Since(j.ideal).Microseconds() // from IDEAL time → CO-correct
+					lat := time.Since(j.ideal).Microseconds() // from IDEAL time -> CO-correct
 					if err != nil {
 						errs[i]++
 						continue
@@ -79,29 +110,38 @@ func runOpen(ctx context.Context, s Store, cfg WLCfg, conns int, rate float64, d
 		}(i)
 	}
 
-	// Dispatcher (one goroutine; owns the workload RNG). Sends on the ideal
-	// schedule; when behind (saturation), it stops sleeping and catches up in a
-	// burst, so late requests carry their full queueing latency.
+	// Dispatcher (one goroutine; owns the workload RNG). Emits on the ideal
+	// schedule without ever blocking on saturated workers: if the bounded job
+	// queue is full, excess requests are dropped and counted rather than
+	// stalling the schedule timer.
 	wl := cfg.New(int64(rate) + 1)
-	interval := time.Duration(float64(time.Second) / rate)
-	start := time.Now()
-	deadline := start.Add(dur)
-	var n int64
+	var dropped int64
 	for i := int64(0); ; i++ {
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
-		ideal := start.Add(time.Duration(i) * interval)
+		ideal := start.Add(time.Duration(float64(i) * float64(time.Second) / rate))
+		if ideal.After(deadline) {
+			break
+		}
 		if d := time.Until(ideal); d > 0 {
 			time.Sleep(d)
 		}
-		jobs <- job{ideal: ideal, read: wl.IsRead(), key: wl.NextKey()}
-		n++
+		j := job{ideal: ideal, read: wl.IsRead(), key: wl.NextKey()}
+		select {
+		case jobs <- j:
+		default:
+			dropped++
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	elapsed := time.Since(start).Seconds()
+	if elapsed <= 0 {
+		elapsed = dur.Seconds()
+	}
 
-	out := openOut{achieved: float64(n) / dur.Seconds()}
+	out := openOut{dropped: dropped + extraDropped.Load()}
 	for i := 0; i < conns; i++ {
 		out.set = append(out.set, setL[i]...)
 		out.get = append(out.get, getL[i]...)
@@ -110,6 +150,8 @@ func runOpen(ctx context.Context, s Store, cfg WLCfg, conns int, rate float64, d
 		out.hits += hits[i]
 		out.misses += miss[i]
 	}
+	completed := int64(len(out.set) + len(out.get))
+	out.achieved = float64(completed) / elapsed
 	return out
 }
 
@@ -176,6 +218,7 @@ func runOpenLoop(ctx context.Context, s Store, target string) {
 			Level:       conns,
 			TargetRate:  rate,
 			AchievedRPS: o.achieved,
+			Dropped:     o.dropped,
 			Set:         stat("set", o.set, stageDur),
 			Get:         stat("get", o.get, stageDur),
 			Errs:        o.errs,
@@ -196,8 +239,8 @@ func runOpenLoop(ctx context.Context, s Store, target string) {
 		if o.mism > 0 {
 			verdict = fmt.Sprintf("  *** %d MISMATCHES ***", o.mism)
 		}
-		log.Printf("[%s] offered=%-8d achieved=%-9.0f p99=%.0fus p99.9=%.0fus hit=%.1f%% errs=%d%s",
-			target, rate, o.achieved, p99, p999, hr, o.errs, verdict)
+		log.Printf("[%s] offered=%-8d achieved=%-9.0f p99=%.0fus p99.9=%.0fus hit=%.1f%% errs=%d dropped=%d%s",
+			target, rate, o.achieved, p99, p999, hr, o.errs, o.dropped, verdict)
 	}
 
 	b, _ := json.MarshalIndent(res, "", "  ")

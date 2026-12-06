@@ -260,7 +260,7 @@ fn errors_and_value_cap() {
     assert_eq!(run(&s, &cas, b"bogus\r\n"), "ERROR\r\n");
     let big = format!("set k 0 0 {}\r\n", MAX_VALUE + 1);
     let mut line = big.into_bytes();
-    line.extend(std::iter::repeat(b'x').take(MAX_VALUE + 1));
+    line.extend(std::iter::repeat_n(b'x', MAX_VALUE + 1));
     line.extend_from_slice(b"\r\n");
     assert!(run(&s, &cas, &line).starts_with("SERVER_ERROR"));
 }
@@ -272,4 +272,168 @@ fn version_and_quit() {
     assert_eq!(run(&s, &cas, b"version\r\n"), "VERSION bonsaigrid-test\r\n");
     let (_, close) = execute(&s, &Command::Quit, 1_000_000, &cas, "test");
     assert!(close);
+}
+
+#[test]
+fn frame_rejects_oversize_and_overflow_before_buffering() {
+    let hdr = format!("set k 0 0 {}\r\n", MAX_VALUE + 1);
+    assert_eq!(have(hdr.as_bytes()), Some(hdr.len()));
+    let cmd = parse(hdr.as_bytes());
+    let (out, close) = execute(&Store::new(), &cmd, 1_000_000, &AtomicU64::new(0), "test");
+    assert!(String::from_utf8_lossy(&out).starts_with("SERVER_ERROR"));
+    assert!(close, "unbuffered oversize body must close connection");
+
+    // Arithmetic overflow in bytes + header length must not panic or wait.
+    let overflow = format!("set k 0 0 {}\r\n", usize::MAX);
+    assert_eq!(have(overflow.as_bytes()), Some(overflow.len()));
+    let cmd2 = parse(overflow.as_bytes());
+    let (out2, close2) = execute(&Store::new(), &cmd2, 1_000_000, &AtomicU64::new(0), "test");
+    assert!(String::from_utf8_lossy(&out2).starts_with("SERVER_ERROR"));
+    assert!(close2);
+
+    // Oversize line without CRLF is cut at MAX_LINE+1 rather than buffered forever.
+    let long_line = vec![b'a'; MAX_LINE + 10];
+    assert_eq!(have(&long_line), Some(long_line.len()));
+    assert!(matches!(
+        parse(&long_line),
+        Command::ClientError("command line too long")
+    ));
+
+    // Saturating exptime arithmetic on i64::MAX must not overflow.
+    assert_eq!(classify_exptime(i64::MAX, 1000), Ttl::Ms(u64::MAX));
+}
+
+#[test]
+fn auth_and_rbac_enforced_when_configured() {
+    use security::credential::{bytes_to_hex, hash_password, MIN_PBKDF2_ITERATIONS};
+    use security::SecurityContext;
+
+    let salt = [9u8; 16];
+    let hash = hash_password(b"pw", &salt, MIN_PBKDF2_ITERATIONS);
+    let json = format!(
+        r#"{{"principals":[
+            {{"name":"reader","credential":{{"salt_hex":"{}","hash_hex":"{}","iterations":{}}},"permissions":[{{"resource_type":"map","name":"memcache","actions":["read"]}}]}},
+            {{"name":"writer","credential":{{"salt_hex":"{}","hash_hex":"{}","iterations":{}}},"permissions":[{{"resource_type":"map","name":"memcache","actions":["read","put","remove"]}}]}}
+        ]}}"#,
+        bytes_to_hex(&salt),
+        bytes_to_hex(&hash),
+        MIN_PBKDF2_ITERATIONS,
+        bytes_to_hex(&salt),
+        bytes_to_hex(&hash),
+        MIN_PBKDF2_ITERATIONS,
+    );
+    let mut cfg = Cfg::single();
+    cfg.security = Arc::new(SecurityContext::from_json(&json).unwrap());
+
+    let store = Store::new();
+    let cas = AtomicU64::new(0);
+    let mut p = cfg.initial_principal();
+    assert!(!p.is_authenticated());
+
+    let exec = |cmd: &[u8], princ: &mut Arc<Principal>, cert: Option<&[u8]>| -> (String, bool) {
+        let (out, close) = execute_with_auth(
+            &store,
+            &parse(cmd),
+            1_000_000,
+            &cas,
+            "test",
+            AuthCtx {
+                cfg: &cfg,
+                principal: princ,
+                peer_cert: cert,
+            },
+        );
+        (String::from_utf8_lossy(&out).into_owned(), close)
+    };
+
+    // Unauthenticated ops rejected.
+    assert_eq!(
+        exec(b"get k\r\n", &mut p, None).0,
+        "CLIENT_ERROR authentication required\r\n"
+    );
+    assert_eq!(
+        exec(b"set k 0 0 1\r\nv\r\n", &mut p, None).0,
+        "CLIENT_ERROR authentication required\r\n"
+    );
+
+    // Wrong password rejected.
+    assert_eq!(
+        exec(b"auth reader wrong\r\n", &mut p, None).0,
+        "CLIENT_ERROR authentication failed\r\n"
+    );
+    assert!(!p.is_authenticated());
+
+    // Valid auth as read-only user.
+    assert_eq!(exec(b"auth reader pw\r\n", &mut p, None).0, "OK\r\n");
+    assert_eq!(exec(b"get k\r\n", &mut p, None).0, "END\r\n");
+    assert_eq!(
+        exec(b"set k 0 0 1\r\nv\r\n", &mut p, None).0,
+        "CLIENT_ERROR unauthorized\r\n"
+    );
+    assert_eq!(
+        exec(b"delete k\r\n", &mut p, None).0,
+        "CLIENT_ERROR unauthorized\r\n"
+    );
+
+    // Re-auth as writer succeeds.
+    assert_eq!(exec(b"auth writer pw\r\n", &mut p, None).0, "OK\r\n");
+    assert_eq!(exec(b"set k 0 0 1\r\nv\r\n", &mut p, None).0, "STORED\r\n");
+    assert_eq!(exec(b"delete k\r\n", &mut p, None).0, "DELETED\r\n");
+
+    // mTLS peer_cert binds principal automatically.
+    let mut cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    cert_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "reader");
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let cert = cert_params.self_signed(&kp).unwrap();
+    let mut cert_p = cfg.initial_principal();
+    assert_eq!(
+        exec(b"get k\r\n", &mut cert_p, Some(cert.der().as_ref())).0,
+        "END\r\n"
+    );
+    assert_eq!(cert_p.name, "reader");
+}
+
+#[test]
+fn legacy_user_pass_enforced_in_memcache() {
+    let mut cfg = Cfg::single();
+    cfg.username = Some("ops".into());
+    cfg.password = Some("topsecret".into());
+    assert!(cfg.requires_auth());
+
+    let store = Store::new();
+    let cas = AtomicU64::new(0);
+    let mut p = cfg.initial_principal();
+    assert!(!p.is_authenticated());
+
+    let exec = |cmd: &[u8], princ: &mut Arc<Principal>| -> String {
+        let (out, _) = execute_with_auth(
+            &store,
+            &parse(cmd),
+            1_000_000,
+            &cas,
+            "test",
+            AuthCtx {
+                cfg: &cfg,
+                principal: princ,
+                peer_cert: None,
+            },
+        );
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    assert_eq!(
+        exec(b"get k\r\n", &mut p),
+        "CLIENT_ERROR authentication required\r\n"
+    );
+    assert_eq!(
+        exec(b"auth ops wrong\r\n", &mut p),
+        "CLIENT_ERROR authentication failed\r\n"
+    );
+    assert!(!p.is_authenticated());
+    assert_eq!(exec(b"auth ops topsecret\r\n", &mut p), "OK\r\n");
+    assert!(p.is_authenticated());
+    assert_eq!(exec(b"set k 0 0 1\r\nv\r\n", &mut p), "STORED\r\n");
+    assert_eq!(exec(b"get k\r\n", &mut p), "VALUE k 0 1\r\nv\r\nEND\r\n");
 }

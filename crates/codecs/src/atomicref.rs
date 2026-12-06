@@ -7,7 +7,7 @@
 //! carry a nullable `Data` (Get/Set) or a bool (CompareAndSet/Contains) at
 //! offset 13.
 
-use protocol::fixed::{write_i32_le, write_i64_le};
+use protocol::fixed::{try_write_i64_le, write_i32_le};
 use protocol::frame::Frame;
 use protocol::primitives::{data_frame, decode_string, initial_frame, null_frame, string_frame};
 
@@ -72,15 +72,16 @@ fn nullable_data(frames: &[Frame], idx: usize) -> Option<Vec<u8>> {
 
 /// Decode a request. Values follow the object-name frame.
 pub fn decode_request(req_type: i32, frames: &[Frame]) -> Option<AtomicRefRequest> {
-    let name = decode_string(frames.get(NAME_FRAME)?);
+    let init = &frames.first()?.content;
+    if init.len() < 16 {
+        return None;
+    }
+    let name = decode_string(frames.get(NAME_FRAME)?).ok()?;
     let op = match req_type {
         GET_REQ => ArReq::Get,
         SET_REQ => ArReq::Set {
             new: nullable_data(frames, NAME_FRAME + 1),
-            return_old: frames
-                .first()
-                .map(|f| f.content.get(16).copied() == Some(1))
-                == Some(true),
+            return_old: *init.get(16)? == 1,
         },
         COMPARE_AND_SET_REQ => ArReq::CompareAndSet {
             old: nullable_data(frames, NAME_FRAME + 1),
@@ -156,7 +157,7 @@ pub fn encode_request(req_type: i32, group: &str, name: &str, op: &ArReq) -> Vec
 /// Patch the correlation id into a response's initial frame (at content offset 4).
 pub fn set_correlation(frames: &mut [Frame], corr: i64) {
     if let Some(f) = frames.first_mut() {
-        write_i64_le(&mut f.content, 4, corr);
+        let _ = try_write_i64_le(&mut f.content, 4, corr);
     }
 }
 

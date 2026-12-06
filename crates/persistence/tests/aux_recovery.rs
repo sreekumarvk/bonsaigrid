@@ -1,10 +1,13 @@
 //! Phase B: all non-map data structures persist and recover — via WAL records
-//! and via a snapshot.
+//! and via a snapshot, preserving HLC stamp ordering.
 
 use persistence::record::encode_aux_state;
 use persistence::{recover, wal::WalSegment};
 use std::path::PathBuf;
-use store::{Store, AUX_LIST, AUX_MULTIMAP, AUX_PNCOUNTER, AUX_QUEUE, AUX_RINGBUFFER, AUX_SET};
+use store::{
+    Store, AUX_FLAKE, AUX_HLL, AUX_LIST, AUX_MULTIMAP, AUX_PNCOUNTER, AUX_QUEUE, AUX_RINGBUFFER,
+    AUX_SET,
+};
 
 fn tmpdir(name: &str) -> PathBuf {
     let mut d = std::env::temp_dir();
@@ -26,6 +29,9 @@ fn populate(s: &Store) {
     s.mm_put("mm", b"k".to_vec(), b"v2".to_vec());
     s.rb_add("rb", b"r1".to_vec());
     s.pn_add("pn", 42, false);
+    s.hll_add("hll", 0x9E37_79B9_7F4A_7C15);
+    s.hll_add("hll", 0xBF58_476D_1CE4_E5B9);
+    s.flake_batch("flake", 10);
 }
 
 fn assert_recovered(s: &Store) {
@@ -38,18 +44,20 @@ fn assert_recovered(s: &Store) {
     assert_eq!(s.mm_get("mm", b"k").len(), 2, "multimap");
     assert_eq!(s.rb_size("rb"), 1, "ringbuffer");
     assert_eq!(s.pn_get("pn"), 42, "pncounter");
+    assert!(s.hll_estimate("hll") >= 2, "hll");
+    assert_eq!(s.flake_batch("flake", 1).0, 11, "flake sequence preserved");
 }
 
 #[test]
 fn all_structures_recover_from_wal() {
     let dir = tmpdir("wal");
-    // Emit AuxState WAL records via serialize_aux (as the sink would).
     let src = Store::new();
     populate(&src);
     let mut seg = WalSegment::open(&dir.join("wal.1")).unwrap();
     for (kind, name, state) in src.all_aux() {
         let mut buf = Vec::new();
-        encode_aux_state(&mut buf, kind, &name, &state);
+        let stamp = src.next_stamp();
+        encode_aux_state(&mut buf, stamp, kind, &name, &state);
         seg.append(&buf).unwrap();
     }
     seg.fsync().unwrap();
@@ -74,6 +82,40 @@ fn all_structures_recover_from_snapshot() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn stale_wal_aux_does_not_overwrite_newer_snapshot_aux() {
+    let dir = tmpdir("stale-aux");
+
+    // Snapshot captures pn=42 with a higher HLC stamp.
+    let stale_src = Store::new();
+    stale_src.pn_add("pn", 7, false);
+    let stale_state = stale_src.serialize_aux(AUX_PNCOUNTER, "pn");
+
+    let snap_src = Store::new();
+    snap_src.pn_add("pn", 42, false);
+    // Advance snap_src's clock so snapshot stamp > 100.
+    let snap_stamp = snap_src.next_stamp();
+    assert!(snap_stamp > 100);
+    persistence::snapshot::write_snapshot(&dir.join("snapshot.5"), &snap_src).unwrap();
+
+    // WAL segment 5 has an older stale aux record (stamp = 100 < snap_stamp).
+    let mut seg = WalSegment::open(&dir.join("wal.5")).unwrap();
+    let mut buf = Vec::new();
+    encode_aux_state(&mut buf, 100, AUX_PNCOUNTER, "pn", &stale_state);
+    seg.append(&buf).unwrap();
+    seg.fsync().unwrap();
+    drop(seg);
+
+    let recovered = Store::new();
+    recover(&dir, &recovered).unwrap();
+    assert_eq!(
+        recovered.pn_get("pn"),
+        42,
+        "stale WAL aux must not overwrite newer snapshot aux"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The kind constants are exposed so callers can reason about aux records.
 #[test]
 fn aux_kind_constants_distinct() {
@@ -84,6 +126,8 @@ fn aux_kind_constants_distinct() {
         AUX_MULTIMAP,
         AUX_RINGBUFFER,
         AUX_PNCOUNTER,
+        AUX_FLAKE,
+        AUX_HLL,
     ];
     let mut sorted = all.to_vec();
     sorted.sort_unstable();

@@ -1,181 +1,101 @@
-# BonsaiGrid → Hazelcast OSS Parity — Test Strategy
+# BonsaiGrid Test Strategy
 
-**Date:** 2026-06-25 · **Companion:**
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md)
+**Last synced:** 2026-12-06
 
-How every parity feature is proven correct, at three levels, on the test
-infrastructure that already exists in this repo. The governing principle:
-**a feature is not "done" until a stock Hazelcast client exercises it end-to-end
-and the full regression suite stays green.**
+How every BonsaiGrid subsystem and Hazelcast compatibility surface is verified,
+across five runnable layers and CI gates.
 
 ---
 
-## 1. The three layers (what each means here)
+## 1. Test Layers & Canonical Commands
 
-| Layer | Question it answers | Mechanism in this repo | Runs in |
+| Layer | What it proves | Canonical Command | Where |
 |---|---|---|---|
-| **Unit** | Is the logic/codec correct in isolation? | Rust `#[test]` per crate (parser, predicate eval, codec round-trip, index, merge, store ops). Wire layouts pinned by **golden tests** against bytes captured from a real client. | `cargo test` (fast, no broker) |
-| **Functional** | Does one feature behave correctly against a running server via the **stock client**, single-node? | `conformance-python/*_smoke.py` driving `hazelcast-python-client` against a `BONSAI_CORES=1` server. | one server process |
-| **E2E** | Does it hold across the real distributed/streaming topology (multi-node HA, Kafka)? | `conformance-python/run_*.sh` harnesses: multi-member clusters, kills/joins, and the Redpanda Docker broker. | cluster / Redpanda |
-
-These map to the three things Hazelcast parity actually requires: **correct logic**,
-**wire-compatible behavior with unmodified clients**, and **correct distributed
-semantics**.
-
----
-
-## 2. Cross-cutting practices (apply to every epic)
-
-1. **Golden capture for every wire format.** Before implementing a codec, capture
-   the real bytes from the stock client (the proven method: Compact schemaId,
-   json-flat type −130, predicate IDS classes, SqlPage). Commit the hex as a unit
-   golden so the encoder/decoder is pinned to the client, not to our guess.
-2. **TDD on the pure layers.** Parser, predicate/aggregator eval, index, merge,
-   serialization extractors — failing unit test first, then implement.
-3. **Functional before e2e.** Prove each op with the stock client single-node
-   before adding the distributed/streaming dimension.
-4. **Regression gate per commit.** No epic may regress the data-grid or HA
-   guarantees. The mandatory green set:
-   - `cargo test` (all crates),
-   - single-node: `smoke`, `structures`, `query`, `sql`, `listener`,
-     `nearcache`, `lock`, `blocking_lock`, `topic`, `bulk`, `auth`,
-   - multi-node: `run_cluster`, `run_auto_failover`, `run_dynamic_join`,
-     `run_quorum`, `run_structure_ha`, `run_double_failover`, `run_failover`,
-   - streaming: `run_redpanda_demo`.
-5. **Negative + edge tests, not just happy path.** Below-quorum rejection, missing
-   keys, predicate-no-match, malformed input → safe error (never a hang or panic);
-   each new mutating op must be quorum-gated, replicated, and migratable.
-6. **Property/fuzz where it pays.** Codec round-trip fuzz (encode∘decode == id) and
-   merge-convergence (order-independence) — already used for wire + merge; extend
-   to new codecs and the SQL parser.
-7. **Determinism for distributed tests.** Kill/join by recorded PID; bounded waits
-   tied to `BONSAI_HB_TIMEOUT_MS`; consume Kafka with `--num` + timeout. (Lessons
-   already encoded in the existing harnesses.)
+| **Lint & Format** | Zero fmt diffs and zero clippy warnings | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` | `.github/workflows/ci.yml`, `rust-fmt.yml` |
+| **Rust Unit & Integration** | Codec golden vectors, bounds/security/auth/RBAC, kTLS/reactor lifecycle, `spsc` concurrency, `SimCluster` packet-drop + failover, Raft/CP, persistence `sync` deferred-ack, WAN, SQL, Jet, zero-alloc `MapGet` | `cargo test --workspace` | `crates/*/tests/`, `crates/*/src/` |
+| **Wire Correctness** | Over-the-wire `MapPut` (65792) and `MapSet` (69376) retention & byte-exact round-trip (`verify` exits non-zero on failure) | `bench/verify-correctness.sh 1000` (`50000` for release sign-off) | `crates/bench`, `bench/verify-correctness.sh` |
+| **Python Stock-Client Conformance** | Real `hazelcast-python-client==5.5.0` against single-node and multi-node clusters + Redpanda streaming | `python3 -m py_compile conformance-python/*.py` + `conformance-python/*.py` + `conformance-python/run_*.sh` | `conformance-python/` |
+| **Java Stock-Client Conformance & JNI** | Real Hazelcast Java `5.5.0` client (`JDK 17+`) covering `IMap`, TPC, TTL, locks, SQL, collections, transactions, and negative/auth paths + JNI wrapper compile | `javac java/com/bonsaigrid/BonsaiGrid.java` + `mvn -f conformance-java/pom.xml test` | `conformance-java/`, `java/` |
+| **Benchmark Loadgen Tests & Scripts** | Open-loop non-blocking pacer, Zipfian workload math, shell script syntax | `go test ./...` (in `bench/loadgen`) + `bash -n bench/*.sh` | `bench/loadgen/`, `bench/` |
 
 ---
 
-## 3. Per-epic test matrix
+## 2. Implemented Suites in Detail
 
-For each epic: **Unit** (pure logic/codecs) · **Functional** (stock client,
-single-node) · **E2E** (distributed/streaming). New smoke files named
-`<feature>_smoke.py`; new harnesses `run_<feature>.sh`.
+### 2.1 Rust Workspace Tests (`cargo test --workspace`)
 
-### Epic 1 — Query depth
-- **Unit:** decode round-trip for each predicate class (golden bytes per class);
-  `eval` truth tables (Between/In/Like/Regex/NotEqual/Not); index returns the
-  correct candidate set and is maintained on update/remove; each aggregator
-  (count/sum/avg/min/max/distinct); paging window boundaries.
-- **Functional:** `query2_smoke.py` — every predicate over a Compact + a JSON map;
-  `index_smoke.py` — equality/range query returns correct rows **and** a metric
-  proves the index was used (not full scan); `agg_smoke.py` — sum/avg/count/group.
-- **E2E:** `cqc_smoke.py` — a ContinuousQueryCache reflects live mutations matching
-  its predicate across a cluster.
+- **Protocol, Serialization & Codecs (`crates/protocol`, `crates/serialization`, `crates/codecs`):**
+  - Golden-vector round-trips pinned against Hazelcast `2.10.protocol.compatibility.binary` (`crates/codecs/tests/golden.rs`).
+  - Adversarial decoder bounds tests (negative lengths, `MAX_*` limits, truncated frames, non-UTF8, `FieldValue` canonical `NaN` total order, `SchemaService` cap).
+- **Security & RBAC (`crates/security`, `crates/server/tests/{auth,rbac,tls_reactor}.rs`):**
+  - `TlsMode::parse` fail-fast on unknown strings, `TlsMode::Required` fail-closed handshake, AES-GCM cipher suite restriction, kTLS drain-before-install.
+  - PBKDF2 iteration floor (`MIN_PBKDF2_ITERATIONS = 100_000`), constant-time unknown-user timing defense, ASN.1 Subject DN CN extraction (`client-cert-as-principal`).
+  - Complete `optable` exhaustiveness across all dispatched opcodes, `ClientCreateProxy` service checks, `ClientTpcAuthentication` token verification, SQL AST table-level RBAC, and Memcached/RESP auth + RBAC.
+- **Server & Distributed Simulation (`crates/server`, `crates/member`, `crates/raft`, `crates/persistence`, `crates/wan`, `crates/spsc`):**
+  - `crates/server/tests/zero_alloc.rs`: counting allocator proves 0 heap allocations across 10,000 `MapGet` requests after warmup.
+  - `crates/server/src/sim.rs`: `SimCluster` with deterministic packet-drop simulation, owner-only read assertions, HLC merge convergence, and failover.
+  - `crates/server/tests/{persist,replication,wan_live}.rs`: WAL + CRC snapshot recovery, `BONSAI_PERSISTENCE=sync` deferred-ack via `EventBroker`, quorum + per-backup ACK tracking, `Pending::sweep_expired` timeout errors, and live WAN replication.
+  - `crates/spsc`: `try_channel` capacity guards, `!Sync` compile-time checks, and multi-thread `mpsc_channel` fan-in tests.
+- **SQL & Jet (`crates/query`, `crates/jet`):**
+  - SQL parser/evaluator (`OR`, `DISTINCT`, `COUNT(col)` NULL handling, empty-table aggregates, `TUMBLE`/`HOP`/`SESSION`), window coalescing, `JoinProcessor`, DAG `executor.rs`.
+- **External-Docker Integration Tests (ignored by default):**
+  - `crates/server/tests/jdbc_postgres.rs`, `cdc_postgres.rs`, `kafka_roundtrip.rs` (run with `-- --ignored` when Postgres/Kafka containers are available).
 
-### Epic 2 — Serialization
-- **Unit:** golden extraction from a **captured Portable** blob (multiple field
-  types + a versioned class def); IDS registry reads a registered object's fields;
-  Portable writer encode∘decode == client-decodable.
-- **Functional:** `portable_smoke.py` — put Portable objects, query/SELECT them;
-  INSERT into a Portable mapping then SELECT.
-- **E2E:** Portable class-def replication across a cluster (a member that didn't
-  receive the def can still serve queries after gossip).
+### 2.2 Python Conformance Suite (`conformance-python/`)
 
-### Epic 3 — IMap completeness
-- **Unit:** max-idle expiry; LRU/LFU eviction at capacity; EntryProcessor applies
-  the decoded transform + returns the right value; MapStore write-behind batches.
-- **Functional:** `imap_full_smoke.py` — SetTtl/Evict/TryPut/ReplaceIfSame/
-  GetEntryView/RemoveAll(predicate); `eviction_smoke.py` — map bounded at max-size,
-  LRU order; `entryproc_smoke.py` — executeOnKey/Keys/WithPredicate;
-  `mapstore_smoke.py` — read-through load-on-miss, write-through, write-behind flush.
-- **E2E:** an EntryProcessor mutation is replicated to the backup and survives a
-  failover (extend `structure_ha`); MapStore survives across the cluster.
+Install client dependency once:
 
-### Epic 4 — SQL depth
-- **Unit:** typed column encoding (int/long/double/bool via the CN-codecs);
-  aggregate/sort/limit/distinct operators; UPDATE/DELETE row effects; the new
-  recursive-descent parser (golden ASTs for GROUP BY/ORDER BY/joins).
-- **Functional:** `sql2_smoke.py` — typed columns; `GROUP BY ... ORDER BY ... LIMIT`;
-  UPDATE/DELETE; DROP MAPPING/JOB (job thread stops); SHOW MAPPINGS.
-- **E2E:** `sql_distributed_smoke.py` — a 3-member cluster returns a correct full
-  aggregate (scatter-gather); `run_redpanda_demo` still green.
+```bash
+python3 -m venv conformance-python/.venv
+conformance-python/.venv/bin/pip install -r conformance-python/requirements.txt
+```
 
-### Epic 5 — Listeners + observability
-- **Unit:** event encoders for each listener type (golden frames); slow-op
-  detector thresholds.
-- **Functional:** `events_smoke.py` — membership/lifecycle/migration/distributed-
-  object/item/predicate-filtered/EVICTED-EXPIRED listeners each fire with the right
-  payload; `metrics_smoke.py` — `/metrics` exposes the expected names and values
-  move under load.
-- **E2E:** `mc_smoke.py` — Management Center (≤3 members) connects and renders the
-  cluster + maps; a membership-added event reaches a connected client when a node
-  joins (drive with `run_dynamic_join`).
+**Single-node smoke scripts** (against `cargo run -p server`):
+- `smoke.py` — basic `IMap.put`/`get` with smart routing
+- `api_smoke.py` — `remove`, `delete`, `contains_key`/`value`, `size`, `is_empty`, `put_if_absent`, `replace`, `clear`, TTL expiry
+- `bulk_smoke.py` — `put_all`, `get_all`, `key_set`, `values`, `entry_set`, `clear`
+- `auth_smoke.py` — cluster name acceptance & rejection
+- `structures_smoke.py` — `ISet` and `MultiMap`
+- `queue_smoke.py` — `IQueue` (`offer`, `poll`, `peek`, `size`, `contains`, `remove`)
+- `query_smoke.py` — Compact predicates (`key_set`, `values`, `entry_set`)
+- `sql_smoke.py` — SQL `SELECT` + `WHERE` over Compact records
+- `listener_smoke.py` / `listener_xconn_smoke.py` — entry listeners (same-conn & cross-conn)
+- `lock_smoke.py` / `blocking_lock_smoke.py` — `IMap.lock`/`unlock` & cross-client waiter wakeups
+- `nearcache_smoke.py` — near-cache invalidation on remote mutation
+- `topic_smoke.py` — `ITopic` pub/sub
+- `epic6_smoke.py` — `ReplicatedMap`, `Ringbuffer`, `PNCounter`, `FlakeIdGenerator`
 
-### Epic 6 — Structures & protocols
-- **Unit:** HLL estimate within error bound; ReliableTopic sequence handling.
-- **Functional:** `jcache_smoke.py` (getAndPut/putIfAbsent/replace/expiry/events);
-  `reliable_topic_smoke.py`; `cardinality_smoke.py`; `rest_smoke.py` (curl a map
-  value); `memcache_smoke.py` (a memcached client get/set).
-- **E2E:** JCache HA (survives failover, extend `structure_ha`); `run_multicast.sh`
-  (multicast discovery forms a 3-node cluster); cluster-state PASSIVE rejects
-  writes; graceful leave migrates out first.
+**Multi-node & streaming harnesses** (self-contained cluster launchers):
+- `run_cluster.sh` (`cluster_smoke.py`) — 3-member cluster smart routing
+- `run_failover.sh` (`cluster_failover_smoke.py`) — graceful/forced failover
+- `run_auto_failover.sh` (`auto_failover_smoke.py`) — heartbeat timeout & automatic promotion
+- `run_dynamic_join.sh` (`dynamic_join_smoke.py`) — dynamic join & partition migration
+- `run_quorum.sh` (`quorum_smoke.py`) — split-brain quorum rejection
+- `run_structure_ha.sh` (`structure_ha_smoke.py`) — backup survival for List/Set/Queue/MultiMap
+- `run_double_failover.sh` (`double_failover_smoke.py`) — 2-backup restore-K survival
+- `run_redpanda_demo.sh` (`redpanda_demo.py`) — Kafka/Redpanda streaming enrichment via Docker
 
-### Epic 7 — Compute + transactions
-- **Unit:** transaction write-set apply/rollback; 1PC/2PC state machine.
-- **Functional:** `executor_smoke.py` (submit on key/member/all); `scheduled_
-  smoke.py`; `txn_smoke.py` (commit atomic across 2 keys, rollback discards).
-- **E2E:** `run_txn_failover.sh` — a transaction's effects survive a backup failover;
-  XA two-phase across the cluster; a durable executor result survives client
-  reconnect.
+### 2.3 Java Conformance & JNI (`conformance-java/`, `java/`)
 
-### Epic 8 — Jet streaming
-- **Unit:** DAG decode (golden `JetSubmitJob` bytes); windowing math; snapshot
-  serialize/restore.
-- **Functional:** `jet_smoke.py` — submit a map/filter pipeline via the Java client,
-  status reported; windowed counts over a timestamped source.
-- **E2E:** `run_jet_kafka.sh` — a multi-stage streaming job (Kafka→transform→window
-  →Kafka) across members; `run_jet_recovery.sh` — kill a member mid-job, assert
-  exactly/at-least-once state recovery (no loss).
+Requires **JDK 17+** and Maven. Uses `com.hazelcast:hazelcast:5.5.0`:
+
+```bash
+javac java/com/bonsaigrid/BonsaiGrid.java
+mvn -f conformance-java/pom.xml test-compile
+# Against a running BonsaiGrid server:
+mvn -f conformance-java/pom.xml test
+```
+
+`ImapConformanceTest` covers `IMap` (`put`, `get`, `set`, `putIfAbsent`, `replace`, `putAll`, `getAll`, `remove`, `delete`, `clear`, `size`, `isEmpty`, `containsKey`, `containsValue`, TTL expiration, per-key locking), TPC routing, SQL (`CREATE MAPPING`, `INSERT`, `SELECT` with `OR`/`DISTINCT`/aggregates/`HazelcastJsonValue`/Compact `GenericRecord`, invalid SQL rejection), collections (`IQueue`, `ISet`, `IList`, `MultiMap`), transactions (`TransactionContext` commit & rollback), and negative/auth checks (wrong cluster rejection + optional `-Dbonsai.auth.enabled=true` credential checks).
 
 ---
 
-## 4. Tooling, CI, and gates
+## 3. CI Gates (`.github/workflows/`)
 
-- **Runner:** a top-level `conformance-python/run_all.sh` that runs `cargo test`,
-  then every single-node smoke against one server, then each multi-node `run_*.sh`,
-  then `run_redpanda_demo`. Exit non-zero on any failure. This is the **release
-  gate** for each epic.
-- **Broker fixtures:** Redpanda via Docker (already scripted in
-  `run_redpanda_demo.sh` — auto-start if absent). Java-client tests (Jet) need a
-  JVM (present) + the Hazelcast Java client jar fetched once.
-- **Coverage targets:** unit ≥ 80% line on the pure crates (`query`,
-  `serialization`, `store`, codec modules) via `cargo llvm-cov`; every codec has a
-  golden round-trip; every client-facing op has at least one functional smoke;
-  every distributed guarantee (replication, failover, migration, quorum, restore-K)
-  has an e2e harness.
-- **Definition of done (per feature):** (1) unit + golden green; (2) a functional
-  smoke driving the **stock client** green; (3) where the feature touches the
-  distributed/streaming plane, an e2e harness green; (4) the full regression set
-  (§2.4) still green; (5) committed with the feature, smoke, and any new harness.
-- **Performance guardrail:** the zero-alloc MapGet test (`zero_alloc.rs`) and a
-  throughput micro-bench (`bench` crate) must not regress — new features must not
-  allocate on the IMap hot path.
-
----
-
-## 5. Risk-targeted tests (where parity bugs hide)
-
-| Risk | Targeted test |
-|---|---|
-| Wire layout drift from the real client | Golden hex captured from `hazelcast-python-client`/Java client per codec; CI re-decodes them |
-| New write op skips HA (lost on failover) | Every mutating op added to `structure_ha`/`double_failover` style harness — kill the owner, assert survival |
-| Predicate/SQL semantics differ from Hazelcast | Cross-check a sample query's result against a **real Hazelcast member** (run one in Docker) for the same data — differential test |
-| Index returns wrong/stale candidates | Property test: index result == full-scan result for random ops; assert index is *used* via a counter |
-| Merge/quorum regressions | Existing merge-convergence + `run_quorum`/`run_double_failover` stay in the gate |
-| Streaming exactly-once claims | `run_jet_recovery.sh` injects a mid-job kill and asserts no loss/dup |
-| Distributed SQL/Jet correctness | Differential vs a real Hazelcast cluster on the same dataset |
-
-**Differential testing note:** for the semantically-subtle areas (predicates,
-SQL results, aggregations, Jet windowing), the strongest correctness signal is to
-run a **real Hazelcast Community member in Docker**, issue the identical
-client calls to both it and BonsaiGrid, and assert equal results. This is the
-recommended acceptance test for M1 (Query/SQL) and M7 (Jet).
+- **`.github/workflows/ci.yml`** runs on every push and PR:
+  1. `rust`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `bench/verify-correctness.sh 1000`.
+  2. `conformance-python`: `python3 -m py_compile conformance-python/*.py` + live Python single-node smoke suite against `target/release/server`.
+  3. `conformance-java`: `javac java/com/bonsaigrid/BonsaiGrid.java`, `mvn -f conformance-java/pom.xml test-compile`, and `mvn -f conformance-java/pom.xml test` against `target/release/server`.
+  4. `go-loadgen-and-scripts`: `go test -v ./...` in `bench/loadgen` and `bash -n bench/*.sh conformance-python/*.sh`.
+- **`.github/workflows/rust-fmt.yml`**: fast rustfmt check on Rust changes.
+- **`.github/workflows/gitleaks.yml`**: full-history secret scan (`zricethezav/gitleaks:v8.30.1`).

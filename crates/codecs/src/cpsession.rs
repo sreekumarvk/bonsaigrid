@@ -4,7 +4,7 @@
 //! void; generate-thread-id returns a long. `sessionId` (close/heartbeat) is a
 //! fixed init-frame field at offset 16.
 
-use protocol::fixed::{read_i64_le, write_i32_le, write_i64_le};
+use protocol::fixed::{try_read_i64_le, write_i32_le, write_i64_le};
 use protocol::frame::Frame;
 use protocol::primitives::initial_frame;
 
@@ -42,19 +42,18 @@ pub fn response_type(req_type: i32) -> Option<i32> {
     })
 }
 
-fn session_id(frames: &[Frame]) -> i64 {
-    frames
-        .first()
-        .filter(|f| f.content.len() >= SESSION_ID_OFFSET + 8)
-        .map(|f| read_i64_le(&f.content, SESSION_ID_OFFSET))
-        .unwrap_or(0)
+fn session_id(frames: &[Frame]) -> Option<i64> {
+    try_read_i64_le(&frames.first()?.content, SESSION_ID_OFFSET)
 }
 
 pub fn decode_request(req_type: i32, frames: &[Frame]) -> Option<CpSessionReq> {
+    if frames.first()?.content.len() < 16 {
+        return None;
+    }
     Some(match req_type {
         CREATE_REQ => CpSessionReq::Create,
-        CLOSE_REQ => CpSessionReq::Close(session_id(frames)),
-        HEARTBEAT_REQ => CpSessionReq::Heartbeat(session_id(frames)),
+        CLOSE_REQ => CpSessionReq::Close(session_id(frames)?),
+        HEARTBEAT_REQ => CpSessionReq::Heartbeat(session_id(frames)?),
         GENERATE_THREAD_ID_REQ => CpSessionReq::GenerateThreadId,
         _ => return None,
     })
@@ -120,6 +119,7 @@ mod tests {
             Some(CpSessionReq::Heartbeat(42))
         );
         // Create response fields.
+        use protocol::fixed::read_i64_le;
         let f = encode_create_response(CREATE_RESP, 7, 30000, 5000);
         assert_eq!(read_i64_le(&f[0].content, 13), 7);
         assert_eq!(read_i64_le(&f[0].content, 21), 30000);

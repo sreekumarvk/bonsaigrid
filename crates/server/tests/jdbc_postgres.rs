@@ -36,16 +36,22 @@ fn loads_a_postgres_table_into_an_imap() {
         .unwrap();
     assert_eq!(n, 2, "two rows loaded");
 
-    let s1 = String::from_utf8(store.get("users", b"1").expect("row 1 in the map")).unwrap();
-    assert!(s1.contains("\"name\":\"alice\""), "value: {s1}");
-    assert!(s1.contains("\"score\":100"), "bigint bare: {s1}");
-    assert!(s1.contains("\"active\":true"), "bool bare: {s1}");
-
-    let s2 = String::from_utf8(store.get("users", b"2").expect("row 2 in the map")).unwrap();
-    assert!(
-        s2.contains("\"name\":\"bob\"") && s2.contains("\"active\":false"),
-        "value: {s2}"
+    let d1 = store.get("users", b"1").expect("row 1 in the map");
+    assert_eq!(
+        i32::from_be_bytes(d1[4..8].try_into().unwrap()),
+        -130,
+        "load_into_map values must be HazelcastJsonValue Data (type_id = -130)"
     );
+    let obj1 = query::json::parse_json_object(&d1).expect("parse row 1 JSON Data");
+    assert_eq!(obj1.get("name").and_then(|v| v.as_str()), Some("alice"));
+    assert_eq!(obj1.get("score").and_then(|v| v.as_i64()), Some(100));
+    assert_eq!(obj1.get("active").and_then(|v| v.as_bool()), Some(true));
+
+    let d2 = store.get("users", b"2").expect("row 2 in the map");
+    assert_eq!(i32::from_be_bytes(d2[4..8].try_into().unwrap()), -130);
+    let obj2 = query::json::parse_json_object(&d2).expect("parse row 2 JSON Data");
+    assert_eq!(obj2.get("name").and_then(|v| v.as_str()), Some("bob"));
+    assert_eq!(obj2.get("active").and_then(|v| v.as_bool()), Some(false));
 
     // query_rows returns the same (key, json) pairs directly.
     let rows = src

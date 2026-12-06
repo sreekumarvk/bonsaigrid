@@ -104,12 +104,12 @@ impl AtomicLongSm {
                 AlReply::Long(old)
             }
             AlOp::AddAndGet(d) => {
-                *v += d;
+                *v = v.wrapping_add(d);
                 AlReply::Long(*v)
             }
             AlOp::GetAndAdd(d) => {
                 let old = *v;
-                *v += d;
+                *v = v.wrapping_add(d);
                 AlReply::Long(old)
             }
             AlOp::CompareAndSet(e, n) => {
@@ -126,6 +126,39 @@ impl AtomicLongSm {
     /// Current value of `name` (0 if never set).
     pub fn get(&self, name: &str) -> i64 {
         self.values.get(name).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.values.len() as u32).to_le_bytes());
+        for (k, &v) in &self.values {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn decode_snapshot(b: &[u8], p: &mut usize) -> Option<AtomicLongSm> {
+        let end = p.checked_add(4)?;
+        let n = u32::from_le_bytes(b.get(*p..end)?.try_into().ok()?) as usize;
+        *p = end;
+        let rem = b.len().saturating_sub(*p);
+        if n > rem / 12 {
+            return None;
+        }
+        let mut values = HashMap::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let kl_end = p.checked_add(4)?;
+            let kl = u32::from_le_bytes(b.get(*p..kl_end)?.try_into().ok()?) as usize;
+            *p = kl_end;
+            let k_end = p.checked_add(kl)?;
+            let k = std::str::from_utf8(b.get(*p..k_end)?).ok()?.to_string();
+            *p = k_end;
+            let v_end = p.checked_add(8)?;
+            let v = i64::from_le_bytes(b.get(*p..v_end)?.try_into().ok()?);
+            *p = v_end;
+            values.insert(k, v);
+        }
+        Some(AtomicLongSm { values })
     }
 }
 
@@ -185,5 +218,20 @@ mod tests {
         sm.apply(&encode("b", &AlOp::Set(2)));
         assert_eq!(sm.get("a"), 1);
         assert_eq!(sm.get("b"), 2);
+    }
+
+    #[test]
+    fn integer_overflow_wraps_without_panicking() {
+        let mut sm = AtomicLongSm::new();
+        sm.apply(&encode("c", &AlOp::Set(i64::MAX)));
+        assert_eq!(
+            sm.apply(&encode("c", &AlOp::AddAndGet(1))),
+            AlReply::Long(i64::MIN)
+        );
+        assert_eq!(
+            sm.apply(&encode("c", &AlOp::GetAndAdd(-1))),
+            AlReply::Long(i64::MIN)
+        );
+        assert_eq!(sm.get("c"), i64::MAX);
     }
 }

@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jni = "0.21.1"
@@ -14,5 +14,3 @@ serialization = { path = "../serialization" }
 jet = { path = "../jet" }
 security = { path = "../security" }
 socket2 = { version = "0.5", features = ["all"] }
-core_affinity = "0.8"
-tokio = { version = "1.30", features = ["rt-multi-thread"] }

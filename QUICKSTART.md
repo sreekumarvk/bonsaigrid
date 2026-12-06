@@ -21,7 +21,7 @@ from scratch, and interact with a distributed `IMap`.
 
 ### 1. Prerequisites
 
-- **JDK 11 or higher** (`javac -version`)
+- **JDK 17 or higher** (`javac -version`)
 - **Maven** (`mvn -version`)
 - **Rust and Cargo** — to compile the server
   (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
@@ -37,7 +37,7 @@ git clone https://github.com/sreekumarvk/bonsaigrid.git
 cd bonsaigrid
 
 # 2. Compile and run the server in release mode for maximum performance
-cargo run --release --bin server
+cargo run --release -p server
 ```
 
 You should see output indicating the server is listening on `127.0.0.1:5701`. Leave
@@ -67,8 +67,8 @@ Java client:
     <version>1.0-SNAPSHOT</version>
 
     <properties>
-        <maven.compiler.source>11</maven.compiler.source>
-        <maven.compiler.target>11</maven.compiler.target>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
     </properties>
 
     <dependencies>
@@ -76,7 +76,7 @@ Java client:
         <dependency>
             <groupId>com.hazelcast</groupId>
             <artifactId>hazelcast</artifactId>
-            <version>5.3.6</version>
+            <version>5.5.0</version>
         </dependency>
     </dependencies>
 </project>

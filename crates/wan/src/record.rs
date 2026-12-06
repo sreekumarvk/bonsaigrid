@@ -2,6 +2,10 @@
 //! [map][key][value]` (little-endian; each blob length-prefixed; CRC over
 //! `op..value`; `len` counts crc+body). Mirrors the persistence WAL discipline.
 
+/// Maximum allowed serialized WAN record size (16 MiB) to guard against OOM on
+/// corrupt or adversarial length prefixes.
+pub const MAX_WAN_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WanOp {
     Put,
@@ -10,6 +14,7 @@ pub enum WanOp {
     /// constants). For an aux record `map` carries the structure name, `value`
     /// the serialized state, and `key` is empty.
     Aux(u8),
+    MapClear,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,18 +34,25 @@ pub enum Decoded {
 }
 
 fn put_blob(b: &mut Vec<u8>, x: &[u8]) {
-    b.extend_from_slice(&(x.len() as u32).to_le_bytes());
+    let len = u32::try_from(x.len()).expect("WAN blob exceeds u32");
+    b.extend_from_slice(&len.to_le_bytes());
     b.extend_from_slice(x);
 }
 
 fn get_blob(b: &[u8], p: usize) -> Option<(&[u8], usize)> {
-    let n = u32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?) as usize;
-    let s = b.get(p + 4..p + 4 + n)?;
-    Some((s, p + 4 + n))
+    let hdr_end = p.checked_add(4)?;
+    let hdr = b.get(p..hdr_end)?;
+    let n = u32::from_le_bytes(hdr.try_into().ok()?) as usize;
+    if n > MAX_WAN_RECORD_BYTES {
+        return None;
+    }
+    let data_end = hdr_end.checked_add(n)?;
+    let s = b.get(hdr_end..data_end)?;
+    Some((s, data_end))
 }
 
-pub fn encode(rec: &WanRecord) -> Vec<u8> {
-    let mut body = Vec::with_capacity(18 + rec.map.len() + rec.key.len() + rec.value.len());
+pub fn encode_into(out: &mut Vec<u8>, rec: &WanRecord) {
+    let mut body = Vec::with_capacity(30 + rec.map.len() + rec.key.len() + rec.value.len());
     match rec.op {
         WanOp::Put => body.push(1),
         WanOp::Remove => body.push(2),
@@ -48,17 +60,30 @@ pub fn encode(rec: &WanRecord) -> Vec<u8> {
             body.push(3);
             body.push(kind);
         }
+        WanOp::MapClear => body.push(4),
     }
     body.extend_from_slice(&rec.stamp.to_le_bytes());
     body.extend_from_slice(&rec.ttl_ms.to_le_bytes());
     put_blob(&mut body, rec.map.as_bytes());
     put_blob(&mut body, &rec.key);
     put_blob(&mut body, &rec.value);
+    let total_len = body
+        .len()
+        .checked_add(4)
+        .expect("WAN record length overflow");
+    assert!(
+        total_len <= MAX_WAN_RECORD_BYTES,
+        "WAN record {total_len} exceeds MAX_WAN_RECORD_BYTES ({MAX_WAN_RECORD_BYTES})"
+    );
     let crc = crc32fast::hash(&body);
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(&((body.len() as u32 + 4).to_le_bytes())); // crc + body
+    out.extend_from_slice(&(total_len as u32).to_le_bytes()); // crc + body
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&body);
+}
+
+pub fn encode(rec: &WanRecord) -> Vec<u8> {
+    let mut out = Vec::with_capacity(38 + rec.map.len() + rec.key.len() + rec.value.len());
+    encode_into(&mut out, rec);
     out
 }
 
@@ -68,10 +93,12 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     }
     let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let crc = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    let end = 4 + len; // len counts crc(4) + body
-    if len < 4 + 17 {
+    if !(4 + 17..=MAX_WAN_RECORD_BYTES).contains(&len) {
         return Decoded::Torn;
     }
+    let Some(end) = 4usize.checked_add(len) else {
+        return Decoded::Torn;
+    };
     if bytes.len() < end {
         return Decoded::NeedMore;
     }
@@ -87,6 +114,7 @@ pub fn decode(bytes: &[u8]) -> Decoded {
             Some(&kind) => (WanOp::Aux(kind), 2),
             None => return Decoded::Torn,
         },
+        Some(4) => (WanOp::MapClear, 1),
         _ => return Decoded::Torn,
     };
     if body.len() < base + 16 {
@@ -100,9 +128,12 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     let Some((key, o2)) = get_blob(body, o1) else {
         return Decoded::Torn;
     };
-    let Some((value, _)) = get_blob(body, o2) else {
+    let Some((value, o3)) = get_blob(body, o2) else {
         return Decoded::Torn;
     };
+    if o3 != body.len() {
+        return Decoded::Torn;
+    }
     let Ok(map) = std::str::from_utf8(map) else {
         return Decoded::Torn;
     };
@@ -144,10 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn aux_roundtrips_with_kind() {
+    fn aux_and_clear_roundtrip() {
         let rec = WanRecord {
             op: WanOp::Aux(7),
-            stamp: 0,
+            stamp: 99,
             ttl_ms: 0,
             map: "myqueue".into(),
             key: Vec::new(),
@@ -162,10 +193,27 @@ mod tests {
             }
             _ => panic!("expected a decoded aux record"),
         }
+
+        let clear = WanRecord {
+            op: WanOp::MapClear,
+            stamp: 101,
+            ttl_ms: 0,
+            map: "m".into(),
+            key: Vec::new(),
+            value: Vec::new(),
+        };
+        let cbytes = encode(&clear);
+        match decode(&cbytes) {
+            Decoded::Record { rec: got, consumed } => {
+                assert_eq!(got, clear);
+                assert_eq!(consumed, cbytes.len());
+            }
+            _ => panic!("expected a decoded clear record"),
+        }
     }
 
     #[test]
-    fn short_buffer_needs_more_and_flip_is_torn() {
+    fn short_buffer_needs_more_and_flip_or_oversize_is_torn() {
         let rec = WanRecord {
             op: WanOp::Remove,
             stamp: 7,
@@ -179,5 +227,10 @@ mod tests {
         let mut bad = bytes.clone();
         *bad.last_mut().unwrap() ^= 0xFF;
         assert!(matches!(decode(&bad), Decoded::Torn));
+
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(decode(&huge), Decoded::Torn));
     }
 }

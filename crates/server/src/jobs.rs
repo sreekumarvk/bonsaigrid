@@ -92,7 +92,15 @@ fn run(job: Job, store: Arc<Store>) {
     );
 
     loop {
-        for rec in source.poll(500) {
+        let records = match source.poll(500) {
+            Ok(recs) => recs,
+            Err(e) => {
+                eprintln!("JOB {}: kafka poll error: {e}", job.name);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+        };
+        for rec in records {
             let json = String::from_utf8_lossy(&rec);
             let left = query::json::json_record_fields(&json);
             // Join key value from the streamed record.

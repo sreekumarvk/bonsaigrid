@@ -4,13 +4,29 @@
 //! HazelcastJsonValue Data: `[partitionHash=0 i32][type=-130 i32][len i32 BE][utf8 json]`.
 //! String Data: type -11; Integer Data: type -7.
 
-use serialization::compact::{FieldExtractor, FieldValue};
+use serialization::compact::{AutoExtractor, FieldExtractor, FieldValue};
 use serialization::schema::SchemaService;
 use serialization::DATA_OFFSET;
 
 const T_STRING: i32 = -11;
 const T_INTEGER: i32 = -7;
 const T_JSON: i32 = -130;
+
+fn extract_json_field(obj: &serde_json::Map<String, serde_json::Value>, field: &str) -> FieldValue {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => FieldValue::Null,
+        Some(serde_json::Value::String(s)) => FieldValue::Str(s.clone()),
+        Some(serde_json::Value::Bool(b)) => FieldValue::Bool(*b),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                FieldValue::I64(i)
+            } else {
+                FieldValue::F64(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Some(other) => FieldValue::Str(other.to_string()),
+    }
+}
 
 /// Extracts a flat field from a JSON-object IMap value.
 pub struct JsonExtractor;
@@ -20,19 +36,22 @@ impl FieldExtractor for JsonExtractor {
         let Some(obj) = parse_json_object(value) else {
             return FieldValue::Null;
         };
-        match obj.get(field) {
-            None | Some(serde_json::Value::Null) => FieldValue::Null,
-            Some(serde_json::Value::String(s)) => FieldValue::Str(s.clone()),
-            Some(serde_json::Value::Bool(b)) => FieldValue::Bool(*b),
-            Some(serde_json::Value::Number(n)) => {
-                if let Some(i) = n.as_i64() {
-                    FieldValue::I64(i)
-                } else {
-                    FieldValue::F64(n.as_f64().unwrap_or(0.0))
-                }
+        extract_json_field(&obj, field)
+    }
+}
+
+/// Extracts fields from either `HazelcastJsonValue` (`type_id == -130`) or
+/// Compact / Portable records (`AutoExtractor`).
+pub struct AutoOrJsonExtractor;
+
+impl FieldExtractor for AutoOrJsonExtractor {
+    fn extract(&self, value: &[u8], schemas: &SchemaService, field: &str) -> FieldValue {
+        if value.len() >= DATA_OFFSET && serialization::type_id(value) == T_JSON {
+            if let Some(obj) = parse_json_object(value) {
+                return extract_json_field(&obj, field);
             }
-            Some(other) => FieldValue::Str(other.to_string()),
         }
+        AutoExtractor.extract(value, schemas, field)
     }
 }
 
@@ -41,9 +60,13 @@ pub fn parse_json_object(value: &[u8]) -> Option<serde_json::Map<String, serde_j
     if value.len() < DATA_OFFSET + 4 {
         return None;
     }
-    let len = i32::from_be_bytes(value[DATA_OFFSET..DATA_OFFSET + 4].try_into().ok()?) as usize;
+    let len = i32::from_be_bytes(value[DATA_OFFSET..DATA_OFFSET + 4].try_into().ok()?);
+    if len < 0 {
+        return None;
+    }
     let start = DATA_OFFSET + 4;
-    let json = value.get(start..start + len)?;
+    let end = start.checked_add(len as usize)?;
+    let json = value.get(start..end)?;
     serde_json::from_slice::<serde_json::Value>(json)
         .ok()?
         .as_object()
@@ -136,8 +159,14 @@ pub fn decode_key_data(key: &[u8]) -> FieldValue {
             if p.len() < 4 {
                 return FieldValue::Null;
             }
-            let len = i32::from_be_bytes(p[0..4].try_into().unwrap()) as usize;
-            match p.get(4..4 + len) {
+            let len = i32::from_be_bytes(p[0..4].try_into().unwrap());
+            if len < 0 {
+                return FieldValue::Null;
+            }
+            let Some(end) = 4usize.checked_add(len as usize) else {
+                return FieldValue::Null;
+            };
+            match p.get(4..end) {
                 Some(s) => FieldValue::Str(String::from_utf8_lossy(s).into_owned()),
                 None => FieldValue::Null,
             }
@@ -196,5 +225,88 @@ mod tests {
         // serde preserves insertion order for Map by default feature? Use contains checks.
         assert!(j.contains("\"a\":\"x\""));
         assert!(j.contains("\"b\":2"));
+    }
+
+    #[test]
+    fn negative_lengths_do_not_panic() {
+        let mut blob = vec![0u8; DATA_OFFSET];
+        blob.extend_from_slice(&(-1i32).to_be_bytes());
+        assert!(parse_json_object(&blob).is_none());
+
+        let mut min_blob = vec![0u8; DATA_OFFSET];
+        min_blob.extend_from_slice(&i32::MIN.to_be_bytes());
+        assert!(parse_json_object(&min_blob).is_none());
+
+        let mut bad_key = vec![0u8; 4];
+        bad_key.extend_from_slice(&T_STRING.to_be_bytes());
+        bad_key.extend_from_slice(&(-5i32).to_be_bytes());
+        assert_eq!(decode_key_data(&bad_key), FieldValue::Null);
+    }
+
+    #[test]
+    fn auto_or_json_extractor_filters_hazelcast_json_and_compact() {
+        use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+
+        let schemas = SchemaService::new();
+        schemas.put(Schema::new(
+            "person".into(),
+            vec![
+                FieldDescriptor::new("name".into(), STRING),
+                FieldDescriptor::new("age".into(), INT32),
+            ],
+        ));
+
+        let entries = vec![
+            (
+                string_data("k1"),
+                json_value_data(r#"{"name":"alice","age":35,"tier":"gold"}"#),
+            ),
+            (
+                string_data("k2"),
+                json_value_data(r#"{"name":"bob","age":20,"tier":"silver"}"#),
+            ),
+            (
+                string_data("k3"),
+                json_value_data(r#"{"name":"carol","age":45,"tier":"bronze"}"#),
+            ),
+        ];
+
+        let sel = crate::sql::parse_select(
+            "SELECT name, age FROM people WHERE tier = 'gold' OR age > 40 ORDER BY age",
+        )
+        .unwrap();
+        let (cols, rows) =
+            crate::sql::execute_with(&sel, &entries, &schemas, &AutoOrJsonExtractor, &[], None);
+        assert_eq!(cols, vec!["name", "age"]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("alice".into()), Some("35".into())],
+                vec![Some("carol".into()), Some("45".into())],
+            ]
+        );
+
+        // Also verify Compact payload fallback via AutoExtractor
+        let compact_payload: Vec<u8> = (0.."eac7fcf34f8f1c720000000d0000002300000005616c69636504"
+            .len())
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(
+                    &"eac7fcf34f8f1c720000000d0000002300000005616c69636504"[i..i + 2],
+                    16,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut compact_val = vec![0u8; DATA_OFFSET];
+        compact_val.extend_from_slice(&compact_payload);
+        assert_eq!(
+            AutoOrJsonExtractor.extract(&compact_val, &schemas, "name"),
+            FieldValue::Str("alice".into())
+        );
+        assert_eq!(
+            AutoOrJsonExtractor.extract(&compact_val, &schemas, "age"),
+            FieldValue::I32(35)
+        );
     }
 }

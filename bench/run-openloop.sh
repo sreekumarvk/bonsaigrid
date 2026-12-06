@@ -25,6 +25,7 @@ DOCKER="${DOCKER:-docker}"; IMG_GO="${IMG_GO:-golang:1.24}"; IMG_LOADGEN="${IMG_
 IMG_REDIS="${IMG_REDIS:-redis:7.4-alpine}"; IMG_MEMCACHED="${IMG_MEMCACHED:-memcached:1.6-alpine}"
 _OSID=ubuntu; _OSVER=24.04; [ -r /etc/os-release ] && . /etc/os-release && _OSID="${ID:-ubuntu}" && _OSVER="${VERSION_ID:-24.04}"
 IMG_BONSAI_BASE="${IMG_BONSAI_BASE:-${_OSID}:${_OSVER}}"; MC_MEM_MB="${MC_MEM_MB:-4096}"
+REDIS_IO_THREADS="${REDIS_IO_THREADS:-1}"; REDIS_IO_THREADS_DO_READS="${REDIS_IO_THREADS_DO_READS:-yes}"
 
 BACKENDS_DEFAULT="memcached bonsaigrid-mc redis bonsaigrid-redis"
 POS=(); for a in "$@"; do case "$a" in -h|--help) sed -n '2,15p' "$0"; exit 0;; *) POS+=("$a");; esac; done
@@ -44,8 +45,14 @@ wait_port(){ timeout "${3:-30}" bash -c "until (exec 3<>/dev/tcp/$1/$2) 2>/dev/n
 start_server(){ case "$1" in
   memcached) $DOCKER run -d --name bench_memcached --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
       "$IMG_MEMCACHED" memcached -m "$MC_MEM_MB" -p 11211 -t "$SERVER_NCPU" >/dev/null; wait_port 127.0.0.1 11211 ;;
-  redis) $DOCKER run -d --name bench_redis --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
-      "$IMG_REDIS" redis-server --port 6379 --save '' --appendonly no >/dev/null; wait_port 127.0.0.1 6379 ;;
+  redis)
+      local redis_args=(--port 6379 --save '' --appendonly no)
+      if [ "$REDIS_IO_THREADS" -gt 1 ] 2>/dev/null; then
+        redis_args+=(--io-threads "$REDIS_IO_THREADS")
+        [ "$REDIS_IO_THREADS_DO_READS" = "yes" ] && redis_args+=(--io-threads-do-reads yes)
+      fi
+      $DOCKER run -d --name bench_redis --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
+        "$IMG_REDIS" redis-server "${redis_args[@]}" >/dev/null; wait_port 127.0.0.1 6379 ;;
   bonsaigrid|bonsaigrid-mc|bonsaigrid-redis) $DOCKER run -d --name bench_bonsaigrid --network host --cpuset-cpus="$SERVER_CPUS" \
       --memory="$SERVER_MEM" --security-opt seccomp=unconfined -v "$ROOT":/w -w /w -e BONSAI_CORES="$SERVER_NCPU" \
       "$IMG_BONSAI_BASE" ./target/release/server >/dev/null; wait_port 127.0.0.1 5701 30 || { $DOCKER logs bench_bonsaigrid 2>&1|tail -5; die "bonsaigrid :5701"; } ;;
@@ -64,7 +71,7 @@ $DOCKER run --rm -v "$ROOT":/src -w /src/bench/loadgen --user "$(id -u):$(id -g)
   "$IMG_GO" go build -buildvcs=false -o loadgen . || die "loadgen build failed"
 
 log "open-loop: rates=$RATES conns=$CONNS ratio=$RATIO data=${DATA_SIZE}B keyspace=$KEY_MAX zipfS=$ZIPF_S"
-info "server cpuset=$SERVER_CPUS mem=$SERVER_MEM · client cpuset=$CLIENT_CPUS"
+info "server cpuset=$SERVER_CPUS mem=$SERVER_MEM · client cpuset=$CLIENT_CPUS · redis_io_threads=$REDIS_IO_THREADS"
 
 run_loadgen(){ local t="$1"; rm -f "$LOADDIR/results-open-$t.json"
   $DOCKER run --rm --network host --cpuset-cpus="$CLIENT_CPUS" --user "$(id -u):$(id -g)" \

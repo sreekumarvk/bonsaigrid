@@ -3,10 +3,16 @@
 //! Columns are returned as text (VARCHAR) — enough to make the SQL API work; full
 //! typing/optimization/joins are out of scope.
 
-use crate::{eval, Op, Predicate};
+use crate::{CompiledPredicate, Op, Predicate};
 use serialization::compact::{AutoExtractor, FieldExtractor, FieldValue};
 use serialization::schema::SchemaService;
 use std::collections::HashMap;
+
+const MAX_HOP_WINDOWS: usize = 1024;
+const MAX_EXPR_DEPTH: usize = 64;
+
+type GroupEntriesMap<'a> = HashMap<Vec<Option<String>>, Vec<&'a (Vec<u8>, Vec<u8>)>>;
+type SessionBucketMap<'a> = HashMap<Vec<Option<String>>, Vec<(i64, &'a (Vec<u8>, Vec<u8>))>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColType {
@@ -84,12 +90,14 @@ pub struct Join {
 
 /// A windowing table function in the FROM clause. Simplified form of Hazelcast's
 /// `TABLE(TUMBLE(TABLE m, DESCRIPTOR(ts), INTERVAL ...))`:
-///   `TUMBLE(<map>, <ts_col>, <size>)` / `HOP(<map>, <ts_col>, <size>, <slide>)`.
+///   `TUMBLE(<map>, <ts_col>, <size>)` / `HOP(<map>, <ts_col>, <size>, <slide>)`
+///   / `SESSION(<map>, <ts_col>, <gap>)`.
 /// `window_start` / `window_end` become selectable/group-by columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowFunc {
     Tumble { size: i64 },
     Hop { size: i64, slide: i64 },
+    Session { gap: i64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,21 +108,47 @@ pub struct WindowSpec {
 
 impl WindowSpec {
     /// The `(start, end)` windows an event at `ts` belongs to.
+    /// For `Session`, returns the single-event proto-session `(ts, ts + gap)`;
+    /// adjacent/overlapping sessions are merged per group key during execution.
     pub fn windows(&self, ts: i64) -> Vec<(i64, i64)> {
         match self.func {
             WindowFunc::Tumble { size } => {
-                let s = ts.div_euclid(size) * size;
-                vec![(s, s + size)]
+                if size <= 0 {
+                    return Vec::new();
+                }
+                let s128 = (ts as i128).div_euclid(size as i128) * (size as i128);
+                match (i64::try_from(s128), i64::try_from(s128 + size as i128)) {
+                    (Ok(start), Ok(end)) => vec![(start, end)],
+                    _ => Vec::new(),
+                }
             }
             WindowFunc::Hop { size, slide } => {
+                if size <= 0 || slide <= 0 {
+                    return Vec::new();
+                }
+                let ts128 = ts as i128;
+                let size128 = size as i128;
+                let slide128 = slide as i128;
                 let mut out = Vec::new();
-                let mut s = ts.div_euclid(slide) * slide;
-                while s > ts - size {
-                    out.push((s, s + size));
-                    s -= slide;
+                let mut s = ts128.div_euclid(slide128) * slide128;
+                let limit = ts128 - size128;
+                while s > limit && out.len() < MAX_HOP_WINDOWS {
+                    if let (Ok(start), Ok(end)) = (i64::try_from(s), i64::try_from(s + size128)) {
+                        out.push((start, end));
+                    }
+                    s -= slide128;
                 }
                 out.reverse();
                 out
+            }
+            WindowFunc::Session { gap } => {
+                if gap <= 0 {
+                    return Vec::new();
+                }
+                match ts.checked_add(gap) {
+                    Some(end) => vec![(ts, end)],
+                    None => vec![(ts, i64::MAX)],
+                }
             }
         }
     }
@@ -122,6 +156,7 @@ impl WindowSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
+    pub continuous: bool,
     pub is_distinct: bool,
     pub cols: Vec<ColExpr>,
     pub star: bool,
@@ -134,24 +169,38 @@ pub struct Select {
     pub limit: Option<usize>,
 }
 
+/// Parse any supported statement, returning a descriptive error on invalid SQL.
+pub fn parse_result(sql: &str) -> Result<Statement, String> {
+    let mut t = Tokenizer::new(sql);
+    let stmt = if t.keyword("select").is_some() {
+        Statement::Select(parse_select_body(&mut t)?)
+    } else if t.keyword("insert").is_some() {
+        Statement::Insert(parse_insert(&mut t)?)
+    } else if t.keyword("create").is_some() {
+        if t.keyword("mapping").is_some() {
+            Statement::CreateMapping(parse_create_mapping(&mut t)?)
+        } else if t.keyword("job").is_some() {
+            Statement::CreateJob(parse_create_job(&mut t)?)
+        } else {
+            return Err("expected MAPPING or JOB after CREATE".into());
+        }
+    } else {
+        return Err("unsupported SQL statement".into());
+    };
+    let _ = t.symbol(";");
+    t.skip_ws();
+    if t.i != t.s.len() {
+        return Err(format!(
+            "unexpected trailing SQL near `{}`",
+            String::from_utf8_lossy(&t.s[t.i..])
+        ));
+    }
+    Ok(stmt)
+}
+
 /// Parse any supported statement.
 pub fn parse(sql: &str) -> Option<Statement> {
-    let mut t = Tokenizer::new(sql);
-    if t.keyword("select").is_some() {
-        return Some(Statement::Select(parse_select_body(&mut t)?));
-    }
-    if t.keyword("insert").is_some() {
-        return Some(Statement::Insert(parse_insert(&mut t)?));
-    }
-    if t.keyword("create").is_some() {
-        if t.keyword("mapping").is_some() {
-            return Some(Statement::CreateMapping(parse_create_mapping(&mut t)?));
-        }
-        if t.keyword("job").is_some() {
-            return Some(Statement::CreateJob(parse_create_job(&mut t)?));
-        }
-    }
-    None
+    parse_result(sql).ok()
 }
 
 /// Convenience for callers/tests that only want a SELECT.
@@ -162,44 +211,45 @@ pub fn parse_select(sql: &str) -> Option<Select> {
     }
 }
 
-fn parse_col_expr(t: &mut Tokenizer) -> Option<ColExpr> {
+fn parse_col_expr(t: &mut Tokenizer) -> Result<ColExpr, String> {
     t.skip_ws();
     if t.keyword("count").is_some() {
-        t.symbol("(");
+        t.expect_symbol("(")?;
         let arg = if t.symbol("*") {
             "*".to_string()
         } else {
             t.col_ref()?
         };
-        t.symbol(")");
-        Some(ColExpr::Count(arg))
+        t.expect_symbol(")")?;
+        Ok(ColExpr::Count(arg))
     } else if t.keyword("sum").is_some() {
-        t.symbol("(");
+        t.expect_symbol("(")?;
         let arg = t.col_ref()?;
-        t.symbol(")");
-        Some(ColExpr::Sum(arg))
+        t.expect_symbol(")")?;
+        Ok(ColExpr::Sum(arg))
     } else if t.keyword("avg").is_some() {
-        t.symbol("(");
+        t.expect_symbol("(")?;
         let arg = t.col_ref()?;
-        t.symbol(")");
-        Some(ColExpr::Avg(arg))
+        t.expect_symbol(")")?;
+        Ok(ColExpr::Avg(arg))
     } else if t.keyword("min").is_some() {
-        t.symbol("(");
+        t.expect_symbol("(")?;
         let arg = t.col_ref()?;
-        t.symbol(")");
-        Some(ColExpr::Min(arg))
+        t.expect_symbol(")")?;
+        Ok(ColExpr::Min(arg))
     } else if t.keyword("max").is_some() {
-        t.symbol("(");
+        t.expect_symbol("(")?;
         let arg = t.col_ref()?;
-        t.symbol(")");
-        Some(ColExpr::Max(arg))
+        t.expect_symbol(")")?;
+        Ok(ColExpr::Max(arg))
     } else {
         let name = t.col_ref()?;
-        Some(ColExpr::Col(name))
+        Ok(ColExpr::Col(name))
     }
 }
 
-fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
+fn parse_select_body(t: &mut Tokenizer) -> Result<Select, String> {
+    let mut continuous = t.keyword("stream").is_some();
     let is_distinct = t.keyword("distinct").is_some();
     let mut cols = Vec::new();
     let mut star = false;
@@ -211,13 +261,16 @@ fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
             cols.push(parse_col_expr(t)?);
         }
     }
-    t.keyword("from")?;
-    let (map, window) = parse_from_source(t)?;
+    t.expect_keyword("from")?;
+    let (map, window, from_stream) = parse_from_source(t)?;
+    continuous |= from_stream;
     let join = if t.keyword("join").is_some() {
         let right = t.ident()?;
-        t.keyword("on")?;
+        t.expect_keyword("on")?;
         let a = t.col_ref()?;
-        t.op()?; // '=' (only equi-join supported)
+        if t.op() != Some(Op::Eq) {
+            return Err("expected '=' in JOIN ON clause".into());
+        }
         let b = t.col_ref()?;
         // Normalize: left col belongs to `map`, right col to `right`.
         let (left_col, right_col) = split_join_cols(&map, &right, &a, &b);
@@ -230,14 +283,14 @@ fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
         None
     };
     let filter = if t.keyword("where").is_some() {
-        Some(parse_conds(t)?)
+        Some(parse_or(t, 0)?)
     } else {
         None
     };
 
     let mut group_by = None;
     if t.keyword("group").is_some() {
-        t.keyword("by")?;
+        t.expect_keyword("by")?;
         let mut gcols = vec![t.ident()?];
         while t.symbol(",") {
             gcols.push(t.ident()?);
@@ -247,8 +300,8 @@ fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
 
     let mut order_by = None;
     if t.keyword("order").is_some() {
-        t.keyword("by")?;
-        let col = t.ident()?;
+        t.expect_keyword("by")?;
+        let col = t.col_ref()?;
         let is_desc = if t.keyword("desc").is_some() {
             true
         } else {
@@ -265,11 +318,20 @@ fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
         while t.i < t.s.len() && t.s[t.i].is_ascii_digit() {
             t.i += 1;
         }
-        let num_str = std::str::from_utf8(&t.s[start..t.i]).ok()?;
-        limit = Some(num_str.parse::<usize>().ok()?);
+        if t.i == start {
+            return Err("expected integer after LIMIT".into());
+        }
+        let num_str = std::str::from_utf8(&t.s[start..t.i])
+            .map_err(|_| "invalid UTF-8 in LIMIT".to_string())?;
+        limit = Some(
+            num_str
+                .parse::<usize>()
+                .map_err(|_| "invalid LIMIT value".to_string())?,
+        );
     }
 
-    Some(Select {
+    Ok(Select {
+        continuous,
         is_distinct,
         cols,
         star,
@@ -283,29 +345,54 @@ fn parse_select_body(t: &mut Tokenizer) -> Option<Select> {
     })
 }
 
-/// Parse the FROM source: either a plain map ident, or a windowing table function
-/// `TUMBLE(map, ts_col, size)` / `HOP(map, ts_col, size, slide)`.
-fn parse_from_source(t: &mut Tokenizer) -> Option<(String, Option<WindowSpec>)> {
-    for (kw, hop) in [("tumble", false), ("hop", true)] {
+/// Parse the FROM source: either a plain map ident, `STREAM(map)`, or a
+/// windowing table function `TUMBLE(map, ts_col, size)` /
+/// `HOP(map, ts_col, size, slide)` / `SESSION(map, ts_col, gap)`.
+fn parse_from_source(t: &mut Tokenizer) -> Result<(String, Option<WindowSpec>, bool), String> {
+    if t.keyword("stream").is_some() {
+        t.expect_symbol("(")?;
+        let map = t.ident()?;
+        t.expect_symbol(")")?;
+        return Ok((map, None, true));
+    }
+    for kw in ["tumble", "hop", "session"] {
         if t.keyword(kw).is_some() {
-            t.symbol("(").then_some(())?;
+            t.expect_symbol("(")?;
             let map = t.ident()?;
-            t.symbol(",").then_some(())?;
+            t.expect_symbol(",")?;
             let ts_col = t.ident()?;
-            t.symbol(",").then_some(())?;
-            let size = t.number()?;
-            let func = if hop {
-                t.symbol(",").then_some(())?;
-                let slide = t.number()?;
-                WindowFunc::Hop { size, slide }
-            } else {
-                WindowFunc::Tumble { size }
+            t.expect_symbol(",")?;
+            let arg1 = t.number()?;
+            let func = match kw {
+                "hop" => {
+                    t.expect_symbol(",")?;
+                    let slide = t.number()?;
+                    if arg1 <= 0 || slide <= 0 {
+                        return Err("HOP size and slide must be positive".into());
+                    }
+                    if (arg1 / slide) > MAX_HOP_WINDOWS as i64 {
+                        return Err("HOP window count exceeds maximum".into());
+                    }
+                    WindowFunc::Hop { size: arg1, slide }
+                }
+                "session" => {
+                    if arg1 <= 0 {
+                        return Err("SESSION gap must be positive".into());
+                    }
+                    WindowFunc::Session { gap: arg1 }
+                }
+                _ => {
+                    if arg1 <= 0 {
+                        return Err("TUMBLE size must be positive".into());
+                    }
+                    WindowFunc::Tumble { size: arg1 }
+                }
             };
-            t.symbol(")").then_some(())?;
-            return Some((map, Some(WindowSpec { func, ts_col })));
+            t.expect_symbol(")")?;
+            return Ok((map, Some(WindowSpec { func, ts_col }), false));
         }
     }
-    Some((t.ident()?, None))
+    Ok((t.ident()?, None, false))
 }
 
 /// Given `a` and `b` from `ON a = b`, return (col-on-left, col-on-right) using the
@@ -320,7 +407,7 @@ fn split_join_cols(left: &str, right: &str, a: &str, b: &str) -> (String, String
     }
 }
 
-fn parse_create_mapping(t: &mut Tokenizer) -> Option<Mapping> {
+fn parse_create_mapping(t: &mut Tokenizer) -> Result<Mapping, String> {
     let name = t.ident()?;
     let mut columns = Vec::new();
     if t.symbol("(") {
@@ -331,28 +418,32 @@ fn parse_create_mapping(t: &mut Tokenizer) -> Option<Mapping> {
             if t.symbol(")") {
                 break;
             }
-            t.symbol(",");
+            t.expect_symbol(",")?;
         }
     }
-    t.keyword("type")?;
+    t.expect_keyword("type")?;
     let kind = match t.ident()?.to_ascii_lowercase().as_str() {
         "kafka" => MappingKind::Kafka,
-        _ => MappingKind::Imap,
+        "imap" => MappingKind::Imap,
+        other => return Err(format!("unsupported mapping type `{other}`")),
     };
     let mut options = HashMap::new();
-    if t.keyword("options").is_some() && t.symbol("(") {
+    if t.keyword("options").is_some() {
+        t.expect_symbol("(")?;
         loop {
             let k = t.string_lit()?;
-            t.op(); // '='
+            if t.op() != Some(Op::Eq) {
+                return Err("expected '=' in OPTIONS".into());
+            }
             let v = t.string_lit()?;
             options.insert(k, v);
             if t.symbol(")") {
                 break;
             }
-            t.symbol(",");
+            t.expect_symbol(",")?;
         }
     }
-    Some(Mapping {
+    Ok(Mapping {
         name,
         kind,
         columns,
@@ -360,9 +451,9 @@ fn parse_create_mapping(t: &mut Tokenizer) -> Option<Mapping> {
     })
 }
 
-fn parse_coltype(t: &mut Tokenizer) -> Option<ColType> {
+fn parse_coltype(t: &mut Tokenizer) -> Result<ColType, String> {
     let id = t.ident()?.to_ascii_lowercase();
-    Some(match id.as_str() {
+    Ok(match id.as_str() {
         "int" | "integer" => ColType::Int,
         "bigint" => ColType::Bigint,
         "double" => ColType::Double,
@@ -371,8 +462,8 @@ fn parse_coltype(t: &mut Tokenizer) -> Option<ColType> {
     })
 }
 
-fn parse_insert(t: &mut Tokenizer) -> Option<Insert> {
-    t.keyword("into")?;
+fn parse_insert(t: &mut Tokenizer) -> Result<Insert, String> {
+    t.expect_keyword("into")?;
     let mapping = t.ident()?;
     // optional column list — ignored (positional)
     if t.symbol("(") {
@@ -381,56 +472,91 @@ fn parse_insert(t: &mut Tokenizer) -> Option<Insert> {
             if t.symbol(")") {
                 break;
             }
-            t.symbol(",");
+            t.expect_symbol(",")?;
         }
     }
-    t.keyword("values")?;
+    t.expect_keyword("values")?;
     let mut rows = Vec::new();
     loop {
-        if !t.symbol("(") {
-            break;
-        }
+        t.expect_symbol("(")?;
         let mut row = vec![t.literal()?];
         while t.symbol(",") {
             row.push(t.literal()?);
         }
-        t.symbol(")");
+        t.expect_symbol(")")?;
         rows.push(row);
         if !t.symbol(",") {
             break;
         }
     }
-    Some(Insert { mapping, rows })
+    Ok(Insert { mapping, rows })
 }
 
-fn parse_create_job(t: &mut Tokenizer) -> Option<Job> {
+fn parse_create_job(t: &mut Tokenizer) -> Result<Job, String> {
     let name = t.ident()?;
-    t.keyword("as")?;
-    t.keyword("sink")?;
-    t.keyword("into")?;
+    t.expect_keyword("as")?;
+    t.expect_keyword("sink")?;
+    t.expect_keyword("into")?;
     let sink = t.ident()?;
-    t.keyword("select")?;
+    t.expect_keyword("select")?;
     let select = parse_select_body(t)?;
-    Some(Job { name, sink, select })
+    Ok(Job { name, sink, select })
 }
 
-fn parse_conds(t: &mut Tokenizer) -> Option<Predicate> {
-    let mut conds = vec![parse_cond(t)?];
+fn parse_or(t: &mut Tokenizer, depth: usize) -> Result<Predicate, String> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("predicate nesting exceeds maximum depth".into());
+    }
+    let mut branches = vec![parse_and(t, depth)?];
+    while t.keyword("or").is_some() {
+        branches.push(parse_and(t, depth)?);
+    }
+    if branches.len() == 1 {
+        Ok(branches.pop().unwrap())
+    } else {
+        Ok(Predicate::Or(branches))
+    }
+}
+
+fn parse_and(t: &mut Tokenizer, depth: usize) -> Result<Predicate, String> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("predicate nesting exceeds maximum depth".into());
+    }
+    let mut conds = vec![parse_not(t, depth)?];
     while t.keyword("and").is_some() {
-        conds.push(parse_cond(t)?);
+        conds.push(parse_not(t, depth)?);
     }
     if conds.len() == 1 {
-        conds.pop()
+        Ok(conds.pop().unwrap())
     } else {
-        Some(Predicate::And(conds))
+        Ok(Predicate::And(conds))
     }
 }
 
-fn parse_cond(t: &mut Tokenizer) -> Option<Predicate> {
-    let field = t.ident()?;
-    let op = t.op()?;
+fn parse_not(t: &mut Tokenizer, depth: usize) -> Result<Predicate, String> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("predicate nesting exceeds maximum depth".into());
+    }
+    if t.keyword("not").is_some() {
+        let inner = parse_not(t, depth + 1)?;
+        Ok(Predicate::Not(Box::new(inner)))
+    } else {
+        parse_atom(t, depth)
+    }
+}
+
+fn parse_atom(t: &mut Tokenizer, depth: usize) -> Result<Predicate, String> {
+    if t.symbol("(") {
+        let inner = parse_or(t, depth + 1)?;
+        t.expect_symbol(")")?;
+        return Ok(inner);
+    }
+    let field = bare_col(&t.col_ref()?);
+    let op = t
+        .op()
+        .ok_or_else(|| "expected comparison operator".to_string())?;
     let value = t.literal()?;
-    Some(Predicate::Compare { field, op, value })
+    Ok(Predicate::Compare { field, op, value })
 }
 
 /// Execute `select` over `(key, value)` IMap entries with the given field
@@ -447,10 +573,11 @@ pub fn execute_with(
 ) -> (Vec<String>, Vec<Vec<Option<String>>>) {
     let matchall = Predicate::And(vec![]); // empty AND matches everything
     let filter = select.filter.as_ref().unwrap_or(&matchall);
+    let compiled_filter = CompiledPredicate::compile(filter);
 
     let matched: Vec<&(Vec<u8>, Vec<u8>)> = entries
         .iter()
-        .filter(|(_, v)| eval(filter, v, schemas, ex))
+        .filter(|(_, v)| compiled_filter.matches(v, schemas, ex))
         .collect();
 
     let mut columns = Vec::new();
@@ -488,36 +615,101 @@ pub fn execute_with(
             group_cols.insert(0, "window_end".to_string());
             group_cols.insert(0, "window_start".to_string());
         }
-        let mut groups: HashMap<Vec<Option<String>>, Vec<&(Vec<u8>, Vec<u8>)>> = HashMap::new();
+        let mut groups: GroupEntriesMap<'_> = HashMap::new();
 
-        for entry in &matched {
-            // The (window_start, window_end) buckets this entry lands in (one
-            // sentinel bucket when there is no window).
-            let buckets: Vec<(Option<String>, Option<String>)> = match &select.window {
-                Some(w) => {
-                    let ts = fv_i64(ex.extract(&entry.1, schemas, &w.ts_col));
-                    w.windows(ts)
-                        .into_iter()
-                        .map(|(s, e)| (Some(s.to_string()), Some(e.to_string())))
-                        .collect()
-                }
-                None => vec![(None, None)],
-            };
-            for (ws, we) in buckets {
-                let mut group_key = Vec::new();
-                for col in &group_cols {
-                    let val = match col.as_str() {
-                        "window_start" if select.window.is_some() => ws.clone(),
-                        "window_end" if select.window.is_some() => we.clone(),
-                        _ if Some(col.as_str()) == key_col => {
+        if let Some(WindowSpec {
+            func: WindowFunc::Session { gap },
+            ts_col,
+        }) = &select.window
+        {
+            // Session windows: bucket by non-window group columns, sort each
+            // bucket by event timestamp, and merge consecutive events within `gap`.
+            let user_cols = &group_cols[2..];
+            let mut per_key: SessionBucketMap<'_> = HashMap::new();
+            for entry in &matched {
+                let ts = fv_i64(ex.extract(&entry.1, schemas, ts_col));
+                let uk: Vec<Option<String>> = user_cols
+                    .iter()
+                    .map(|col| {
+                        if Some(col.as_str()) == key_col {
                             fmt(crate::json::decode_key_data(&entry.0))
+                        } else {
+                            fmt(ex.extract(&entry.1, schemas, col))
                         }
-                        _ => fmt(ex.extract(&entry.1, schemas, col)),
-                    };
-                    group_key.push(val);
-                }
-                groups.entry(group_key).or_default().push(entry);
+                    })
+                    .collect();
+                per_key.entry(uk).or_default().push((ts, entry));
             }
+            for (uk, mut items) in per_key {
+                items.sort_by_key(|(ts, _)| *ts);
+                let mut cur_start: Option<i64> = None;
+                let mut cur_end: i64 = 0;
+                let mut cur_entries: Vec<&(Vec<u8>, Vec<u8>)> = Vec::new();
+                for (ts, entry) in items {
+                    match cur_start {
+                        Some(_) if ts <= cur_end => {
+                            cur_end = cur_end.max(ts.saturating_add(*gap));
+                            cur_entries.push(entry);
+                        }
+                        Some(s) => {
+                            let mut gk = vec![Some(s.to_string()), Some(cur_end.to_string())];
+                            gk.extend(uk.iter().cloned());
+                            groups.insert(gk, std::mem::take(&mut cur_entries));
+                            cur_start = Some(ts);
+                            cur_end = ts.saturating_add(*gap);
+                            cur_entries.push(entry);
+                        }
+                        None => {
+                            cur_start = Some(ts);
+                            cur_end = ts.saturating_add(*gap);
+                            cur_entries.push(entry);
+                        }
+                    }
+                }
+                if let Some(s) = cur_start {
+                    let mut gk = vec![Some(s.to_string()), Some(cur_end.to_string())];
+                    gk.extend(uk);
+                    groups.insert(gk, cur_entries);
+                }
+            }
+        } else {
+            for entry in &matched {
+                // The (window_start, window_end) buckets this entry lands in (one
+                // sentinel bucket when there is no window).
+                let buckets: Vec<(Option<String>, Option<String>)> = match &select.window {
+                    Some(w) => {
+                        let ts = fv_i64(ex.extract(&entry.1, schemas, &w.ts_col));
+                        w.windows(ts)
+                            .into_iter()
+                            .map(|(s, e)| (Some(s.to_string()), Some(e.to_string())))
+                            .collect()
+                    }
+                    None => vec![(None, None)],
+                };
+                for (ws, we) in buckets {
+                    let mut group_key = Vec::new();
+                    for col in &group_cols {
+                        let val = match col.as_str() {
+                            "window_start" if select.window.is_some() => ws.clone(),
+                            "window_end" if select.window.is_some() => we.clone(),
+                            _ if Some(col.as_str()) == key_col => {
+                                fmt(crate::json::decode_key_data(&entry.0))
+                            }
+                            _ => fmt(ex.extract(&entry.1, schemas, col)),
+                        };
+                        group_key.push(val);
+                    }
+                    groups.entry(group_key).or_default().push(entry);
+                }
+            }
+        }
+
+        if has_aggregates
+            && select.group_by.is_none()
+            && select.window.is_none()
+            && groups.is_empty()
+        {
+            groups.insert(Vec::new(), Vec::new());
         }
 
         for (group_key, group_entries) in groups {
@@ -543,8 +735,24 @@ pub fn execute_with(
                             row.push(None);
                         }
                     }
-                    ColExpr::Count(_) => {
-                        row.push(Some(group_entries.len().to_string()));
+                    ColExpr::Count(n) => {
+                        let b = bare_col(n);
+                        let count = if b == "*" {
+                            group_entries.len()
+                        } else {
+                            group_entries
+                                .iter()
+                                .filter(|entry| {
+                                    let val = if Some(b.as_str()) == key_col {
+                                        crate::json::decode_key_data(&entry.0)
+                                    } else {
+                                        ex.extract(&entry.1, schemas, &b)
+                                    };
+                                    val != FieldValue::Null
+                                })
+                                .count()
+                        };
+                        row.push(Some(count.to_string()));
                     }
                     ColExpr::Sum(n) => {
                         let b = bare_col(n);
@@ -687,17 +895,10 @@ pub fn execute_with(
     }
 
     if let Some((order_col, is_desc)) = &select.order_by {
-        if let Some(col_idx) = columns.iter().position(|c| c == order_col) {
+        let target = bare_col(order_col);
+        if let Some(col_idx) = columns.iter().position(|c| c == &target) {
             rows.sort_by(|a, b| {
-                let val_a = &a[col_idx];
-                let val_b = &b[col_idx];
-                let ord = match (
-                    val_a.as_ref().and_then(|s| s.parse::<f64>().ok()),
-                    val_b.as_ref().and_then(|s| s.parse::<f64>().ok()),
-                ) {
-                    (Some(na), Some(nb)) => na.total_cmp(&nb),
-                    _ => val_a.cmp(val_b),
-                };
+                let ord = cmp_num_or_str(&a[col_idx], &b[col_idx]);
                 if *is_desc {
                     ord.reverse()
                 } else {
@@ -723,6 +924,26 @@ pub fn execute(
     execute_with(select, entries, schemas, &AutoExtractor, &[], None)
 }
 
+/// Total-order comparison for result cells: NULL sorts first, finite numbers
+/// sort numerically, and non-numeric strings (or NaN/Inf) sort lexicographically.
+pub fn cmp_num_or_str(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+    fn key(v: &Option<String>) -> (f64, &str) {
+        match v {
+            Some(s) => {
+                let n = match s.parse::<f64>() {
+                    Ok(f) if f.is_finite() => f,
+                    _ => f64::INFINITY,
+                };
+                (n, s.as_str())
+            }
+            None => (f64::NEG_INFINITY, ""),
+        }
+    }
+    let (na, sa) = key(a);
+    let (nb, sb) = key(b);
+    na.total_cmp(&nb).then_with(|| sa.cmp(sb))
+}
+
 /// Strip a `table.` qualifier from a column reference.
 pub fn bare_col(c: &str) -> String {
     c.rsplit('.').next().unwrap_or(c).to_string()
@@ -731,83 +952,7 @@ pub fn bare_col(c: &str) -> String {
 /// Evaluate a predicate against a flat `(name, value)` field list (used by the
 /// JOIN / streaming path, where rows are field maps rather than Compact blobs).
 pub fn eval_fields(pred: &Predicate, fields: &[(String, FieldValue)]) -> bool {
-    use std::cmp::Ordering;
-    let get = |name: &str| {
-        let b = bare_col(name);
-        fields.iter().find(|(k, _)| *k == b).map(|(_, v)| v)
-    };
-    match pred {
-        Predicate::Compare { field, op, value } => match get(field) {
-            Some(fv) => match fv.compare(value) {
-                Some(o) => match op {
-                    Op::Eq => o == Ordering::Equal,
-                    Op::NotEq => o != Ordering::Equal,
-                    Op::Lt => o == Ordering::Less,
-                    Op::Le => o != Ordering::Greater,
-                    Op::Gt => o == Ordering::Greater,
-                    Op::Ge => o != Ordering::Less,
-                },
-                None => false,
-            },
-            None => false,
-        },
-        Predicate::And(c) => c.iter().all(|p| eval_fields(p, fields)),
-        Predicate::Or(c) => c.iter().any(|p| eval_fields(p, fields)),
-        Predicate::Not(inner) => !eval_fields(inner, fields),
-        Predicate::Between { field, from, to } => match get(field) {
-            Some(fv) => match (fv.compare(from), fv.compare(to)) {
-                (Some(o_from), Some(o_to)) => o_from != Ordering::Less && o_to != Ordering::Greater,
-                _ => false,
-            },
-            None => false,
-        },
-        Predicate::In { field, values } => match get(field) {
-            Some(fv) => values.iter().any(|v| fv.equals(v)),
-            None => false,
-        },
-        Predicate::Like { field, expr } => match get(field) {
-            Some(FieldValue::Str(s)) => {
-                if let Ok(re) = crate::eval::like_to_regex(expr, false) {
-                    re.is_match(s)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        },
-        Predicate::ILike { field, expr } => match get(field) {
-            Some(FieldValue::Str(s)) => {
-                if let Ok(re) = crate::eval::like_to_regex(expr, true) {
-                    re.is_match(s)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        },
-        Predicate::Regex { field, regex } => match get(field) {
-            Some(FieldValue::Str(s)) => {
-                if let Ok(re) = crate::eval::compile_regex(regex) {
-                    re.is_match(s)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        },
-        Predicate::True => true,
-        Predicate::False => false,
-        Predicate::Sql(_) => false,
-        Predicate::Paging { inner, .. } => {
-            if let Some(inner_pred) = inner {
-                eval_fields(inner_pred, fields)
-            } else {
-                true
-            }
-        }
-        Predicate::Partition { target, .. } => eval_fields(target, fields),
-        Predicate::MatchNone => false,
-    }
+    CompiledPredicate::compile(pred).matches_fields(fields)
 }
 
 /// Apply `select`'s WHERE to a combined field row and project its output columns.
@@ -849,6 +994,11 @@ pub fn project_row(
 }
 
 fn schema_fields(value: &[u8], schemas: &SchemaService) -> Option<Vec<String>> {
+    if value.len() >= serialization::DATA_OFFSET && serialization::type_id(value) == -130 {
+        if let Some(names) = crate::json::json_field_names(value) {
+            return Some(names);
+        }
+    }
     if value.len() < serialization::DATA_OFFSET + 8 {
         return None;
     }
@@ -917,6 +1067,10 @@ impl<'a> Tokenizer<'a> {
             None
         }
     }
+    fn expect_keyword(&mut self, kw: &str) -> Result<(), String> {
+        self.keyword(kw)
+            .ok_or_else(|| format!("expected keyword `{}`", kw.to_ascii_uppercase()))
+    }
     fn symbol(&mut self, sym: &str) -> bool {
         self.skip_ws();
         let end = self.i + sym.len();
@@ -927,56 +1081,74 @@ impl<'a> Tokenizer<'a> {
             false
         }
     }
-    fn ident(&mut self) -> Option<String> {
+    fn expect_symbol(&mut self, sym: &str) -> Result<(), String> {
+        if self.symbol(sym) {
+            Ok(())
+        } else {
+            Err(format!("expected `{sym}`"))
+        }
+    }
+    fn ident(&mut self) -> Result<String, String> {
         self.skip_ws();
         let start = self.i;
         while self.i < self.s.len() && is_ident(self.s[self.i]) {
             self.i += 1;
         }
         if self.i > start {
-            Some(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+            Ok(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
         } else {
-            None
+            Err("expected identifier".into())
         }
     }
     /// A non-negative integer literal.
-    fn number(&mut self) -> Option<i64> {
+    fn number(&mut self) -> Result<i64, String> {
         self.skip_ws();
         let start = self.i;
         while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
             self.i += 1;
         }
+        if self.i == start {
+            return Err("expected integer literal".into());
+        }
         std::str::from_utf8(&self.s[start..self.i])
-            .ok()?
+            .map_err(|_| "invalid UTF-8 in integer literal".to_string())?
             .parse()
-            .ok()
+            .map_err(|_| "invalid integer literal".to_string())
     }
     /// An identifier possibly qualified with `table.col`.
-    fn col_ref(&mut self) -> Option<String> {
+    fn col_ref(&mut self) -> Result<String, String> {
         self.skip_ws();
         let start = self.i;
         while self.i < self.s.len() && (is_ident(self.s[self.i]) || self.s[self.i] == b'.') {
             self.i += 1;
         }
         if self.i > start {
-            Some(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+            Ok(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
         } else {
-            None
+            Err("expected column reference".into())
         }
     }
-    fn string_lit(&mut self) -> Option<String> {
+    fn string_lit(&mut self) -> Result<String, String> {
         self.skip_ws();
         if self.i < self.s.len() && self.s[self.i] == b'\'' {
             self.i += 1;
-            let start = self.i;
-            while self.i < self.s.len() && self.s[self.i] != b'\'' {
+            let mut out = Vec::new();
+            while self.i < self.s.len() {
+                if self.s[self.i] == b'\'' {
+                    if self.i + 1 < self.s.len() && self.s[self.i + 1] == b'\'' {
+                        out.push(b'\'');
+                        self.i += 2;
+                        continue;
+                    }
+                    self.i += 1; // closing quote
+                    return Ok(String::from_utf8_lossy(&out).into_owned());
+                }
+                out.push(self.s[self.i]);
                 self.i += 1;
             }
-            let s = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
-            self.i += 1; // closing quote
-            Some(s)
+            Err("unterminated string literal".into())
         } else {
-            None
+            Err("expected string literal".into())
         }
     }
     fn op(&mut self) -> Option<Op> {
@@ -984,6 +1156,8 @@ impl<'a> Tokenizer<'a> {
         for (sym, op) in [
             (">=", Op::Ge),
             ("<=", Op::Le),
+            ("!=", Op::NotEq),
+            ("<>", Op::NotEq),
             ("=", Op::Eq),
             (">", Op::Gt),
             ("<", Op::Lt),
@@ -994,25 +1168,49 @@ impl<'a> Tokenizer<'a> {
         }
         None
     }
-    fn literal(&mut self) -> Option<FieldValue> {
+    fn literal(&mut self) -> Result<FieldValue, String> {
         self.skip_ws();
         if self.i < self.s.len() && self.s[self.i] == b'\'' {
+            return Ok(FieldValue::Str(self.string_lit()?));
+        }
+        if self.keyword("true").is_some() {
+            return Ok(FieldValue::Bool(true));
+        }
+        if self.keyword("false").is_some() {
+            return Ok(FieldValue::Bool(false));
+        }
+        // number (int or float)
+        let start = self.i;
+        if self.i < self.s.len() && self.s[self.i] == b'-' {
             self.i += 1;
-            let start = self.i;
-            while self.i < self.s.len() && self.s[self.i] != b'\'' {
+        }
+        let digit_start = self.i;
+        while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        if self.i == digit_start {
+            return Err("expected literal".into());
+        }
+        if self.i + 1 < self.s.len()
+            && self.s[self.i] == b'.'
+            && self.s[self.i + 1].is_ascii_digit()
+        {
+            self.i += 1;
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
                 self.i += 1;
             }
-            let s = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
-            self.i += 1; // closing quote
-            return Some(FieldValue::Str(s));
+            let tok = std::str::from_utf8(&self.s[start..self.i])
+                .map_err(|_| "invalid UTF-8 in float literal".to_string())?;
+            let f = tok
+                .parse::<f64>()
+                .map_err(|_| "invalid float literal".to_string())?;
+            return Ok(FieldValue::F64(f));
         }
-        // number
-        let start = self.i;
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'-') {
-            self.i += 1;
-        }
-        let tok = std::str::from_utf8(&self.s[start..self.i]).ok()?;
-        tok.parse::<i64>().ok().map(FieldValue::I64)
+        let tok = std::str::from_utf8(&self.s[start..self.i])
+            .map_err(|_| "invalid UTF-8 in integer literal".to_string())?;
+        tok.parse::<i64>()
+            .map(FieldValue::I64)
+            .map_err(|_| "invalid integer literal".to_string())
     }
 }
 
@@ -1033,7 +1231,7 @@ mod tests {
             s.cols,
             vec![ColExpr::Col("name".into()), ColExpr::Col("age".into())]
         );
-        assert_eq!(s.star, false);
+        assert!(!s.star);
         match s.filter.unwrap() {
             Predicate::And(v) => assert_eq!(v.len(), 2),
             _ => panic!("expected AND"),
@@ -1043,7 +1241,7 @@ mod tests {
     #[test]
     fn parse_star_no_where() {
         let s = parse_select("select * from m").unwrap();
-        assert_eq!(s.star, true);
+        assert!(s.star);
         assert!(s.cols.is_empty());
         assert!(s.filter.is_none());
     }
@@ -1051,7 +1249,7 @@ mod tests {
     #[test]
     fn parse_aggregations_and_modifiers() {
         let s = parse_select("SELECT DISTINCT count(*), sum(age), avg(salary) FROM people GROUP BY dept ORDER BY age DESC LIMIT 10").unwrap();
-        assert_eq!(s.is_distinct, true);
+        assert!(s.is_distinct);
         assert_eq!(
             s.cols,
             vec![
@@ -1324,5 +1522,131 @@ mod tests {
                 vec![Some("10".into()), Some("4".into())],
             ]
         );
+    }
+
+    #[test]
+    fn rejects_unterminated_strings_trailing_garbage_and_bad_windows() {
+        // Unterminated string literal
+        let err = parse_result("SELECT * FROM m WHERE name = 'alice").unwrap_err();
+        assert!(err.contains("unterminated"));
+        assert!(parse("INSERT INTO m VALUES ('unclosed)").is_none());
+
+        // Trailing / unsupported clauses
+        assert!(parse("SELECT * FROM m BOGUS CLAUSE").is_none());
+        assert!(parse("SELECT * FROM m HAVING x > 1").is_none());
+        assert!(parse("SELECT count(a FROM m").is_none());
+        assert!(parse("INSERT INTO m VALUES (1").is_none());
+
+        // TUMBLE/HOP/SESSION zero/negative/huge-DoS guards
+        assert!(parse("SELECT window_start FROM TUMBLE(m, ts, 0)").is_none());
+        assert!(parse("SELECT window_start FROM HOP(m, ts, 10, 0)").is_none());
+        assert!(parse("SELECT window_start FROM HOP(m, ts, 1000000000, 1)").is_none());
+        assert!(parse("SELECT window_start FROM SESSION(m, ts, 0)").is_none());
+
+        let bad_hop = WindowSpec {
+            func: WindowFunc::Hop { size: 10, slide: 0 },
+            ts_col: "ts".into(),
+        };
+        assert!(bad_hop.windows(5).is_empty());
+        let huge_hop = WindowSpec {
+            func: WindowFunc::Hop {
+                size: i64::MAX,
+                slide: 1,
+            },
+            ts_col: "ts".into(),
+        };
+        assert!(huge_hop.windows(100).len() <= MAX_HOP_WINDOWS);
+    }
+
+    #[test]
+    fn or_precedence_parentheses_and_execution() {
+        // AND binds tighter than OR: a = 1 OR b = 2 AND c = 3 -> Or([a=1, And([b=2, c=3])])
+        let s = parse_select("SELECT k FROM m WHERE a = 1 OR b = 2 AND c = 3").unwrap();
+        match &s.filter {
+            Some(Predicate::Or(branches)) => {
+                assert_eq!(branches.len(), 2);
+                assert!(matches!(branches[1], Predicate::And(_)));
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+
+        // Parentheses override precedence: (a = 1 OR b = 2) AND c = 3
+        let s2 = parse_select("SELECT k FROM m WHERE (a = 1 OR b = 2) AND c = 3").unwrap();
+        assert!(matches!(s2.filter, Some(Predicate::And(_))));
+
+        let schemas = SchemaService::new();
+        let entries = vec![
+            (b"1".to_vec(), b"k=r1,a=1,b=0,c=0".to_vec()),
+            (b"2".to_vec(), b"k=r2,a=0,b=2,c=0".to_vec()),
+            (b"3".to_vec(), b"k=r3,a=0,b=2,c=3".to_vec()),
+        ];
+        let (_, r1) = execute_with(&s, &entries, &schemas, &KvExtractor, &[], None);
+        assert_eq!(r1, vec![vec![Some("r1".into())], vec![Some("r3".into())]]);
+        let (_, r2) = execute_with(&s2, &entries, &schemas, &KvExtractor, &[], None);
+        assert_eq!(r2, vec![vec![Some("r3".into())]]);
+
+        // Deeply nested parens must fail cleanly rather than overflow stack
+        let deep = format!(
+            "SELECT k FROM m WHERE {}a = 1{}",
+            "(".repeat(100),
+            ")".repeat(100)
+        );
+        assert!(parse(&deep).is_none());
+    }
+
+    #[test]
+    fn count_col_skips_nulls_and_empty_ungrouped_aggregates() {
+        let schemas = SchemaService::new();
+        let entries = vec![
+            (b"1".to_vec(), b"v=10".to_vec()),
+            (b"2".to_vec(), b"other=1".to_vec()), // v is NULL
+            (b"3".to_vec(), b"v=20".to_vec()),
+        ];
+        let sel = parse_select("SELECT COUNT(*), COUNT(v), SUM(v) FROM m").unwrap();
+        let (_, rows) = execute_with(&sel, &entries, &schemas, &KvExtractor, &[], None);
+        assert_eq!(
+            rows,
+            vec![vec![Some("3".into()), Some("2".into()), Some("30".into())]]
+        );
+
+        // Empty table ungrouped aggregates
+        let sel_empty =
+            parse_select("SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM m")
+                .unwrap();
+        let (_, erows) = execute_with(&sel_empty, &[], &schemas, &KvExtractor, &[], None);
+        assert_eq!(
+            erows,
+            vec![vec![
+                Some("0".into()),
+                Some("0".into()),
+                None,
+                None,
+                None,
+                None
+            ]]
+        );
+
+        // Empty table with GROUP BY still yields 0 rows
+        let sel_grp = parse_select("SELECT k, COUNT(*) FROM m GROUP BY k").unwrap();
+        assert!(
+            execute_with(&sel_grp, &[], &schemas, &KvExtractor, &[], None)
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn order_by_mixed_nan_total_order() {
+        let schemas = SchemaService::new();
+        let entries = vec![
+            (b"1".to_vec(), b"v=10".to_vec()),
+            (b"2".to_vec(), b"v=NaN".to_vec()),
+            (b"3".to_vec(), b"v=2".to_vec()),
+            (b"4".to_vec(), b"v=1a".to_vec()),
+        ];
+        let sel = parse_select("SELECT v FROM m ORDER BY v").unwrap();
+        let (_, rows) = execute_with(&sel, &entries, &schemas, &KvExtractor, &[], None);
+        assert_eq!(rows[0], vec![Some("2".into())]);
+        assert_eq!(rows[1], vec![Some("10".into())]);
     }
 }

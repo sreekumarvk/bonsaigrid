@@ -1,0 +1,862 @@
+use crate::*;
+
+#[test]
+fn cardinality_estimator_persists_and_snapshots() {
+    // A good 64-bit mix (splitmix64) — real callers hash values with a strong hash.
+    let mix = |i: u64| {
+        let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let s = Store::new();
+    for i in 0..10_000u64 {
+        s.hll_add("visitors", mix(i));
+    }
+    let est = s.hll_estimate("visitors");
+    assert!(
+        (est as f64 - 10_000.0).abs() / 10_000.0 < 0.03,
+        "estimate {est} off for 10k distinct"
+    );
+    assert_eq!(s.hll_estimate("absent"), 0);
+
+    // single-structure aux roundtrip (the WAL/WAN capture path)
+    let blob = s.serialize_aux(AUX_HLL, "visitors");
+    let s2 = Store::new();
+    s2.install_aux(AUX_HLL, "visitors", &blob);
+    assert_eq!(s2.hll_estimate("visitors"), est);
+
+    // partition-snapshot roundtrip (Hot Restart path)
+    let snap = s.aux_state_for_partition(0, 1);
+    let s3 = Store::new();
+    s3.install_aux_state(&snap);
+    assert_eq!(s3.hll_estimate("visitors"), est);
+}
+
+#[test]
+fn apply_wan_persists_but_does_not_republish() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Counter(Arc<AtomicUsize>);
+    impl WalSink for Counter {
+        fn map_put(&self, _: u64, _: u64, _: &str, _: &[u8], _: &[u8]) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn map_remove(&self, _: u64, _: &str, _: &[u8]) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn aux_state(&self, _: u64, _: u8, _: &str, _: &[u8]) {}
+        fn map_clear(&self, _: u64, _: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let s = Store::new();
+    let wal = Arc::new(AtomicUsize::new(0));
+    let wan = Arc::new(AtomicUsize::new(0));
+    s.set_wal_sink(Arc::new(Counter(wal.clone())));
+    s.set_wan_sink(Arc::new(Counter(wan.clone())));
+
+    // A local write emits to BOTH sinks.
+    s.put("m", b"k".to_vec(), b"v".to_vec());
+    assert_eq!(wal.load(Ordering::SeqCst), 1);
+    assert_eq!(wan.load(Ordering::SeqCst), 1);
+
+    // A WAN-applied write emits to the persistence sink only (no re-publish).
+    s.apply_wan(true, "m", b"k2", b"v2", 0, s.next_stamp());
+    assert_eq!(wal.load(Ordering::SeqCst), 2, "persisted");
+    assert_eq!(wan.load(Ordering::SeqCst), 1, "NOT re-published");
+    assert_eq!(s.get("m", b"k2"), Some(b"v2".to_vec()));
+}
+
+#[test]
+fn put_get_remove_roundtrip() {
+    let s = Store::new();
+    assert_eq!(s.put("m", vec![1, 2], vec![9]), None);
+    assert_eq!(s.get("m", &[1, 2]), Some(vec![9]));
+    assert_eq!(s.remove("m", &[1, 2]), Some(vec![9]));
+    assert_eq!(s.get("m", &[1, 2]), None);
+    assert_eq!(s.remove("m", &[1, 2]), None);
+}
+
+#[test]
+fn contains_size_clear() {
+    let s = Store::with_shards(4);
+    for i in 0..100u32 {
+        s.put("m", i.to_le_bytes().to_vec(), vec![i as u8]);
+    }
+    assert_eq!(s.size("m"), 100);
+    assert!(s.contains_key("m", &7u32.to_le_bytes()));
+    assert!(!s.contains_key("m", &999u32.to_le_bytes()));
+    assert!(s.contains_value("m", &[7]));
+    assert!(!s.contains_value("m", &[200]));
+    assert!(!s.is_empty("m"));
+    s.clear("m");
+    assert_eq!(s.size("m"), 0);
+    assert!(s.is_empty("m"));
+    assert_eq!(s.get("m", &7u32.to_le_bytes()), None);
+}
+
+#[test]
+fn tombstone_reuse_keeps_probe_chains_correct() {
+    let s = Store::new();
+    // insert, remove, re-insert many times to churn tombstones
+    for round in 0..50 {
+        for i in 0..200u32 {
+            s.put("m", i.to_le_bytes().to_vec(), vec![round as u8]);
+        }
+        for i in 0..200u32 {
+            assert_eq!(s.get("m", &i.to_le_bytes()), Some(vec![round as u8]));
+        }
+        if round < 49 {
+            for i in 0..200u32 {
+                s.remove("m", &i.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(s.size("m"), 200);
+}
+
+#[test]
+fn ttl_entries_expire() {
+    let s = Store::new();
+    s.put_ttl("m", vec![1], vec![9], 1); // 1 ms
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert_eq!(s.get("m", &[1]), None, "expired entry is gone");
+    assert!(!s.contains_key("m", &[1]));
+    assert_eq!(s.size("m"), 0);
+    // non-expiring put still works
+    s.put("m", vec![2], vec![8]);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert_eq!(s.get("m", &[2]), Some(vec![8]));
+}
+
+#[test]
+fn maps_are_isolated_by_name() {
+    let s = Store::new();
+    s.put("a", vec![1], vec![10]);
+    assert_eq!(s.get("b", &[1]), None);
+    assert_eq!(s.size("b"), 0);
+}
+
+#[test]
+fn large_overflow_values_roundtrip() {
+    let s = Store::new();
+    let big = vec![3u8; 20_000];
+    s.put("m", vec![1], big.clone());
+    assert_eq!(s.get("m", &[1]), Some(big));
+}
+
+#[test]
+fn hlc_stamp_orders_by_time_then_breaks_ties_by_member() {
+    let s = Store::with_shards_seed(1, 3);
+    // Physical time advancing => strictly increasing.
+    let a = s.next_stamp_at(1000);
+    let b = s.next_stamp_at(1001);
+    assert!(b > a);
+    // Same millisecond => still strictly increasing (per-ms counter).
+    let c = s.next_stamp_at(1001);
+    assert!(c > b);
+    // Wall clock steps BACKWARD => stamp still strictly increases (HLC bump),
+    // so a later write can never receive a smaller stamp on this member.
+    let d = s.next_stamp_at(500);
+    assert!(d > c);
+
+    // Within the same millisecond, the higher member id wins — but only as a
+    // tiebreak *below* the time bits.
+    let m1 = Store::with_shards_seed(1, 1).next_stamp_at(2000);
+    let m5 = Store::with_shards_seed(1, 5).next_stamp_at(2000);
+    assert!(m5 > m1, "same ms: member id breaks the tie");
+    // A later time on the LOWER-indexed member still outranks the
+    // higher-indexed member's earlier write — time dominates member id.
+    let low_later = Store::with_shards_seed(1, 1).next_stamp_at(2001);
+    assert!(low_later > m5, "real time must dominate member index");
+}
+
+#[test]
+fn hlc_absorbs_peer_stamp_so_causal_write_wins_under_skew() {
+    // Member A (higher index) writes at ms=100.
+    let a = Store::with_shards_seed(1, 5);
+    let sa = a.next_stamp_at(100);
+
+    // Member B (lower index) has a LAGGING wall clock (ms=50), but it merges
+    // A's entry first — observing A's stamp — and only then writes.
+    let b = Store::with_shards_seed(1, 0);
+    b.put_merge("m", b"k", b"from-a", 0, sa, true); // absorbs A's clock
+    let sb = b.next_stamp_at(50); // B's wall clock is behind A's
+
+    assert!(
+        sb > sa,
+        "a write that observed a peer stamp must outrank it despite clock skew"
+    );
+
+    // So B's causally-later write wins the merge (no lost update).
+    b.put_merge("m", b"k", b"from-b-after", 0, sb, true);
+    assert_eq!(b.get("m", b"k"), Some(b"from-b-after".to_vec()));
+}
+
+#[test]
+fn put_merge_latest_update_keeps_higher_stamp() {
+    let s = Store::new();
+    s.put_stamped("m", vec![1], b"v5".to_vec(), 0, 5);
+    // lower stamp loses
+    s.put_merge("m", &[1], b"v3", 0, 3, true);
+    assert_eq!(s.get("m", &[1]), Some(b"v5".to_vec()));
+    // higher stamp wins
+    s.put_merge("m", &[1], b"v9", 0, 9, true);
+    assert_eq!(s.get("m", &[1]), Some(b"v9".to_vec()));
+    // absent key inserts
+    s.put_merge("m", &[2], b"new", 0, 1, true);
+    assert_eq!(s.get("m", &[2]), Some(b"new".to_vec()));
+}
+
+#[test]
+fn put_merge_put_if_absent_keeps_existing() {
+    let s = Store::new();
+    s.put_stamped("m", vec![1], b"old".to_vec(), 0, 1);
+    s.put_merge("m", &[1], b"new", 0, 99, false); // PutIfAbsent: keep existing
+    assert_eq!(s.get("m", &[1]), Some(b"old".to_vec()));
+    s.put_merge("m", &[2], b"fresh", 0, 1, false); // absent -> insert
+    assert_eq!(s.get("m", &[2]), Some(b"fresh".to_vec()));
+}
+
+#[test]
+fn partition_for_name_matches_client() {
+    // Captured from a stock client: "q"->229, "mylist"->62, "myset"->170 (271 partitions).
+    assert_eq!(partition_for_name("q", 271), 229);
+    assert_eq!(partition_for_name("mylist", 271), 62);
+    assert_eq!(partition_for_name("myset", 271), 170);
+}
+
+#[test]
+fn aux_state_roundtrips_all_structures() {
+    let s = Store::new();
+    // Place a few structures; compute the partition each lands on.
+    s.list_add("L", b"a".to_vec());
+    s.list_add("L", b"b".to_vec());
+    s.set_add("S", b"x".to_vec());
+    s.queue_offer("Q", b"q1".to_vec());
+    s.queue_offer("Q", b"q2".to_vec());
+    s.rb_add("R", b"r1".to_vec());
+    s.pn_add("P", 7, false);
+
+    // Snapshot every partition, install into a fresh store, compare.
+    let dst = Store::new();
+    for p in 0..271 {
+        let blob = s.aux_state_for_partition(p, 271);
+        dst.install_aux_state(&blob);
+    }
+    assert_eq!(dst.list_get_all("L"), vec![b"a".to_vec(), b"b".to_vec()]);
+    assert!(dst.set_contains("S", b"x"));
+    assert_eq!(dst.queue_poll("Q"), Some(b"q1".to_vec()));
+    assert_eq!(dst.queue_poll("Q"), Some(b"q2".to_vec()));
+    assert_eq!(dst.rb_read_one("R", 0), Some(b"r1".to_vec()));
+    assert_eq!(dst.pn_get("P"), 7);
+}
+
+#[test]
+fn merge_converges_regardless_of_order() {
+    // Two members' versions of the same key heal: whichever order they merge,
+    // LatestUpdate converges on the higher-stamp value (split-brain heal).
+    let a = Store::new();
+    a.put_merge("m", &[1], b"from-A", 0, 10, true);
+    a.put_merge("m", &[1], b"from-B", 0, 20, true); // B's write is newer
+    let b = Store::new();
+    b.put_merge("m", &[1], b"from-B", 0, 20, true);
+    b.put_merge("m", &[1], b"from-A", 0, 10, true); // reverse order
+    assert_eq!(a.get("m", &[1]), Some(b"from-B".to_vec()));
+    assert_eq!(b.get("m", &[1]), b.get("m", &[1]));
+    assert_eq!(a.get("m", &[1]), b.get("m", &[1]), "convergent");
+}
+
+#[test]
+fn all_entries_stamped_spans_maps() {
+    let s = Store::new();
+    s.put("a", vec![1], b"x".to_vec());
+    s.put("b", vec![2], b"y".to_vec());
+    let mut all = s.all_entries_stamped();
+    all.sort_by(|p, q| p.0.cmp(&q.0));
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].0, "a");
+    assert!(all[0].3 >= 1 && all[1].3 >= 1); // monotonic stamps assigned
+}
+
+#[test]
+fn indexing_and_query_planning() {
+    use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+    let s = Store::new();
+    let schemas = serialization::schema::SchemaService::new();
+    let schema = Schema::new(
+        "person".into(),
+        vec![
+            FieldDescriptor::new("name".into(), STRING),
+            FieldDescriptor::new("age".into(), INT32),
+        ],
+    );
+    let schema_id = schema.id;
+    schemas.put(schema);
+    s.set_schemas(schemas.clone());
+
+    // 1. Add sorted index on age
+    s.add_index(
+        "people",
+        query::index::IndexConfig {
+            name: None,
+            ty: query::index::IndexType::Sorted,
+            attributes: vec!["age".to_string()],
+        },
+    );
+
+    // 2. Put entries
+    let helper = |name: &str, age: i32| {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&schema_id.to_be_bytes());
+        let dl = (4 + 4 + name.len()) as u32;
+        payload.extend_from_slice(&dl.to_be_bytes());
+        payload.extend_from_slice(&age.to_be_bytes());
+        payload.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(4);
+        let mut v = vec![0u8; 8];
+        v.extend_from_slice(&payload);
+        v
+    };
+
+    s.put("people", b"k1".to_vec(), helper("Alice", 25));
+    s.put("people", b"k2".to_vec(), helper("Bob", 30));
+    s.put("people", b"k3".to_vec(), helper("Charlie", 35));
+
+    // 3. Query age > 28
+    let pred = query::Predicate::Compare {
+        field: "age".to_string(),
+        op: query::Op::Gt,
+        value: serialization::compact::FieldValue::I32(28),
+    };
+    let matches = s.query("people", &pred, &schemas);
+    assert_eq!(matches.len(), 2);
+    let mut keys: Vec<Vec<u8>> = matches.iter().map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    assert_eq!(keys, vec![b"k2".to_vec(), b"k3".to_vec()]);
+
+    // 4. Query age between 20 and 32
+    let pred_between = query::Predicate::Between {
+        field: "age".to_string(),
+        from: serialization::compact::FieldValue::I32(20),
+        to: serialization::compact::FieldValue::I32(32),
+    };
+    let matches_between = s.query("people", &pred_between, &schemas);
+    assert_eq!(matches_between.len(), 2);
+    let mut keys_between: Vec<Vec<u8>> = matches_between.iter().map(|(k, _)| k.clone()).collect();
+    keys_between.sort();
+    assert_eq!(keys_between, vec![b"k1".to_vec(), b"k2".to_vec()]);
+}
+
+#[test]
+fn test_store_eviction_and_max_idle() {
+    let s = Store::new();
+
+    // 1. Max Size Eviction (Random Policy)
+    s.set_config(
+        "random_map",
+        MapConfig {
+            max_size: 3,
+            eviction_policy: EvictionPolicy::Random,
+            max_idle_ms: 0,
+        },
+    );
+
+    s.put("random_map", vec![1], vec![10]);
+    s.put("random_map", vec![2], vec![20]);
+    s.put("random_map", vec![3], vec![30]);
+    assert_eq!(s.size("random_map"), 3);
+
+    s.put("random_map", vec![4], vec![40]);
+    assert_eq!(s.size("random_map"), 3);
+
+    // 2. Max Size Eviction (LRU Policy)
+    s.set_config(
+        "lru_map",
+        MapConfig {
+            max_size: 3,
+            eviction_policy: EvictionPolicy::Lru,
+            max_idle_ms: 0,
+        },
+    );
+
+    s.put("lru_map", vec![1], vec![10]);
+    s.put("lru_map", vec![2], vec![20]);
+    s.put("lru_map", vec![3], vec![30]);
+
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    s.get("lru_map", &[2]);
+    s.get("lru_map", &[3]);
+
+    s.put("lru_map", vec![4], vec![40]);
+    assert_eq!(s.size("lru_map"), 3);
+    assert_eq!(s.get("lru_map", &[1]), None, "LRU key 1 evicted");
+    assert!(s.get("lru_map", &[2]).is_some());
+    assert!(s.get("lru_map", &[3]).is_some());
+
+    // 3. Max Idle TTL Expiry
+    s.set_config(
+        "idle_map",
+        MapConfig {
+            max_size: 0,
+            eviction_policy: EvictionPolicy::None,
+            max_idle_ms: 50,
+        },
+    );
+
+    s.put("idle_map", vec![1], vec![99]);
+    assert_eq!(s.get("idle_map", &[1]), Some(vec![99]));
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(s.get("idle_map", &[1]), None, "idle expired");
+}
+
+type PutRecord = (u64, u64, String, Vec<u8>, Vec<u8>);
+type AuxRecord = (u64, u8, String, Vec<u8>);
+
+#[derive(Default)]
+struct RecordingSink {
+    puts: std::sync::Mutex<Vec<PutRecord>>,
+    removes: std::sync::Mutex<Vec<(u64, String, Vec<u8>)>>,
+    clears: std::sync::Mutex<Vec<(u64, String)>>,
+    aux: std::sync::Mutex<Vec<AuxRecord>>,
+}
+
+impl WalSink for RecordingSink {
+    fn map_put(&self, stamp: u64, ttl_ms: u64, map: &str, key: &[u8], value: &[u8]) {
+        self.puts.lock().unwrap().push((
+            stamp,
+            ttl_ms,
+            map.to_string(),
+            key.to_vec(),
+            value.to_vec(),
+        ));
+    }
+    fn map_remove(&self, stamp: u64, map: &str, key: &[u8]) {
+        self.removes
+            .lock()
+            .unwrap()
+            .push((stamp, map.to_string(), key.to_vec()));
+    }
+    fn aux_state(&self, stamp: u64, kind: u8, name: &str, state: &[u8]) {
+        self.aux
+            .lock()
+            .unwrap()
+            .push((stamp, kind, name.to_string(), state.to_vec()));
+    }
+    fn map_clear(&self, stamp: u64, map: &str) {
+        self.clears.lock().unwrap().push((stamp, map.to_string()));
+    }
+}
+
+struct RecordingMapStore {
+    writes: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    deletes: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl RecordingMapStore {
+    fn new() -> Self {
+        Self {
+            writes: std::sync::Mutex::new(Vec::new()),
+            deletes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::mapstore::MapLoader for RecordingMapStore {
+    fn load(&self, _key: &[u8]) -> crate::mapstore::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+impl crate::mapstore::MapStore for RecordingMapStore {
+    fn store(&self, key: &[u8], value: &[u8]) -> crate::mapstore::Result<()> {
+        self.writes
+            .lock()
+            .unwrap()
+            .push((key.to_vec(), value.to_vec()));
+        Ok(())
+    }
+    fn delete(&self, key: &[u8]) -> crate::mapstore::Result<()> {
+        self.deletes.lock().unwrap().push(key.to_vec());
+        Ok(())
+    }
+}
+
+fn compact_person(schema_id: i64, name: &str, age: i32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&schema_id.to_be_bytes());
+    let dl = (4 + 4 + name.len()) as u32;
+    payload.extend_from_slice(&dl.to_be_bytes());
+    payload.extend_from_slice(&age.to_be_bytes());
+    payload.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(4);
+    let mut v = vec![0u8; 8];
+    v.extend_from_slice(&payload);
+    v
+}
+
+#[test]
+fn set_config_distributes_max_size_across_shards() {
+    let s = Store::with_shards(4);
+    s.set_config(
+        "bounded",
+        MapConfig {
+            max_size: 10,
+            eviction_policy: EvictionPolicy::Random,
+            max_idle_ms: 0,
+        },
+    );
+    for i in 0..200u32 {
+        s.put("bounded", i.to_le_bytes().to_vec(), vec![i as u8]);
+    }
+    // Budget 10 across 4 shards = 3 + 3 + 2 + 2 = 10 max (never 10 * 4 = 40).
+    assert!(
+        s.size("bounded") <= 10,
+        "expected <= 10 entries across 4 shards, got {}",
+        s.size("bounded")
+    );
+
+    // Small budget < shard count (e.g. 2 across 4 shards) must NOT make 2 shards unlimited.
+    s.set_config(
+        "tiny",
+        MapConfig {
+            max_size: 2,
+            eviction_policy: EvictionPolicy::Random,
+            max_idle_ms: 0,
+        },
+    );
+    for i in 0..100u32 {
+        s.put("tiny", i.to_le_bytes().to_vec(), vec![1]);
+    }
+    assert!(
+        s.size("tiny") <= 2,
+        "expected <= 2 entries across 4 shards, got {}",
+        s.size("tiny")
+    );
+}
+
+#[test]
+fn lazy_expiry_and_clear_clean_secondary_indexes() {
+    use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+    use std::sync::Arc;
+
+    let s = Store::new();
+    let wal = Arc::new(RecordingSink::default());
+    let wan = Arc::new(RecordingSink::default());
+    s.set_wal_sink(wal.clone());
+    s.set_wan_sink(wan.clone());
+
+    let schemas = serialization::schema::SchemaService::new();
+    let schema = Schema::new(
+        "person".into(),
+        vec![
+            FieldDescriptor::new("name".into(), STRING),
+            FieldDescriptor::new("age".into(), INT32),
+        ],
+    );
+    let schema_id = schema.id;
+    schemas.put(schema);
+    s.set_schemas(schemas.clone());
+
+    s.add_index(
+        "people",
+        query::index::IndexConfig {
+            name: None,
+            ty: query::index::IndexType::Sorted,
+            attributes: vec!["age".to_string()],
+        },
+    );
+
+    s.put_ttl(
+        "people",
+        b"k1".to_vec(),
+        compact_person(schema_id, "Alice", 25),
+        10,
+    );
+    s.put(
+        "people",
+        b"k2".to_vec(),
+        compact_person(schema_id, "Bob", 30),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    // Trigger lazy expiry on k1 via get()
+    assert_eq!(s.get("people", b"k1"), None);
+
+    // Secondary index query for age == 25 must return empty after lazy expiry cleanup
+    let pred_25 = query::Predicate::Compare {
+        field: "age".to_string(),
+        op: query::Op::Eq,
+        value: serialization::compact::FieldValue::I32(25),
+    };
+    assert!(s.query("people", &pred_25, &schemas).is_empty());
+
+    // Remaining entry k2 still indexed
+    let pred_30 = query::Predicate::Compare {
+        field: "age".to_string(),
+        op: query::Op::Eq,
+        value: serialization::compact::FieldValue::I32(30),
+    };
+    assert_eq!(s.query("people", &pred_30, &schemas).len(), 1);
+
+    // clear() must remove secondary index entries and emit WalSink::map_clear
+    s.clear("people");
+    assert!(s.query("people", &pred_30, &schemas).is_empty());
+    assert_eq!(wal.clears.lock().unwrap().len(), 1);
+    assert_eq!(wan.clears.lock().unwrap().len(), 1);
+    assert_eq!(wal.clears.lock().unwrap()[0].1, "people");
+}
+
+#[test]
+fn maybe_grow_rehashes_in_place_without_doubling_on_tombstone_churn() {
+    let s = Store::new();
+    let initial_cap = s.shards[0].lock().unwrap().table_capacity();
+    assert_eq!(initial_cap, 1024);
+
+    // Churn far more than initial_cap inserts + removes while keeping live len small (< 512)
+    for round in 0..20 {
+        for i in 0..400u32 {
+            let k = (round * 400 + i).to_le_bytes().to_vec();
+            s.put("churn", k.clone(), vec![1]);
+            s.remove("churn", &k);
+        }
+    }
+    let cap_after = s.shards[0].lock().unwrap().table_capacity();
+    assert_eq!(
+        cap_after, initial_cap,
+        "tombstone churn with low live len must rehash in place without doubling"
+    );
+}
+
+#[test]
+fn hlc_drift_clamped_and_41bit_overflow_guarded() {
+    let s = Store::with_shards_seed(1, 2);
+    // External stamp 1 hour ahead of local_phys_ms = 1_000_000 ms
+    let local_ms = 1_000_000u64;
+    let far_future_ms = local_ms + 3_600_000;
+    let far_stamp = far_future_ms << 23;
+    s.observe_stamp_at(far_stamp, local_ms);
+
+    let next = s.next_stamp_at(local_ms);
+    let next_ms = next >> 23;
+    assert!(
+        next_ms <= local_ms + MAX_HLC_DRIFT_MS,
+        "HLC drift {next_ms} exceeded MAX_HLC_DRIFT_MS above {local_ms}"
+    );
+    assert_eq!(next_ms, local_ms + MAX_HLC_DRIFT_MS);
+
+    // 41-bit overflow guard: max 41-bit physical ms must not wrap around to 0
+    let max_41bit_ms = (1u64 << 41) - 1;
+    let s2 = Store::with_shards_seed(1, 1);
+    let at_max = s2.next_stamp_at(max_41bit_ms);
+    assert_eq!(at_max >> 23, max_41bit_ms);
+    let after_max = s2.next_stamp_at(max_41bit_ms + 500);
+    assert_eq!(after_max >> 23, max_41bit_ms);
+    assert!(after_max >= at_max);
+
+    // Observe u64::MAX near 41-bit boundary must clamp cleanly without wrapping
+    s2.observe_stamp_at(u64::MAX, max_41bit_ms);
+    let after_obs = s2.next_stamp_at(max_41bit_ms);
+    assert_eq!(after_obs >> 23, max_41bit_ms);
+}
+
+#[test]
+fn bounded_tombstones_and_remove_merge_prevent_stale_resurrection() {
+    let s = Store::new();
+    s.put_stamped("m", b"k".to_vec(), b"v1".to_vec(), 0, 100);
+
+    // Stale remove must NOT delete newer entry
+    assert!(!s.recover_remove("m", b"k", 50));
+    assert_eq!(s.get("m", b"k"), Some(b"v1".to_vec()));
+
+    // Newer remove deletes entry and records tombstone
+    assert!(s.recover_remove("m", b"k", 200));
+    assert_eq!(s.get("m", b"k"), None);
+
+    // Stale put_merge / WAN put / recover_put must NOT resurrect deleted key
+    s.put_merge("m", b"k", b"stale", 0, 150, true);
+    s.apply_wan(true, "m", b"k", b"stale-wan", 0, 200);
+    s.recover_put("m", b"k", b"stale-rec", 0, 199);
+    assert_eq!(s.get("m", b"k"), None);
+
+    // Newer put_merge above tombstone stamp succeeds
+    s.put_merge("m", b"k", b"fresh", 0, 250, true);
+    assert_eq!(s.get("m", b"k"), Some(b"fresh".to_vec()));
+
+    // Clear stamp prevents stale put resurrection
+    s.recover_clear("m", 300);
+    s.put_merge("m", b"k2", b"pre-clear", 0, 290, true);
+    assert_eq!(s.get("m", b"k2"), None);
+
+    // Bounded tombstones: inserting > MAX_SHARD_TOMBSTONES deletes stays bounded
+    for i in 0..(shard::MAX_SHARD_TOMBSTONES + 500) {
+        let key = format!("tk-{i}").into_bytes();
+        s.recover_remove("tmap", &key, (i as u64) + 1);
+    }
+    let tomb_len = s.shards[0].lock().unwrap().delete_tombstone_len();
+    assert!(
+        tomb_len <= shard::MAX_SHARD_TOMBSTONES,
+        "tombstones grew beyond bound: {tomb_len}"
+    );
+}
+
+#[test]
+fn all_aux_includes_hll_and_flake_and_flake_emits_wal_wan() {
+    use std::sync::Arc;
+
+    let s = Store::new();
+    let wal = Arc::new(RecordingSink::default());
+    let wan = Arc::new(RecordingSink::default());
+    s.set_wal_sink(wal.clone());
+    s.set_wan_sink(wan.clone());
+
+    s.hll_add("visitors", 12345);
+    let (base, inc, count) = s.flake_batch("ids", 5);
+    assert_eq!((base, inc, count), (1, 1, 5));
+    let (base2, _, _) = s.flake_batch("ids", 3);
+    assert_eq!(base2, 6);
+
+    // WAL and WAN both received AUX_HLL and AUX_FLAKE aux_state records with non-zero stamps
+    {
+        let w_aux = wal.aux.lock().unwrap();
+        assert!(w_aux
+            .iter()
+            .any(|(st, k, n, _)| *st > 0 && *k == AUX_HLL && n == "visitors"));
+        assert!(w_aux
+            .iter()
+            .any(|(st, k, n, _)| *st > 0 && *k == AUX_FLAKE && n == "ids"));
+        let n_aux = wan.aux.lock().unwrap();
+        assert!(n_aux
+            .iter()
+            .any(|(st, k, n, _)| *st > 0 && *k == AUX_HLL && n == "visitors"));
+        assert!(n_aux
+            .iter()
+            .any(|(st, k, n, _)| *st > 0 && *k == AUX_FLAKE && n == "ids"));
+    }
+
+    // all_aux includes AUX_HLL and AUX_FLAKE
+    let all = s.all_aux();
+    assert!(all.iter().any(|(k, n, _)| *k == AUX_HLL && n == "visitors"));
+    assert!(all.iter().any(|(k, n, _)| *k == AUX_FLAKE && n == "ids"));
+
+    // Snapshot / recovery roundtrip preserves both HLL and FlakeId counter
+    let dst = Store::new();
+    for (k, n, st) in all {
+        dst.install_aux(k, &n, &st);
+    }
+    assert_eq!(dst.hll_estimate("visitors"), s.hll_estimate("visitors"));
+    assert_eq!(dst.flake_batch("ids", 2), (9, 1, 2));
+
+    // Unified partition aux_state_for_partition / install_aux_state also preserves HLL & Flake
+    let dst2 = Store::new();
+    for p in 0..271 {
+        let blob = s.aux_state_for_partition(p, 271);
+        dst2.install_aux_state(&blob);
+    }
+    assert_eq!(dst2.hll_estimate("visitors"), s.hll_estimate("visitors"));
+    assert_eq!(dst2.flake_batch("ids", 2), (9, 1, 2));
+}
+
+#[test]
+fn unlock_conn_releases_locks_and_wakes_waiters() {
+    let s = Store::new();
+    // conn 1 acquires lock on k1 and k2 (reentrant on k1)
+    assert!(s.lock_or_wait("m", b"k1", 10, 1, 100));
+    assert!(s.lock_or_wait("m", b"k1", 10, 1, 101));
+    assert!(s.try_lock_conn("m", b"k2", 10, 1));
+
+    // conn 2 waits on k1; conn 1 also queues a second waiter on k3 owned by conn 3
+    assert!(!s.lock_or_wait("m", b"k1", 20, 2, 200));
+    assert!(s.lock_or_wait("m", b"k3", 30, 3, 300));
+    assert!(!s.lock_or_wait("m", b"k3", 10, 1, 102));
+    assert!(!s.lock_or_wait("m", b"k3", 20, 2, 201));
+
+    // conn 1 disconnects: k1 wakes conn 2 (corr 200), k2 is unlocked with no waiters,
+    // conn 1's waiter on k3 is purged while conn 3 keeps k3.
+    let woken = s.unlock_conn(1);
+    assert_eq!(woken, vec![(2, 200)]);
+    assert!(s.is_locked("m", b"k1"), "k1 transferred to conn 2");
+    assert!(!s.is_locked("m", b"k2"), "k2 released completely");
+    assert!(s.is_locked("m", b"k3"));
+
+    // Now conn 3 unlocks k3 -> conn 2 (not dead conn 1) must be woken
+    assert_eq!(s.unlock("m", b"k3", 30), Some((2, 201)));
+}
+
+#[test]
+fn unified_write_paths_and_execute_on_key() {
+    use std::sync::Arc;
+
+    let s = Store::new();
+    let wal = Arc::new(RecordingSink::default());
+    let wan = Arc::new(RecordingSink::default());
+    let ms = Arc::new(RecordingMapStore::new());
+    s.set_wal_sink(wal.clone());
+    s.set_wan_sink(wan.clone());
+    s.configure_map_store("m", ms.clone());
+
+    // put_if_absent emits WAL/WAN/MapStore on insert, not on hit
+    assert_eq!(s.put_if_absent("m", b"a".to_vec(), b"1".to_vec(), 0), None);
+    assert_eq!(
+        s.put_if_absent("m", b"a".to_vec(), b"2".to_vec(), 0),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(wal.puts.lock().unwrap().len(), 1);
+    assert_eq!(wan.puts.lock().unwrap().len(), 1);
+    assert_eq!(ms.writes.lock().unwrap().len(), 1);
+
+    // replace emits WAL/WAN/MapStore on hit, not on miss
+    assert_eq!(s.replace("m", b"missing".to_vec(), b"x".to_vec()), None);
+    assert_eq!(
+        s.replace("m", b"a".to_vec(), b"2".to_vec()),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(wal.puts.lock().unwrap().len(), 2);
+    assert_eq!(wan.puts.lock().unwrap().len(), 2);
+    assert_eq!(ms.writes.lock().unwrap().len(), 2);
+
+    // execute_on_key atomic RMW
+    let res = s.execute_on_key("m", b"a", |cur| {
+        assert_eq!(cur, Some(&b"2"[..]));
+        (McAction::Store(b"3".to_vec(), 500), "updated")
+    });
+    assert_eq!(res, "updated");
+    assert_eq!(s.get("m", b"a"), Some(b"3".to_vec()));
+    assert_eq!(wal.puts.lock().unwrap().len(), 3);
+    assert_eq!(wan.puts.lock().unwrap().len(), 3);
+    assert_eq!(ms.writes.lock().unwrap().len(), 3);
+
+    // apply_backup and apply_migrated do NOT emit to wan_sink or map_stores
+    let st = s.next_stamp();
+    s.apply_backup(true, "m", b"b", b"bk", 100, st);
+    s.apply_migrated("m", b"c", b"mig", 200, st + 1, true);
+    assert_eq!(wal.puts.lock().unwrap().len(), 5);
+    assert_eq!(wan.puts.lock().unwrap().len(), 3, "no WAN re-emit");
+    assert_eq!(ms.writes.lock().unwrap().len(), 3, "no MapStore re-emit");
+
+    // all_entries_with_ttl preserves TTLs and stamps
+    let with_ttl = s.all_entries_with_ttl();
+    let b_entry = with_ttl.iter().find(|e| e.1 == b"b").unwrap();
+    assert!(b_entry.3 > 0 && b_entry.3 <= 100);
+    assert_eq!(b_entry.4, st);
+
+    // Negative paging bounds do not panic
+    let schemas = s.schemas();
+    let paged = s.query(
+        "m",
+        &query::Predicate::Paging {
+            inner: None,
+            page: -1,
+            page_size: 10,
+            iteration_type: "ENTRY".to_string(),
+        },
+        schemas,
+    );
+    assert!(paged.is_empty());
+}

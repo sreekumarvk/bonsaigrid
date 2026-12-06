@@ -34,6 +34,8 @@ WARMUP_SECS="${WARMUP_SECS:-2}"
 HZ_CONNS="${HZ_CONNS:-128}"          # pooled connections for the hz-protocol client
 MAP_NAME="${MAP_NAME:-bench}"
 MC_MEM_MB="${MC_MEM_MB:-4096}"
+REDIS_IO_THREADS="${REDIS_IO_THREADS:-1}"
+REDIS_IO_THREADS_DO_READS="${REDIS_IO_THREADS_DO_READS:-yes}"
 
 DOCKER="${DOCKER:-docker}"
 IMG_REDIS="${IMG_REDIS:-redis:7.4-alpine}"
@@ -153,9 +155,14 @@ start_backend() {
       STARTED_CONTAINERS+=(bench_memcached)
       wait_port 127.0.0.1 "$P_MC" 30 || die "memcached did not open :$P_MC" ;;
     redis)
-      log "Starting redis ($IMG_REDIS, no persistence) on :$P_REDIS"
+      log "Starting redis ($IMG_REDIS, no persistence, io-threads=$REDIS_IO_THREADS) on :$P_REDIS"
+      local redis_args=(--port "$P_REDIS" --save '' --appendonly no)
+      if [ "$REDIS_IO_THREADS" -gt 1 ] 2>/dev/null; then
+        redis_args+=(--io-threads "$REDIS_IO_THREADS")
+        [ "$REDIS_IO_THREADS_DO_READS" = "yes" ] && redis_args+=(--io-threads-do-reads yes)
+      fi
       $DOCKER run -d --name bench_redis --network host "$IMG_REDIS" \
-        redis-server --port "$P_REDIS" --save '' --appendonly no >/dev/null || die "redis start failed"
+        redis-server "${redis_args[@]}" >/dev/null || die "redis start failed"
       STARTED_CONTAINERS+=(bench_redis)
       wait_port 127.0.0.1 "$P_REDIS" 30 || die "redis did not open :$P_REDIS" ;;
     hazelcast)

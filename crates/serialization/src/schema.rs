@@ -82,7 +82,7 @@ impl Schema {
         let mut offset: i32 = 0;
         for &i in &fixed {
             fields[i].offset = offset;
-            offset += fixed_byte_size(fields[i].kind).unwrap() as i32;
+            offset = offset.saturating_add(fixed_byte_size(fields[i].kind).unwrap() as i32);
         }
 
         // Booleans bit-packed after the fixed fields.
@@ -93,23 +93,23 @@ impl Schema {
             bit += 1;
             if bit == 8 {
                 bit = 0;
-                offset += 1;
+                offset = offset.saturating_add(1);
             }
         }
         if bit != 0 {
-            offset += 1;
+            offset = offset.saturating_add(1);
         }
-        let fixed_size_length = offset as usize;
+        let fixed_size_length = offset.max(0) as usize;
 
         // Variable-size fields numbered by index in name order.
         let mut index: i32 = 0;
         for f in fields.iter_mut() {
             if f.kind != BOOLEAN && fixed_byte_size(f.kind).is_none() {
                 f.index = index;
-                index += 1;
+                index = index.saturating_add(1);
             }
         }
-        let var_field_count = index as usize;
+        let var_field_count = index.max(0) as usize;
 
         Schema {
             type_name,
@@ -174,6 +174,9 @@ pub fn fingerprint(type_name: &str, fields: &[FieldDescriptor]) -> i64 {
     fp as i64
 }
 
+/// Maximum number of Compact schemas retained in `SchemaService`.
+pub const MAX_SCHEMAS: usize = 10_000;
+
 /// Stores Compact schemas keyed by id (shared across reactor threads).
 #[derive(Default, Clone)]
 pub struct SchemaService {
@@ -186,11 +189,20 @@ impl SchemaService {
     }
     pub fn put(&self, schema: Schema) -> i64 {
         let id = schema.id;
-        self.schemas.lock().unwrap().insert(id, schema);
+        let mut guard = self.schemas.lock().unwrap();
+        if guard.contains_key(&id) || guard.len() < MAX_SCHEMAS {
+            guard.insert(id, schema);
+        }
         id
     }
     pub fn get(&self, id: i64) -> Option<Schema> {
         self.schemas.lock().unwrap().get(&id).cloned()
+    }
+    pub fn len(&self) -> usize {
+        self.schemas.lock().unwrap().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.schemas.lock().unwrap().is_empty()
     }
 }
 
@@ -250,5 +262,15 @@ mod tests {
         assert_eq!(id, schema.id);
         assert_eq!(s.get(id).unwrap().type_name, "person");
         assert!(s.get(12345).is_none());
+    }
+
+    #[test]
+    fn schema_service_enforces_max_schemas_cap() {
+        let s = SchemaService::new();
+        for i in 0..(MAX_SCHEMAS + 50) {
+            let schema = Schema::new(format!("type_{i}"), vec![fd("x", INT32)]);
+            s.put(schema);
+        }
+        assert_eq!(s.len(), MAX_SCHEMAS);
     }
 }

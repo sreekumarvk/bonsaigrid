@@ -13,6 +13,22 @@ use std::collections::{HashMap, VecDeque};
 pub const LEFT: u8 = 0;
 pub const RIGHT: u8 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinSide {
+    Left = 0,
+    Right = 1,
+}
+
+impl JoinSide {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            LEFT => Some(Self::Left),
+            RIGHT => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
 /// Encode a join input record: `[side:u8][ts:i64][key_len:u32][key][payload]`.
 pub fn encode_input(side: u8, ts: i64, key: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(13 + key.len() + payload.len());
@@ -24,17 +40,18 @@ pub fn encode_input(side: u8, ts: i64, key: &[u8], payload: &[u8]) -> Vec<u8> {
     b
 }
 
-fn decode_input(b: &[u8]) -> Option<(u8, i64, &[u8], &[u8])> {
+fn decode_input(b: &[u8]) -> Option<(JoinSide, i64, &[u8], &[u8])> {
     if b.len() < 13 {
         return None;
     }
-    let side = b[0];
+    let side = JoinSide::from_u8(b[0])?;
     let ts = i64::from_le_bytes(b[1..9].try_into().ok()?);
     let kl = u32::from_le_bytes(b[9..13].try_into().ok()?) as usize;
-    if b.len() < 13 + kl {
+    let end = 13usize.checked_add(kl)?;
+    if b.len() < end {
         return None;
     }
-    Some((side, ts, &b[13..13 + kl], &b[13 + kl..]))
+    Some((side, ts, &b[13..end], &b[end..]))
 }
 
 /// Encode a joined output: `[key_len:u32][key][left_len:u32][left][right]`.
@@ -51,11 +68,13 @@ pub fn encode_joined(key: &[u8], left: &[u8], right: &[u8]) -> Vec<u8> {
 /// Decode a joined output (tests / downstream).
 pub fn decode_joined(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let kl = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
-    let key = b.get(4..4 + kl)?.to_vec();
-    let o = 4 + kl;
-    let ll = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
-    let left = b.get(o + 4..o + 4 + ll)?.to_vec();
-    let right = b.get(o + 4 + ll..)?.to_vec();
+    let key_end = 4usize.checked_add(kl)?;
+    let key = b.get(4..key_end)?.to_vec();
+    let ll_end = key_end.checked_add(4)?;
+    let ll = u32::from_le_bytes(b.get(key_end..ll_end)?.try_into().ok()?) as usize;
+    let left_end = ll_end.checked_add(ll)?;
+    let left = b.get(ll_end..left_end)?.to_vec();
+    let right = b.get(left_end..)?.to_vec();
     Some((key, left, right))
 }
 
@@ -79,7 +98,7 @@ impl JoinProcessor {
         JoinProcessor {
             left: HashMap::new(),
             right: HashMap::new(),
-            retention,
+            retention: retention.max(0),
         }
     }
 
@@ -102,21 +121,24 @@ impl Processor for JoinProcessor {
                         continue;
                     };
                     let (key, payload) = (key.to_vec(), payload.to_vec());
-                    if side == LEFT {
-                        for (_, r) in self.right.get(&key).into_iter().flatten() {
-                            outbox.push_back(Item::Data(encode_joined(&key, &payload, r)));
+                    match side {
+                        JoinSide::Left => {
+                            for (_, r) in self.right.get(&key).into_iter().flatten() {
+                                outbox.push_back(Item::Data(encode_joined(&key, &payload, r)));
+                            }
+                            self.left.entry(key).or_default().push((ts, payload));
                         }
-                        self.left.entry(key).or_default().push((ts, payload));
-                    } else {
-                        for (_, l) in self.left.get(&key).into_iter().flatten() {
-                            outbox.push_back(Item::Data(encode_joined(&key, l, &payload)));
+                        JoinSide::Right => {
+                            for (_, l) in self.left.get(&key).into_iter().flatten() {
+                                outbox.push_back(Item::Data(encode_joined(&key, l, &payload)));
+                            }
+                            self.right.entry(key).or_default().push((ts, payload));
                         }
-                        self.right.entry(key).or_default().push((ts, payload));
                     }
                 }
                 Item::Watermark(w) => {
                     if self.retention != i64::MAX {
-                        let cutoff = w - self.retention;
+                        let cutoff = w.saturating_sub(self.retention);
                         Self::evict(&mut self.left, cutoff);
                         Self::evict(&mut self.right, cutoff);
                     }
@@ -201,5 +223,21 @@ mod tests {
         );
         // L1 was evicted, so (L1, R1) never emits; only the fresh L2 joins R1.
         assert_eq!(out, vec![(b"k".to_vec(), b"L2".to_vec(), b"R1".to_vec())]);
+    }
+
+    #[test]
+    fn rejects_invalid_join_side_and_guards_retention_underflow() {
+        let mut p = JoinProcessor::new(100);
+        let out = drive(
+            &mut p,
+            vec![
+                Item::Data(encode_input(LEFT, 5, b"k", b"L1")),
+                Item::Data(encode_input(99, 5, b"k", b"BOGUS")), // invalid side must not be treated as RIGHT
+                Item::Watermark(i64::MIN),                       // must not underflow w - retention
+                Item::Watermark(0), // cutoff = 0 - 100 = -100, keeps ts=5
+                Item::Data(encode_input(RIGHT, 6, b"k", b"R1")),
+            ],
+        );
+        assert_eq!(out, vec![(b"k".to_vec(), b"L1".to_vec(), b"R1".to_vec())]);
     }
 }

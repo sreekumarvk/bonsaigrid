@@ -24,12 +24,18 @@ mod eval;
 pub mod index;
 pub mod json;
 pub mod sql;
-pub use eval::eval;
+pub use eval::{eval, CompiledPredicate};
 
 use serialization::compact::{FieldExtractor, FieldValue};
 use serialization::schema::SchemaService;
 
+const MAX_DEPTH: usize = 64;
+const MAX_COLLECTION_ELEMENTS: i32 = 4096;
+
 pub fn field_value_partition_id(val: &FieldValue, partition_count: i32) -> i32 {
+    if partition_count <= 0 {
+        return 0;
+    }
     let mut payload = Vec::new();
     match val {
         FieldValue::Str(s) => {
@@ -84,10 +90,14 @@ where
             page_size,
             iteration_type: _,
         } => {
+            if *page < 0 || *page_size <= 0 {
+                return Vec::new();
+            }
             let mut matched: Vec<(Vec<u8>, Vec<u8>)> = if let Some(inner_pred) = inner {
+                let compiled = CompiledPredicate::compile(inner_pred);
                 entries
                     .into_iter()
-                    .filter(|(_, v)| eval(inner_pred, v, schemas, ex))
+                    .filter(|(_, v)| compiled.matches(v, schemas, ex))
                     .collect()
             } else {
                 entries.into_iter().collect()
@@ -96,27 +106,33 @@ where
             // Sort matched entries lexicographically by key as a stable, zero-allocation sorted order.
             matched.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let start = (*page as usize * *page_size as usize).min(matched.len());
-            let end = (start + *page_size as usize).min(matched.len());
+            let page_u = *page as usize;
+            let size_u = *page_size as usize;
+            let start = page_u.saturating_mul(size_u).min(matched.len());
+            let end = start.saturating_add(size_u).min(matched.len());
             matched[start..end].to_vec()
         }
         Predicate::Partition {
             partition_id,
             target,
         } => {
+            let compiled = CompiledPredicate::compile(target);
             entries
                 .into_iter()
                 .filter(|(k, _)| {
                     let p = serialization::partition_id(k, 271); // PARTITION_COUNT = 271
                     p == *partition_id
                 })
-                .filter(|(_, v)| eval(target, v, schemas, ex))
+                .filter(|(_, v)| compiled.matches(v, schemas, ex))
                 .collect()
         }
-        other => entries
-            .into_iter()
-            .filter(|(_, v)| eval(other, v, schemas, ex))
-            .collect(),
+        other => {
+            let compiled = CompiledPredicate::compile(other);
+            entries
+                .into_iter()
+                .filter(|(_, v)| compiled.matches(v, schemas, ex))
+                .collect()
+        }
     }
 }
 
@@ -129,7 +145,6 @@ const CLASS_GREATER_LESS: i32 = 4;
 const CLASS_LIKE: i32 = 5;
 const CLASS_ILIKE: i32 = 6;
 const CLASS_IN: i32 = 7;
-#[allow(dead_code)]
 const CLASS_INSTANCEOF: i32 = 8;
 const CLASS_NOTEQUAL: i32 = 9;
 const CLASS_NOT: i32 = 10;
@@ -207,25 +222,34 @@ pub enum Predicate {
 
 /// Decode a predicate from its full `Data` blob (8-byte header + IDS body).
 pub fn decode(data: &[u8]) -> Predicate {
+    if data.len() < 8 {
+        return Predicate::MatchNone;
+    }
     let mut cur = Cur { b: data, pos: 8 };
     // The serializer type lives in the Data header at [4..8].
     if serialization::type_id(data) != TYPE_IDS {
         return Predicate::MatchNone;
     }
-    decode_ids(&mut cur).unwrap_or(Predicate::MatchNone)
+    decode_ids(&mut cur, 0).unwrap_or(Predicate::MatchNone)
 }
 
 /// Decode a child written via `writeObject`: `[type i32][body]`.
-fn decode_object(c: &mut Cur) -> Option<Predicate> {
+fn decode_object(c: &mut Cur, depth: usize) -> Option<Predicate> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     let ty = c.i32()?;
     if ty != TYPE_IDS {
         return Some(Predicate::MatchNone);
     }
-    decode_ids(c)
+    decode_ids(c, depth + 1)
 }
 
 /// Decode an IDS body positioned at the `identified` byte.
-fn decode_ids(c: &mut Cur) -> Option<Predicate> {
+fn decode_ids(c: &mut Cur, depth: usize) -> Option<Predicate> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     let _identified = c.u8()?;
     let _factory = c.i32()?; // -20 (PredicateDataSerializerHook) for the kinds we support
     let class_id = c.i32()?;
@@ -275,14 +299,19 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
         CLASS_IN => {
             let field = c.string()?;
             let len = c.i32()?;
-            if !(0..=4096).contains(&len) {
+            if !(0..=MAX_COLLECTION_ELEMENTS).contains(&len) {
                 return Some(Predicate::MatchNone);
             }
-            let mut values = Vec::with_capacity(len as usize);
-            for _ in 0..len {
+            let len_u = len as usize;
+            let mut values = Vec::with_capacity(len_u.min(256));
+            for _ in 0..len_u {
                 values.push(decode_value(c)?);
             }
             Some(Predicate::In { field, values })
+        }
+        CLASS_INSTANCEOF => {
+            let _class_name = c.string()?;
+            Some(Predicate::MatchNone)
         }
         CLASS_NOTEQUAL => {
             let field = c.string()?;
@@ -294,7 +323,7 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
             })
         }
         CLASS_NOT => {
-            let inner = decode_object(c)?;
+            let inner = decode_object(c, depth + 1)?;
             Some(Predicate::Not(Box::new(inner)))
         }
         CLASS_REGEX => {
@@ -306,12 +335,13 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
         CLASS_TRUE => Some(Predicate::True),
         CLASS_AND | CLASS_OR => {
             let count = c.i32()?;
-            if !(0..=4096).contains(&count) {
+            if !(0..=MAX_COLLECTION_ELEMENTS).contains(&count) {
                 return Some(Predicate::MatchNone);
             }
-            let mut children = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                children.push(decode_object(c)?);
+            let count_u = count as usize;
+            let mut children = Vec::with_capacity(count_u.min(256));
+            for _ in 0..count_u {
+                children.push(decode_object(c, depth + 1)?);
             }
             Some(if class_id == CLASS_AND {
                 Predicate::And(children)
@@ -321,37 +351,42 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
         }
         CLASS_PAGING => {
             let first_val = c.i32()?;
-            let inner = if first_val == -2 || first_val == 0 {
-                if first_val == -2 {
-                    Some(decode_ids(c)?)
+            let inner = if first_val == TYPE_IDS || first_val == 0 {
+                if first_val == TYPE_IDS {
+                    Some(decode_ids(c, depth + 1)?)
                 } else {
                     None
                 }
             } else {
-                if first_val > 0 {
-                    c.pos += first_val as usize;
+                if !(0..=65536).contains(&first_val) {
+                    return None;
                 }
+                let next_pos = c.pos.checked_add(first_val as usize)?;
+                if next_pos > c.b.len() {
+                    return None;
+                }
+                c.pos = next_pos;
                 let pred_ty = c.i32()?;
-                if pred_ty == -2 {
-                    Some(decode_ids(c)?)
+                if pred_ty == TYPE_IDS {
+                    Some(decode_ids(c, depth + 1)?)
                 } else {
                     None
                 }
             };
 
-            skip_object(c)?; // comparator
+            skip_object(c, depth + 1)?; // comparator
             let page = c.i32()?;
             let page_size = c.i32()?;
             let iteration_type = c.string()?;
 
             let anchor_size = c.i32()?;
-            if !(0..=4096).contains(&anchor_size) {
+            if !(0..=MAX_COLLECTION_ELEMENTS).contains(&anchor_size) {
                 return Some(Predicate::MatchNone);
             }
             for _ in 0..anchor_size {
                 let _anchor_page = c.i32()?;
-                skip_object(c)?; // key
-                skip_object(c)?; // val
+                skip_object(c, depth + 1)?; // key
+                skip_object(c, depth + 1)?; // val
             }
 
             Some(Predicate::Paging {
@@ -363,7 +398,7 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
         }
         CLASS_PARTITION => {
             let partition_key = decode_value(c)?;
-            let target = decode_object(c)?;
+            let target = decode_object(c, depth + 1)?;
             let partition_id = field_value_partition_id(&partition_key, 271);
             Some(Predicate::Partition {
                 partition_id,
@@ -374,7 +409,10 @@ fn decode_ids(c: &mut Cur) -> Option<Predicate> {
     }
 }
 
-fn skip_object(c: &mut Cur) -> Option<()> {
+fn skip_object(c: &mut Cur, depth: usize) -> Option<()> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     let ty = c.i32()?;
     match ty {
         0 => Some(()), // null
@@ -382,11 +420,7 @@ fn skip_object(c: &mut Cur) -> Option<()> {
             c.i32()?;
             Some(())
         }
-        T_LONG => {
-            c.i64()?;
-            Some(())
-        }
-        T_DOUBLE => {
+        T_LONG | T_DOUBLE => {
             c.i64()?;
             Some(())
         }
@@ -399,7 +433,7 @@ fn skip_object(c: &mut Cur) -> Option<()> {
             Some(())
         }
         TYPE_IDS => {
-            let _pred = decode_ids(c)?;
+            let _pred = decode_ids(c, depth + 1)?;
             Some(())
         }
         _ => Some(()),
@@ -432,13 +466,15 @@ impl Cur<'_> {
         Some(v)
     }
     fn i32(&mut self) -> Option<i32> {
-        let s = self.b.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
+        let end = self.pos.checked_add(4)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(i32::from_be_bytes(s.try_into().unwrap()))
     }
     fn i64(&mut self) -> Option<i64> {
-        let s = self.b.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let end = self.pos.checked_add(8)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(i64::from_be_bytes(s.try_into().unwrap()))
     }
     fn string(&mut self) -> Option<String> {
@@ -446,9 +482,9 @@ impl Cur<'_> {
         if len < 0 {
             return None;
         }
-        let len = len as usize;
-        let s = self.b.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len as usize)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(String::from_utf8_lossy(s).into_owned())
     }
 }
@@ -750,5 +786,52 @@ mod tests {
         assert_eq!(res1.len(), 5);
         assert_eq!(res1[0].0, vec![5]);
         assert_eq!(res1[4].0, vec![9]);
+    }
+
+    #[test]
+    fn adversarial_decode_depth_limit_and_paging_bounds() {
+        // Depth > MAX_DEPTH (64) nested NOT predicates must return MatchNone without stack overflow.
+        let mut payload = Vec::new();
+        for _ in 0..80 {
+            payload.push(1); // identified
+            payload.extend_from_slice(&(-20i32).to_be_bytes());
+            payload.extend_from_slice(&CLASS_NOT.to_be_bytes());
+            payload.extend_from_slice(&TYPE_IDS.to_be_bytes());
+        }
+        payload.push(1);
+        payload.extend_from_slice(&(-20i32).to_be_bytes());
+        payload.extend_from_slice(&CLASS_TRUE.to_be_bytes());
+
+        let mut blob = vec![0u8; 4];
+        blob.extend_from_slice(&TYPE_IDS.to_be_bytes());
+        blob.extend_from_slice(&payload);
+        assert_eq!(decode(&blob), Predicate::MatchNone);
+
+        // Negative Paging first_val / out-of-bounds jump must return MatchNone.
+        let mut paging = vec![0u8; 4];
+        paging.extend_from_slice(&TYPE_IDS.to_be_bytes());
+        paging.push(1);
+        paging.extend_from_slice(&(-20i32).to_be_bytes());
+        paging.extend_from_slice(&CLASS_PAGING.to_be_bytes());
+        paging.extend_from_slice(&i32::MAX.to_be_bytes());
+        assert_eq!(decode(&paging), Predicate::MatchNone);
+
+        // Negative / overflow page & page_size in scan() must return empty safely.
+        let schemas = SchemaService::new();
+        let ex = serialization::compact::CompactExtractor;
+        let entries = vec![(vec![1], vec![])];
+        for (page, page_size) in [(-1, 5), (0, 0), (0, -5), (i32::MAX, i32::MAX)] {
+            let p = Predicate::Paging {
+                inner: None,
+                page,
+                page_size,
+                iteration_type: "KEY".into(),
+            };
+            assert!(scan(&p, entries.clone(), &schemas, &ex).is_empty());
+        }
+
+        // Partition id with <= 0 partition_count must not panic.
+        assert_eq!(field_value_partition_id(&FieldValue::I32(42), 0), 0);
+        assert_eq!(field_value_partition_id(&FieldValue::I32(42), -1), 0);
     }
 }

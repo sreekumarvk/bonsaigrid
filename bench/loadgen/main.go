@@ -39,6 +39,7 @@ type Stage struct {
 	// open-loop mode only (zero in closed-loop):
 	TargetRate  int     `json:"target_rate,omitempty"`  // offered ops/sec
 	AchievedRPS float64 `json:"achieved_rps,omitempty"` // ops/sec actually sustained
+	Dropped     int64   `json:"dropped,omitempty"`      // offered ops shed at worker saturation
 	Hits        int64   `json:"hits,omitempty"`         // GETs that returned the expected value
 	Misses      int64   `json:"misses,omitempty"`       // GETs of a not-yet-written key
 }

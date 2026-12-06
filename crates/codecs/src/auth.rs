@@ -19,27 +19,27 @@ pub struct AuthRequest {
     pub routing_mode: u8,
 }
 
-pub fn decode_request(frames: &[Frame]) -> AuthRequest {
-    let initial = &frames[0].content;
-    let serialization_version = initial[33];
-    let routing_mode = if initial.len() > 34 { initial[34] } else { 0 };
+pub fn decode_request(frames: &[Frame]) -> Option<AuthRequest> {
+    let initial = &frames.first()?.content;
+    let serialization_version = *initial.get(33)?;
+    let routing_mode = initial.get(34).copied().unwrap_or(0);
     // Var-frames: each nullable field is exactly one frame, so positions are fixed:
     // [1]=clusterName [2]=username [3]=password [4]=clientType ...
-    let nullable = |f: &Frame| {
+    let nullable = |f: &Frame| -> Option<Option<String>> {
         if f.is_null() {
-            None
+            Some(None)
         } else {
-            Some(decode_string(f))
+            Some(Some(decode_string(f).ok()?))
         }
     };
-    AuthRequest {
-        cluster_name: decode_string(&frames[1]),
-        username: nullable(&frames[2]),
-        password: nullable(&frames[3]),
-        client_type: decode_string(&frames[4]),
+    Some(AuthRequest {
+        cluster_name: decode_string(frames.get(1)?).ok()?,
+        username: nullable(frames.get(2)?)?,
+        password: nullable(frames.get(3)?)?,
+        client_type: decode_string(frames.get(4)?).ok()?,
         serialization_version,
         routing_mode,
-    }
+    })
 }
 
 /// Member tuple: (uuid, host, port, lite, version(major,minor,patch)).

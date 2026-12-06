@@ -17,7 +17,7 @@
 use crate::cluster_coordinator::Coordinator;
 use crate::events::EventBroker;
 use crate::handlers::PARTITION_COUNT;
-use crate::member_thread::{ClusterEvent, MemberHandler, MemberJob};
+use crate::member_thread::{ClusterEvent, MemberHandler, MemberHandlerArgs, MemberJob};
 use crate::membership::{Cluster, MemberInfo};
 use member::transport::{Handler, Peers};
 use member::wire::Msg;
@@ -99,6 +99,12 @@ pub(crate) struct SimCluster {
     rng: Rng,
     /// Directional cut links `(from, to)` — models network partitions.
     cut: HashSet<(usize, usize)>,
+    /// Targeted per-link drop counters `(from, to) -> remaining_drops`.
+    targeted_drops: HashMap<(usize, usize), usize>,
+    /// Random packet drop percentage `0..=100`.
+    drop_pct: u64,
+    /// Total messages dropped by `drop_pct` or `targeted_drops`.
+    dropped_count: u64,
     /// Messages arrive in `1..=max_latency` ticks; >1 induces reordering.
     max_latency: u64,
     next_op: u64,
@@ -137,16 +143,16 @@ impl SimCluster {
             let (ev_tx, ev_rx) = spsc::channel::<ClusterEvent>(4096);
             let coord = Coordinator::new(base.clone(), (1, i as i64 + 1), hb_interval, hb_timeout);
             let peers: Peers = Rc::new(RefCell::new(HashMap::new()));
-            let handler = MemberHandler::new(
-                store.clone(),
-                broker.clone(),
-                job_rx,
+            let handler = MemberHandler::new(MemberHandlerArgs {
+                store: store.clone(),
+                broker: broker.clone(),
+                rx: job_rx,
                 coord,
-                ev_tx,
-                true,
+                events: ev_tx,
+                merge_latest: true,
                 peers,
-                i,
-            );
+                self_index: i,
+            });
             nodes.push(Node {
                 handler,
                 job_tx,
@@ -163,6 +169,9 @@ impl SimCluster {
             seq: 0,
             rng: Rng::new(seed),
             cut: HashSet::new(),
+            targeted_drops: HashMap::new(),
+            drop_pct: 0,
+            dropped_count: 0,
             max_latency: 1,
             next_op: 1,
             next_conn: 1,
@@ -186,6 +195,30 @@ impl SimCluster {
                 self.cut.insert((y, x));
             }
         }
+    }
+
+    /// Heal previously severed links between the two groups (both directions).
+    pub(crate) fn heal(&mut self, a: &[usize], b: &[usize]) {
+        for &x in a {
+            for &y in b {
+                self.cut.remove(&(x, y));
+                self.cut.remove(&(y, x));
+            }
+        }
+    }
+
+    /// Set probabilistic packet drop rate in percent (`0..=100`).
+    pub(crate) fn set_drop_rate(&mut self, pct: u64) {
+        self.drop_pct = pct.min(100);
+    }
+
+    /// Drop the next `count` messages sent along link `from -> to`.
+    pub(crate) fn drop_next_from(&mut self, from: usize, to: usize, count: usize) {
+        *self.targeted_drops.entry((from, to)).or_insert(0) += count;
+    }
+
+    pub(crate) fn dropped_count(&self) -> u64 {
+        self.dropped_count
     }
 
     /// Set the maximum per-message delivery latency in ticks (>1 reorders).
@@ -239,15 +272,23 @@ impl SimCluster {
     }
 
     /// Step until the ticket's deferred response is delivered, or give up after
-    /// `max_ticks`. Returns whether it acked.
+    /// `max_ticks`. Returns whether it succeeded (`ok:...`, not a TimeoutException).
     pub(crate) fn run_until_acked(&mut self, t: &Ticket, max_ticks: u64) -> bool {
+        self.run_until_delivery(t, max_ticks)
+            .is_some_and(|b| b.starts_with(b"ok:"))
+    }
+
+    /// Step until any deferred payload (success or TimeoutException) lands on
+    /// `t.conn`, or `None` after `max_ticks`.
+    pub(crate) fn run_until_delivery(&mut self, t: &Ticket, max_ticks: u64) -> Option<Vec<u8>> {
         for _ in 0..max_ticks {
             self.step();
-            if !self.nodes[t.owner].broker.drain(t.conn).is_empty() {
-                return true;
+            let mut drained = self.nodes[t.owner].broker.drain(t.conn);
+            if !drained.is_empty() {
+                return Some(drained.remove(0));
             }
         }
-        false
+        None
     }
 
     // ---- client operations --------------------------------------------------
@@ -273,6 +314,7 @@ impl SimCluster {
         }
         // Owner applies locally, then hands the mutation to its member thread.
         self.nodes[owner].store.put(map, key.to_vec(), val.to_vec());
+        let stamp = self.nodes[owner].store.next_stamp();
         let op_id = self.next_op;
         self.next_op += 1;
         let conn = self.next_conn;
@@ -283,6 +325,7 @@ impl SimCluster {
             key: key.to_vec(),
             value: val.to_vec(),
             ttl_ms: 0,
+            stamp,
         };
         let job = MemberJob::Replicate {
             partition,
@@ -290,6 +333,7 @@ impl SimCluster {
             msg,
             conn_id: conn,
             response: format!("ok:{conn}").into_bytes(),
+            sync_gate: None,
         };
         let _ = self.nodes[owner].job_tx.push(job);
         Ok(Ticket { conn, owner })
@@ -302,6 +346,17 @@ impl SimCluster {
     }
 
     // ---- reads / introspection ---------------------------------------------
+
+    /// Owner-only read (strictly reads from the partition's current primary
+    /// owner in `self.route`, never falling back to backup copies).
+    pub(crate) fn read_owner(&self, map: &str, key: &[u8]) -> Option<Vec<u8>> {
+        let partition = serialization::partition_id(key, PARTITION_COUNT);
+        let owner = self.route.owner_of(partition);
+        if !self.nodes[owner].alive {
+            return None;
+        }
+        self.nodes[owner].store.get(map, key)
+    }
 
     /// The value on any *alive* member — the durability check (no acked write
     /// may vanish from the whole live cluster).
@@ -343,6 +398,17 @@ impl SimCluster {
             if to == from || to >= self.nodes.len() || !self.linked(from, to) {
                 continue;
             }
+            if let Some(rem) = self.targeted_drops.get_mut(&(from, to)) {
+                if *rem > 0 {
+                    *rem -= 1;
+                    self.dropped_count += 1;
+                    continue;
+                }
+            }
+            if self.drop_pct > 0 && self.rng.below(100) < self.drop_pct {
+                self.dropped_count += 1;
+                continue;
+            }
             let latency = 1 + self.rng.below(self.max_latency);
             let seq = self.seq;
             self.seq += 1;
@@ -377,16 +443,20 @@ mod tests {
     fn distributed_sql_count_scatters_gathers_and_merges() {
         let mut sim = SimCluster::new(3, 1, 2, 0x5017);
         settle(&mut sim);
-        // Rows placed directly in each member's store (COUNT(*) needs no field
-        // extraction): 20 + 15 + 8 = 43 across the cluster.
-        for (node, n) in [(0usize, 20u32), (1, 15), (2, 8)] {
-            for k in 0..n {
-                sim.nodes[node].store.put_ttl(
-                    "m",
-                    format!("{node}-{k}").into_bytes(),
-                    b"v".to_vec(),
-                    0,
-                );
+        // Place 43 distinct keys on their primary owners AND duplicate copies on
+        // each partition's backup node. Primary-only sql_local must count 43,
+        // never double-counting backup replicas (which would yield 86).
+        for k in 0..43u32 {
+            let key = query::json::string_data(&format!("sql-k-{k}"));
+            let p = serialization::partition_id(&key, PARTITION_COUNT);
+            let owner = sim.route.owner_of(p);
+            sim.nodes[owner]
+                .store
+                .put_ttl("m", key.clone(), b"v".to_vec(), 0);
+            for b in sim.route.backups_of(p) {
+                sim.nodes[b]
+                    .store
+                    .put_ttl("m", key.clone(), b"v".to_vec(), 0);
             }
         }
         let conn = 77;
@@ -405,7 +475,7 @@ mod tests {
         // The merged COUNT(*) row carries the cluster-wide total "43".
         assert!(
             delivered[0].windows(2).any(|w| w == b"43"),
-            "COUNT(*) merged across all three members to 43"
+            "COUNT(*) merged across all three members to 43 without backup double-count"
         );
     }
 
@@ -552,22 +622,134 @@ mod tests {
         }
     }
 
-    /// Bonus — the harness itself under a lossy, reordering network: durability
-    /// must still hold with delayed and dropped messages, proving the retries /
-    /// ack tracking converge (and that the sim is deterministic under a seed).
+    /// Bonus — the harness itself under a lossy, reordering network: packet
+    /// drops + reordering still allow heartbeat liveness, acked migration
+    /// retries, and owner-only reads to converge deterministically.
     #[test]
     fn writes_survive_lossy_reordering_network() {
         let mut sim = SimCluster::new(3, 1, 2, 0x1234);
         sim.set_latency(4); // 1..=4 tick delivery → reordering
+        sim.set_drop_rate(20); // 20% random packet drops
         settle(&mut sim);
 
-        let t = sim
-            .client_put("m", b"k", b"v")
-            .expect("cluster accepts write");
+        let mut keys = Vec::new();
+        for i in 0..10 {
+            let k = query::json::string_data(&format!("lossy-{i}"));
+            let v = format!("val-{i}");
+            let t = sim
+                .client_put("m", &k, v.as_bytes())
+                .expect("cluster accepts write");
+            if sim.run_until_acked(&t, 60) {
+                keys.push((k, v));
+            }
+        }
         assert!(
-            sim.run_until_acked(&t, 200),
-            "write never acked under a delayed/reordering network"
+            sim.dropped_count() > 0,
+            "lossy network must actually drop packets"
         );
-        assert_eq!(sim.read_any_alive("m", b"k"), Some(b"v".to_vec()));
+        assert!(!keys.is_empty(), "some writes ack despite 20% drops");
+        for (k, v) in &keys {
+            assert_eq!(sim.read_owner("m", k), Some(v.as_bytes().to_vec()));
+        }
+
+        // Kill node 0 and let survivors re-replicate under 20% packet drops.
+        sim.kill(0);
+        sim.run(120);
+        sim.refresh_route_from(1);
+        for (k, v) in &keys {
+            assert_eq!(
+                sim.read_owner("m", k),
+                Some(v.as_bytes().to_vec()),
+                "owner-only read must observe acked write {k:?} after failover under packet loss"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_only_reads_and_targeted_drop_timeout_and_recovery() {
+        let mut sim = SimCluster::new(3, 1, 2, 0xCAFE);
+        settle(&mut sim);
+
+        // Pick a Data-framed key owned by node 0, backed by node 1.
+        let key = (0..1000)
+            .map(|i| query::json::string_data(&format!("owner-k-{i}")))
+            .find(|k| {
+                let p = serialization::partition_id(k, PARTITION_COUNT);
+                sim.route.owner_of(p) == 0 && sim.route.backups_of(p) == vec![1]
+            })
+            .unwrap();
+
+        // 1) Initial write succeeds and lands on owner 0 and backup 1.
+        let t1 = sim.client_put("m", &key, b"v1").unwrap();
+        assert!(sim.run_until_acked(&t1, 50));
+        assert_eq!(sim.read_owner("m", &key), Some(b"v1".to_vec()));
+
+        // 2) Drop the backup replication packet to node 1: owner has v2, backup
+        //    still holds stale v1. Owner-only read must return v2 (no stale
+        //    backup leakage), AND client must NOT receive a fake success ack.
+        sim.drop_next_from(0, 1, 1);
+        let t2 = sim.client_put("m", &key, b"v2").unwrap();
+        // Run briefly: owner has v2, backup still has stale v1.
+        sim.run(10);
+        assert_eq!(sim.read_owner("m", &key), Some(b"v2".to_vec()));
+        assert_eq!(sim.nodes[1].store.get("m", &key), Some(b"v1".to_vec()));
+        assert!(
+            !sim.run_until_acked(&t2, 100),
+            "dropped backup must not produce a fake ok ack"
+        );
+
+        // 3) Now write v3 with no drops; failover node 0 -> node 1 must retain v3
+        //    and re-replicate to node 2 even with a targeted migration drop!
+        let t3 = sim.client_put("m", &key, b"v3").unwrap();
+        assert!(sim.run_until_acked(&t3, 50));
+        // Drop first 2 migration/heartbeat packets from 1 -> 2, forcing migration retry.
+        sim.drop_next_from(1, 2, 2);
+        sim.kill(0);
+        sim.run(80);
+        sim.refresh_route_from(1);
+        assert_eq!(sim.read_owner("m", &key), Some(b"v3".to_vec()));
+        assert_eq!(
+            sim.nodes[2].store.get("m", &key),
+            Some(b"v3".to_vec()),
+            "re-replication to fresh backup 2 must recover via acked migration retry"
+        );
+    }
+
+    #[test]
+    fn split_brain_heal_converges_and_migrates_in_sim() {
+        let quorum = crate::membership::default_quorum(3);
+        let mut sim = SimCluster::new(3, 1, quorum, 0x4EA1);
+        settle(&mut sim);
+
+        sim.partition(&[0, 1], &[2]);
+        sim.run(40);
+        assert!(sim.accepts_writes(0));
+        assert!(!sim.accepts_writes(2));
+
+        // Write a Data-framed key whose natural owner in a 3-node ring is node 2 (served by 0 during split).
+        let key2 = (0..1000)
+            .map(|i| query::json::string_data(&format!("heal-k-{i}")))
+            .find(|k| {
+                let p = serialization::partition_id(k, PARTITION_COUNT);
+                sim.route.owner_of(p) == 2
+            })
+            .unwrap();
+        sim.refresh_route_from(0);
+        let t = sim.client_put("m", &key2, b"during-split").unwrap();
+        assert!(sim.run_until_acked(&t, 40));
+
+        // Heal the network partition and let coordinator + migration converge.
+        sim.heal(&[0, 1], &[2]);
+        sim.run(60);
+
+        assert_eq!(sim.live_count(0), 3);
+        assert_eq!(sim.live_count(1), 3);
+        assert_eq!(sim.live_count(2), 3);
+        sim.refresh_route_from(0);
+        assert_eq!(
+            sim.read_owner("m", &key2),
+            Some(b"during-split".to_vec()),
+            "healed node 2 must receive migrated data and serve owner-only reads"
+        );
     }
 }

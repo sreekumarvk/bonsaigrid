@@ -13,10 +13,13 @@ fn produce_then_consume() {
 
     let mut found = false;
     for _ in 0..20 {
-        if source.poll(500).iter().any(|r| r == b"hello-rskafka") {
+        let recs = source.poll(500).expect("poll");
+        if recs.iter().any(|r| r == b"hello-rskafka") {
+            source.commit();
             found = true;
             break;
         }
     }
     assert!(found, "did not consume the produced message");
+    assert!(source.committed_offset() > 0, "committed offset advanced");
 }

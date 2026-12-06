@@ -1,5 +1,6 @@
+use std::fs::OpenOptions;
 use std::path::PathBuf;
-use wan::{WanOp, WanQueue, WanRecord};
+use wan::{decode_msg, WanMsg, WanOp, WanQueue, WanRecord};
 
 fn tmp(name: &str) -> PathBuf {
     let mut d = std::env::temp_dir();
@@ -92,10 +93,10 @@ fn reclaim_compacts_records_confirmed_by_all_targets() {
         for i in 1..=6 {
             q.append(&rec(i, "k")).unwrap();
         }
-        // Only "a" has acked → the reclaim floor is pinned at "b" (0).
+        // Only "a" has acked -> the reclaim floor is pinned at "b" (0).
         q.ack_target("a", 4).unwrap();
         assert_eq!(q.reclaim().unwrap(), 0, "a lagging target blocks reclaim");
-        // Both confirm through 4 → 1..=4 are reclaimable; 5,6 retained.
+        // Both confirm through 4 -> 1..=4 are reclaimable; 5,6 retained.
         q.ack_target("b", 4).unwrap();
         assert_eq!(q.reclaim().unwrap(), 4);
         assert_eq!(
@@ -129,5 +130,96 @@ fn reclaim_compacts_records_confirmed_by_all_targets() {
             .collect::<Vec<_>>(),
         vec![7]
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn open_truncates_torn_tail_before_further_appends() {
+    let dir = tmp("torn-tail");
+    {
+        let mut q = WanQueue::open(&dir).unwrap();
+        q.append(&rec(1, "k1")).unwrap();
+        q.append(&rec(2, "k2")).unwrap();
+    }
+    let log_path = dir.join("records.log");
+    let full = std::fs::metadata(&log_path).unwrap().len();
+    let f = OpenOptions::new().write(true).open(&log_path).unwrap();
+    f.set_len(full - 5).unwrap();
+    drop(f);
+
+    let mut q2 = WanQueue::open(&dir).unwrap();
+    assert_eq!(q2.unacked().len(), 1);
+    assert_eq!(q2.append(&rec(3, "k3")).unwrap(), 2);
+    drop(q2);
+
+    let q3 = WanQueue::open(&dir).unwrap();
+    let keys: Vec<Vec<u8>> = q3.unacked().into_iter().map(|(_, r)| r.key).collect();
+    assert_eq!(keys, vec![b"k1".to_vec(), b"k3".to_vec()]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn set_targets_prunes_removed_and_drop_oldest_avoids_default_target() {
+    let dir = tmp("drop-oldest");
+    let targets = ["a".to_string(), "b".to_string()];
+    let mut q = WanQueue::open(&dir).unwrap();
+    q.set_targets(&targets);
+    for i in 1..=10 {
+        q.append(&rec(i, &format!("k{i}"))).unwrap();
+    }
+    let initial_bytes = q.bytes();
+    // Drop oldest down to half the size.
+    let dropped = q.drop_oldest_for_limit(initial_bytes / 2).unwrap();
+    assert!(dropped >= 1);
+    assert!(q.bytes() < initial_bytes / 2);
+    // Default target "" was NOT added; min_acked reflects real targets.
+    assert!(q.min_acked() >= dropped as u64);
+
+    // Pruning removed target "b" unblocks reclaim when only "a" remains.
+    q.ack_target("a", 10).unwrap();
+    assert_eq!(q.reclaim().unwrap(), 0, "b still blocks reclaim");
+    q.set_targets(&["a".to_string()]);
+    assert!(q.reclaim().unwrap() > 0, "pruning b unblocks reclaim");
+    assert_eq!(q.min_acked(), 10);
+
+    // Zero-clone encode_batch_for works cleanly.
+    q.append(&rec(11, "k11")).unwrap();
+    let (up_to, wire) = q.encode_batch_for("a", 0, 8).unwrap();
+    assert_eq!(up_to, 11);
+    let WanMsg::Batch { up_to_seq, records } = decode_msg(&wire).unwrap() else {
+        panic!("expected batch");
+    };
+    assert_eq!(up_to_seq, 11);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, b"k11");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn crash_during_reclaim_after_previous_full_reclaim_preserves_unacked_records() {
+    let dir = tmp("reclaim-crash-empty-base");
+    let targets = ["a".to_string()];
+    {
+        let mut q = WanQueue::open(&dir).unwrap();
+        q.set_targets(&targets);
+        let s1 = q.append(&rec(1, "k1")).unwrap();
+        q.ack_target("a", s1).unwrap();
+        // Full reclaim leaves base = (1, exp_len=0, exp_crc=0).
+        assert_eq!(q.reclaim().unwrap(), 1);
+        // Append unacked k2 into records.log.
+        q.append(&rec(2, "k2")).unwrap();
+    }
+    // Simulate a crash right after creating an empty `records.tmp` during a later
+    // reclaim (before writing remaining entries or updating `base`).
+    std::fs::File::create(dir.join("records.tmp")).unwrap();
+
+    let q2 = WanQueue::open(&dir).unwrap();
+    let unacked = q2.unacked_for("a");
+    assert_eq!(
+        unacked.len(),
+        1,
+        "unacked record k2 must not be wiped by stale empty base metadata"
+    );
+    assert_eq!(unacked[0].1.key, b"k2");
     std::fs::remove_dir_all(&dir).ok();
 }

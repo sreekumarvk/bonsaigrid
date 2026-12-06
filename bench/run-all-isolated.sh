@@ -42,6 +42,8 @@ WARMUP_SECS="${WARMUP_SECS:-2}"
 HZ_CONNS="${HZ_CONNS:-128}"
 MAP_NAME="${MAP_NAME:-bench}"
 MC_MEM_MB="${MC_MEM_MB:-4096}"
+REDIS_IO_THREADS="${REDIS_IO_THREADS:-1}"
+REDIS_IO_THREADS_DO_READS="${REDIS_IO_THREADS_DO_READS:-yes}"
 SAMPLE_MS="${SAMPLE_MS:-250}"        # server cgroup CPU/mem sampling interval
 
 DOCKER="${DOCKER:-docker}"
@@ -217,10 +219,15 @@ start_backend() {
         "$IMG_MEMCACHED" memcached -m "$MC_MEM_MB" -p "$P_MC" -t "$SERVER_NCPU" >/dev/null || die "memcached start failed"
       wait_port 127.0.0.1 "$P_MC" 30 || die "memcached did not open :$P_MC" ;;
     redis)
-      log "redis      cpuset=$SERVER_CPUS mem=$SERVER_MEM"
+      log "redis      cpuset=$SERVER_CPUS mem=$SERVER_MEM io-threads=$REDIS_IO_THREADS"
+      local redis_args=(--port "$P_REDIS" --save '' --appendonly no)
+      if [ "$REDIS_IO_THREADS" -gt 1 ] 2>/dev/null; then
+        redis_args+=(--io-threads "$REDIS_IO_THREADS")
+        [ "$REDIS_IO_THREADS_DO_READS" = "yes" ] && redis_args+=(--io-threads-do-reads yes)
+      fi
       $DOCKER run -d --name bench_redis --network host \
         --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
-        "$IMG_REDIS" redis-server --port "$P_REDIS" --save '' --appendonly no >/dev/null || die "redis start failed"
+        "$IMG_REDIS" redis-server "${redis_args[@]}" >/dev/null || die "redis start failed"
       wait_port 127.0.0.1 "$P_REDIS" 30 || die "redis did not open :$P_REDIS" ;;
     hazelcast)
       log "hazelcast  cpuset=$SERVER_CPUS mem=$SERVER_MEM (JVM boot ~20s)"

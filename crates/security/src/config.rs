@@ -78,11 +78,11 @@ pub fn load_provider(json: &str) -> Result<StaticIdentityProvider, ConfigError> 
         principals.insert(pj.name.clone(), (cred, principal));
     }
 
-    // With principals configured, unauthenticated access resolves to an empty
-    // (deny-everything) anonymous principal, and auth is required.
+    // With principals configured, unauthenticated access resolves to the
+    // unauthenticated (deny-everything) principal, and auth is required.
     Ok(StaticIdentityProvider::new(
         principals,
-        Arc::new(Principal::empty("anonymous")),
+        Arc::new(Principal::unauthenticated()),
         true,
     ))
 }
@@ -141,6 +141,21 @@ mod tests {
         assert!(matches!(
             load_provider(&json),
             Err(ConfigError::BadPermission(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_weak_pbkdf2_iterations() {
+        let salt = [4u8; 16];
+        let hash = hash_password(b"pw", &salt, 10_000);
+        let json = format!(
+            r#"{{"principals":[{{"name":"x","credential":{{"salt_hex":"{}","hash_hex":"{}","iterations":10000}}}}]}}"#,
+            bytes_to_hex(&salt),
+            bytes_to_hex(&hash),
+        );
+        assert!(matches!(
+            load_provider(&json),
+            Err(ConfigError::BadCredential(_))
         ));
     }
 }

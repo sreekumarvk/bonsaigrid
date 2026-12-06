@@ -22,6 +22,14 @@ pub enum ResourceType {
     Sql,
     Job,
     Cluster,
+    Cache,
+    ReplicatedMap,
+    FlakeId,
+    Txn,
+    Executor,
+    Cp,
+    Jet,
+    Hll,
 }
 
 impl ResourceType {
@@ -40,6 +48,14 @@ impl ResourceType {
             "sql" => ResourceType::Sql,
             "job" => ResourceType::Job,
             "cluster" => ResourceType::Cluster,
+            "cache" => ResourceType::Cache,
+            "replicatedmap" | "replicated_map" => ResourceType::ReplicatedMap,
+            "flakeid" | "flake_id" | "flakeidgenerator" => ResourceType::FlakeId,
+            "txn" | "transaction" => ResourceType::Txn,
+            "executor" => ResourceType::Executor,
+            "cp" | "cp_subsystem" => ResourceType::Cp,
+            "jet" => ResourceType::Jet,
+            "hll" | "cardinalityestimator" | "cardinality_estimator" => ResourceType::Hll,
             _ => return None,
         })
     }
@@ -207,6 +223,20 @@ mod tests {
     fn parse_tokens() {
         assert_eq!(ResourceType::parse("Map"), Some(ResourceType::Map));
         assert_eq!(ResourceType::parse("queue"), Some(ResourceType::Queue));
+        assert_eq!(ResourceType::parse("cache"), Some(ResourceType::Cache));
+        assert_eq!(
+            ResourceType::parse("replicatedMap"),
+            Some(ResourceType::ReplicatedMap)
+        );
+        assert_eq!(ResourceType::parse("flakeid"), Some(ResourceType::FlakeId));
+        assert_eq!(ResourceType::parse("txn"), Some(ResourceType::Txn));
+        assert_eq!(
+            ResourceType::parse("executor"),
+            Some(ResourceType::Executor)
+        );
+        assert_eq!(ResourceType::parse("cp"), Some(ResourceType::Cp));
+        assert_eq!(ResourceType::parse("jet"), Some(ResourceType::Jet));
+        assert_eq!(ResourceType::parse("hll"), Some(ResourceType::Hll));
         assert_eq!(ResourceType::parse("bogus"), None);
         let set = ActionSet::parse_list(&["read".into(), "put".into()]).unwrap();
         assert!(

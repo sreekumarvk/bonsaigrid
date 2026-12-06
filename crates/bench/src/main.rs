@@ -5,6 +5,10 @@
 //!   bench latency [n]            sequential put+get round-trips; reports ops/sec + p50/p99
 //!   bench load <count> <valsz>   insert <count> entries of <valsz> bytes, then idle-exit
 //!                                (the caller samples server RSS while entries are resident)
+//!   bench concurrent <c> <ops>   c connections running sequential put+get pairs
+//!   bench verify [n] [sz] [ttl] [put|set]
+//!                                write n unique keys and read them back (exits 1 on failure)
+//!   bench ladder [secs] [valsz]  closed-loop raw-protocol concurrency ladder (JSON to stdout)
 //!
 //! Address defaults to 127.0.0.1:5701; override with BENCH_ADDR.
 
@@ -78,9 +82,13 @@ impl Client {
             string_frame(name),
             data_frame(key),
         ]);
-        frames
-            .get(1)
-            .and_then(|f| if f.is_null() { None } else { Some(f.content.clone()) })
+        frames.get(1).and_then(|f| {
+            if f.is_null() {
+                None
+            } else {
+                Some(f.content.clone())
+            }
+        })
     }
 
     fn authenticate(&mut self) {
@@ -254,8 +262,16 @@ fn run_stage(addr: &str, level: usize, dur: Duration, valsz: usize) -> (Vec<u64>
     (all_sets, all_gets)
 }
 
-/// Staged throughput+latency ladder, emitting the same JSON shape as the Go
-/// loadgen so the results drop straight into the dashboard.
+/// Staged closed-loop throughput+latency ladder, emitting the same JSON shape as
+/// the Go loadgen (`combined.json`) so results drop straight into the dashboard.
+///
+/// Caveats:
+/// - Closed-loop sequential `MapPut` (65792) + `MapGet` (66048) per worker
+///   connection (bounded 4096-keyspace per thread), NOT open-loop capacity.
+/// - `set.rps` / `get.rps` report each op's individual rate (`sets.len() / secs`);
+///   total round-trip operations/sec across both ops is `set.rps + get.rps`.
+/// - Emits `"set"` as the JSON field name to match the Go loadgen schema even
+///   though `MapPut` (65792) is used here.
 fn ladder_bench(addr: &str, levels: &[usize], stage: Duration, valsz: usize) {
     // Warmup (discarded).
     let _ = run_stage(addr, 16, Duration::from_secs(2), valsz);
@@ -271,23 +287,33 @@ fn ladder_bench(addr: &str, levels: &[usize], stage: Duration, valsz: usize) {
         let s_rps = sets.len() as f64 / secs;
         let g_rps = gets.len() as f64 / secs;
         eprintln!(
-            "level={} set: {:.0} rps p99={}us | get: {:.0} rps p99={}us | n={}",
+            "level={} put: {:.0} rps p99={}us p99.9={}us | get: {:.0} rps p99={}us p99.9={}us | n={}",
             level,
             s_rps,
             percentile(&sets, 0.99),
+            percentile(&sets, 0.999),
             g_rps,
             percentile(&gets, 0.99),
+            percentile(&gets, 0.999),
             sets.len()
         );
         let set_json = format!(
-            "{{ \"op\": \"set\", \"count\": {}, \"rps\": {:.2}, \"p50_us\": {}, \"p90_us\": {}, \"p99_us\": {} }}",
-            sets.len(), s_rps,
-            percentile(&sets, 0.50), percentile(&sets, 0.90), percentile(&sets, 0.99),
+            "{{ \"op\": \"set\", \"count\": {}, \"rps\": {:.2}, \"p50_us\": {}, \"p90_us\": {}, \"p99_us\": {}, \"p999_us\": {} }}",
+            sets.len(),
+            s_rps,
+            percentile(&sets, 0.50),
+            percentile(&sets, 0.90),
+            percentile(&sets, 0.99),
+            percentile(&sets, 0.999),
         );
         let get_json = format!(
-            "{{ \"op\": \"get\", \"count\": {}, \"rps\": {:.2}, \"p50_us\": {}, \"p90_us\": {}, \"p99_us\": {} }}",
-            gets.len(), g_rps,
-            percentile(&gets, 0.50), percentile(&gets, 0.90), percentile(&gets, 0.99),
+            "{{ \"op\": \"get\", \"count\": {}, \"rps\": {:.2}, \"p50_us\": {}, \"p90_us\": {}, \"p99_us\": {}, \"p999_us\": {} }}",
+            gets.len(),
+            g_rps,
+            percentile(&gets, 0.50),
+            percentile(&gets, 0.90),
+            percentile(&gets, 0.99),
+            percentile(&gets, 0.999),
         );
         stages_json.push(format!(
             "    {{ \"level\": {}, \"set\": {}, \"get\": {}, \"errors\": 0 }}",
@@ -300,31 +326,33 @@ fn ladder_bench(addr: &str, levels: &[usize], stage: Duration, valsz: usize) {
     );
 }
 
+fn verify_expected(i: usize, valsz: usize) -> Vec<u8> {
+    let mut v = vec![0u8; valsz];
+    for (j, b) in v.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(131).wrapping_add(j) & 0xff) as u8;
+    }
+    // stamp the index in the clear so a wrong-entry match is still caught
+    let idx = (i as u64).to_le_bytes();
+    let n = valsz.min(idx.len());
+    v[..n].copy_from_slice(&idx[..n]);
+    v
+}
+
 /// Correctness check the benchmark loadgen does NOT do: write `count` unique keys
 /// each with a distinct value, read them all back, and compare the bytes. Uses no
 /// TTL so this also proves retention (catches silent drops/overwrites under
 /// volume, which throughput+latency numbers can't see because a miss is cheap).
-fn verify_bench(addr: &str, count: usize, valsz: usize, ttl_ms: i64, op: &str) {
+/// Returns `true` iff every written key was returned with identical bytes.
+fn verify_bench(addr: &str, count: usize, valsz: usize, ttl_ms: i64, op: &str) -> bool {
     let mut cli = Client::connect(addr);
     let name = "verify";
     let use_set = op == "set";
-    let expected = |i: usize| -> Vec<u8> {
-        let mut v = vec![0u8; valsz];
-        for (j, b) in v.iter_mut().enumerate() {
-            *b = (i.wrapping_mul(131).wrapping_add(j) & 0xff) as u8;
-        }
-        // stamp the index in the clear so a wrong-entry match is still caught
-        let idx = (i as u64).to_le_bytes();
-        let n = valsz.min(idx.len());
-        v[..n].copy_from_slice(&idx[..n]);
-        v
-    };
     for i in 0..count {
         let k = format!("vkey-{:09}", i);
         if use_set {
-            cli.set(name, k.as_bytes(), &expected(i), ttl_ms);
+            cli.set(name, k.as_bytes(), &verify_expected(i, valsz), ttl_ms);
         } else {
-            cli.put_ttl(name, k.as_bytes(), &expected(i), ttl_ms);
+            cli.put_ttl(name, k.as_bytes(), &verify_expected(i, valsz), ttl_ms);
         }
     }
     let (mut hit, mut miss, mut mismatch) = (0usize, 0usize, 0usize);
@@ -332,23 +360,34 @@ fn verify_bench(addr: &str, count: usize, valsz: usize, ttl_ms: i64, op: &str) {
         let k = format!("vkey-{:09}", i);
         match cli.get_value(name, k.as_bytes()) {
             None => miss += 1,
-            Some(v) if v == expected(i) => hit += 1,
+            Some(v) if v == verify_expected(i, valsz) => hit += 1,
             Some(_) => mismatch += 1,
         }
     }
-    println!("verify: wrote+read {} unique keys via {}, {}-byte values, ttl_ms={}",
-             count, if use_set { "MapSet(69376)" } else { "MapPut(65792)" }, valsz, ttl_ms);
+    let ok = hit == count && miss == 0 && mismatch == 0;
+    println!(
+        "verify: wrote+read {} unique keys via {}, {}-byte values, ttl_ms={}",
+        count,
+        if use_set {
+            "MapSet(69376)"
+        } else {
+            "MapPut(65792)"
+        },
+        valsz,
+        ttl_ms
+    );
     println!("  hit       {}", hit);
     println!("  miss      {}", miss);
     println!("  mismatch  {}", mismatch);
     println!(
         "  result    {}",
-        if hit == count {
+        if ok {
             "PASS — every value returned correctly"
         } else {
             "FAIL — server did not faithfully return stored data"
         }
     );
+    ok
 }
 
 fn load_bench(addr: &str, count: usize, valsz: usize) {
@@ -384,7 +423,9 @@ fn main() {
             let valsz = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
             let ttl_ms = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0i64);
             let op = args.get(5).map(String::as_str).unwrap_or("put");
-            verify_bench(&addr, count, valsz, ttl_ms, op);
+            if !verify_bench(&addr, count, valsz, ttl_ms, op) {
+                std::process::exit(1);
+            }
         }
         Some("ladder") => {
             // bench ladder [stage_secs] [valsz]   (LEVELS env overrides the ramp)
@@ -398,8 +439,35 @@ fn main() {
             ladder_bench(&addr, &levels, Duration::from_secs(stage_secs), valsz);
         }
         _ => {
-            eprintln!("usage: bench latency [n] | bench load <count> <valsz> | bench concurrent <conns> <ops> | bench ladder [stage_secs] [valsz]");
+            eprintln!(
+                "usage: bench latency [n] | bench load <count> <valsz> | bench concurrent <conns> <ops> | bench verify [count] [valsz] [ttl_ms] [put|set] | bench ladder [stage_secs] [valsz]"
+            );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_handles_empty_and_bounds() {
+        assert_eq!(percentile(&[], 0.99), 0);
+        let xs = [10, 20, 30, 40, 50];
+        assert_eq!(percentile(&xs, 0.0), 10);
+        assert_eq!(percentile(&xs, 0.50), 30);
+        assert_eq!(percentile(&xs, 1.0), 50);
+    }
+
+    #[test]
+    fn verify_expected_is_deterministic_and_unique() {
+        let a = verify_expected(42, 64);
+        let b = verify_expected(42, 64);
+        let c = verify_expected(43, 64);
+        assert_eq!(a.len(), 64);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(verify_expected(7, 4).len(), 4);
     }
 }

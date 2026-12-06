@@ -3,7 +3,199 @@
 use crate::{Op, Predicate};
 use serialization::compact::{FieldExtractor, FieldValue};
 use serialization::schema::SchemaService;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+
+const REGEX_CACHE_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+enum RegexKind {
+    Like,
+    ILike,
+    Raw,
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<Vec<(RegexKind, String, Option<regex::Regex>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cached_regex(kind: RegexKind, pattern: &str) -> Option<regex::Regex> {
+    REGEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(idx) = cache
+            .iter()
+            .position(|(k, p, _)| *k == kind && p == pattern)
+        {
+            let entry = cache.remove(idx);
+            let re = entry.2.clone();
+            cache.push(entry);
+            return re;
+        }
+        let compiled = match kind {
+            RegexKind::Like => like_to_regex(pattern, false).ok(),
+            RegexKind::ILike => like_to_regex(pattern, true).ok(),
+            RegexKind::Raw => compile_regex(pattern).ok(),
+        };
+        if cache.len() >= REGEX_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((kind, pattern.to_string(), compiled.clone()));
+        compiled
+    })
+}
+
+/// Pre-compiled predicate where `Like`, `ILike`, and `Regex` nodes have their
+/// `regex::Regex` compiled once up front instead of per-row.
+#[derive(Clone, Debug)]
+pub enum CompiledPredicate {
+    Compare {
+        field: String,
+        op: Op,
+        value: FieldValue,
+    },
+    And(Vec<CompiledPredicate>),
+    Or(Vec<CompiledPredicate>),
+    Not(Box<CompiledPredicate>),
+    Between {
+        field: String,
+        from: FieldValue,
+        to: FieldValue,
+    },
+    In {
+        field: String,
+        values: Vec<FieldValue>,
+    },
+    RegexMatch {
+        field: String,
+        regex: Option<regex::Regex>,
+    },
+    True,
+    False,
+    MatchNone,
+}
+
+impl CompiledPredicate {
+    pub fn compile(predicate: &Predicate) -> Self {
+        match predicate {
+            Predicate::Compare { field, op, value } => Self::Compare {
+                field: field.clone(),
+                op: *op,
+                value: value.clone(),
+            },
+            Predicate::And(children) => Self::And(children.iter().map(Self::compile).collect()),
+            Predicate::Or(children) => Self::Or(children.iter().map(Self::compile).collect()),
+            Predicate::Not(inner) => Self::Not(Box::new(Self::compile(inner))),
+            Predicate::Between { field, from, to } => Self::Between {
+                field: field.clone(),
+                from: from.clone(),
+                to: to.clone(),
+            },
+            Predicate::In { field, values } => Self::In {
+                field: field.clone(),
+                values: values.clone(),
+            },
+            Predicate::Like { field, expr } => Self::RegexMatch {
+                field: field.clone(),
+                regex: like_to_regex(expr, false).ok(),
+            },
+            Predicate::ILike { field, expr } => Self::RegexMatch {
+                field: field.clone(),
+                regex: like_to_regex(expr, true).ok(),
+            },
+            Predicate::Regex { field, regex } => Self::RegexMatch {
+                field: field.clone(),
+                regex: compile_regex(regex).ok(),
+            },
+            Predicate::True => Self::True,
+            Predicate::False => Self::False,
+            Predicate::Sql(_) | Predicate::MatchNone => Self::MatchNone,
+            Predicate::Paging { inner, .. } => match inner {
+                Some(inner_pred) => Self::compile(inner_pred),
+                None => Self::True,
+            },
+            Predicate::Partition { target, .. } => Self::compile(target),
+        }
+    }
+
+    pub fn matches(&self, value: &[u8], schemas: &SchemaService, ex: &dyn FieldExtractor) -> bool {
+        match self {
+            Self::Compare {
+                field,
+                op,
+                value: pv,
+            } => eval_compare(&ex.extract(value, schemas, field), *op, pv),
+            Self::And(children) => children.iter().all(|c| c.matches(value, schemas, ex)),
+            Self::Or(children) => children.iter().any(|c| c.matches(value, schemas, ex)),
+            Self::Not(inner) => !inner.matches(value, schemas, ex),
+            Self::Between { field, from, to } => {
+                eval_between(&ex.extract(value, schemas, field), from, to)
+            }
+            Self::In { field, values } => {
+                let fv = ex.extract(value, schemas, field);
+                values.iter().any(|v| fv.equals(v))
+            }
+            Self::RegexMatch { field, regex } => match (ex.extract(value, schemas, field), regex) {
+                (FieldValue::Str(s), Some(re)) => re.is_match(&s),
+                _ => false,
+            },
+            Self::True => true,
+            Self::False | Self::MatchNone => false,
+        }
+    }
+
+    pub fn matches_fields(&self, fields: &[(String, FieldValue)]) -> bool {
+        let get = |name: &str| {
+            let b = crate::sql::bare_col(name);
+            fields.iter().find(|(k, _)| *k == b).map(|(_, v)| v)
+        };
+        match self {
+            Self::Compare {
+                field,
+                op,
+                value: pv,
+            } => get(field)
+                .map(|fv| eval_compare(fv, *op, pv))
+                .unwrap_or(false),
+            Self::And(children) => children.iter().all(|c| c.matches_fields(fields)),
+            Self::Or(children) => children.iter().any(|c| c.matches_fields(fields)),
+            Self::Not(inner) => !inner.matches_fields(fields),
+            Self::Between { field, from, to } => get(field)
+                .map(|fv| eval_between(fv, from, to))
+                .unwrap_or(false),
+            Self::In { field, values } => get(field)
+                .map(|fv| values.iter().any(|v| fv.equals(v)))
+                .unwrap_or(false),
+            Self::RegexMatch { field, regex } => match (get(field), regex) {
+                (Some(FieldValue::Str(s)), Some(re)) => re.is_match(s),
+                _ => false,
+            },
+            Self::True => true,
+            Self::False | Self::MatchNone => false,
+        }
+    }
+}
+
+fn eval_compare(fv: &FieldValue, op: Op, pv: &FieldValue) -> bool {
+    match fv.compare(pv) {
+        Some(ord) => match op {
+            Op::Eq => ord == Ordering::Equal,
+            Op::NotEq => ord != Ordering::Equal,
+            Op::Lt => ord == Ordering::Less,
+            Op::Le => ord != Ordering::Greater,
+            Op::Gt => ord == Ordering::Greater,
+            Op::Ge => ord != Ordering::Less,
+        },
+        None => false,
+    }
+}
+
+fn eval_between(fv: &FieldValue, from: &FieldValue, to: &FieldValue) -> bool {
+    match (fv.compare(from), fv.compare(to)) {
+        (Some(ord_from), Some(ord_to)) => ord_from != Ordering::Less && ord_to != Ordering::Greater,
+        _ => false,
+    }
+}
 
 pub fn like_to_regex(expr: &str, case_insensitive: bool) -> Result<regex::Regex, regex::Error> {
     let mut re_str = String::new();
@@ -95,7 +287,7 @@ pub fn eval(
         Predicate::Like { field, expr } => {
             let fv = ex.extract(value, schemas, field);
             if let FieldValue::Str(s) = fv {
-                if let Ok(re) = like_to_regex(expr, false) {
+                if let Some(re) = cached_regex(RegexKind::Like, expr) {
                     re.is_match(&s)
                 } else {
                     false
@@ -107,7 +299,7 @@ pub fn eval(
         Predicate::ILike { field, expr } => {
             let fv = ex.extract(value, schemas, field);
             if let FieldValue::Str(s) = fv {
-                if let Ok(re) = like_to_regex(expr, true) {
+                if let Some(re) = cached_regex(RegexKind::ILike, expr) {
                     re.is_match(&s)
                 } else {
                     false
@@ -119,7 +311,7 @@ pub fn eval(
         Predicate::Regex { field, regex } => {
             let fv = ex.extract(value, schemas, field);
             if let FieldValue::Str(s) = fv {
-                if let Ok(re) = compile_regex(regex) {
+                if let Some(re) = cached_regex(RegexKind::Raw, regex) {
                     re.is_match(&s)
                 } else {
                     false
@@ -330,5 +522,35 @@ mod tests {
         // True / False
         assert!(eval(&Predicate::True, &v, &sc, &ex));
         assert!(!eval(&Predicate::False, &v, &sc, &ex));
+    }
+
+    #[test]
+    fn compiled_predicate_matches_like_ilike_regex_and_bad_regex() {
+        let sc = schemas();
+        let v = person_value();
+        let ex = CompactExtractor;
+
+        let p = Predicate::And(vec![
+            Predicate::Like {
+                field: "name".into(),
+                expr: "al%".into(),
+            },
+            Predicate::ILike {
+                field: "name".into(),
+                expr: "ALICE".into(),
+            },
+            Predicate::Regex {
+                field: "name".into(),
+                regex: "a[a-z]+e".into(),
+            },
+        ]);
+        let compiled = CompiledPredicate::compile(&p);
+        assert!(compiled.matches(&v, &sc, &ex));
+
+        let bad_re = CompiledPredicate::compile(&Predicate::Regex {
+            field: "name".into(),
+            regex: "[unclosed".into(),
+        });
+        assert!(!bad_re.matches(&v, &sc, &ex));
     }
 }

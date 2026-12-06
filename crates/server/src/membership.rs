@@ -111,6 +111,9 @@ impl Cluster {
     /// Owner of `partition`: first alive member walking the ring from `p % total`.
     pub fn owner(&self, partition: i32) -> usize {
         let n = self.len();
+        if n == 0 {
+            return 0;
+        }
         let home = (partition.rem_euclid(n as i32)) as usize;
         for j in 0..n {
             let i = (home + j) % n;
@@ -119,6 +122,11 @@ impl Cluster {
             }
         }
         home
+    }
+
+    /// Alias for [`Self::owner`].
+    pub fn owner_of(&self, partition: i32) -> usize {
+        self.owner(partition)
     }
 
     /// Alive backups for `partition`: the next `min(backups, live-1)` alive members
@@ -141,25 +149,63 @@ impl Cluster {
 
     /// Mark a member dead by uuid (tombstone) and bump generation. Idempotent.
     pub fn remove_member_by_uuid(&mut self, uuid: (i64, i64)) -> bool {
-        match self.index_of_uuid(uuid) {
-            Some(i) if self.alive[i] => {
-                self.alive[i] = false;
-                self.bump();
-                true
+        self.remove_members_by_uuid(&[uuid])
+    }
+
+    /// Mark a batch of members dead by uuid (tombstones) and bump generation
+    /// ONCE if at least one member transitioned from alive to dead.
+    pub fn remove_members_by_uuid(&mut self, uuids: &[(i64, i64)]) -> bool {
+        let mut changed = false;
+        for &uuid in uuids {
+            if let Some(i) = self.index_of_uuid(uuid) {
+                if self.alive[i] {
+                    self.alive[i] = false;
+                    changed = true;
+                }
             }
-            _ => false,
         }
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Revive a tombstoned member by uuid, ensuring generation strictly exceeds
+    /// `self.generation.max(min_generation)`. Returns `true` if revived.
+    pub fn revive_member_by_uuid(&mut self, uuid: (i64, i64), min_generation: u64) -> bool {
+        let Some(i) = self.index_of_uuid(uuid) else {
+            return false;
+        };
+        if self.alive[i] {
+            return false;
+        }
+        self.alive[i] = true;
+        self.generation = self.generation.max(min_generation) + 1;
+        self.member_list_version += 1;
+        self.partition_list_version += 1;
+        true
     }
 
     /// Manual promote (Phase C endpoint): mark the bootstrap member with this
     /// join_id dead.
     pub fn promote(&mut self, join_id: u64) {
-        if let Some(i) = self.index_of_join(join_id) {
+        let _ = self.promote_by_id(join_id);
+    }
+
+    /// Promote (mark dead) by join_id (falling back to member index if needed),
+    /// returning `true` if a live member was marked dead.
+    pub fn promote_by_id(&mut self, id: u64) -> bool {
+        let idx = self
+            .index_of_join(id)
+            .or_else(|| usize::try_from(id).ok().filter(|&i| i < self.len()));
+        if let Some(i) = idx {
             if self.alive[i] {
                 self.alive[i] = false;
                 self.bump();
+                return true;
             }
         }
+        false
     }
 
     /// Add (or revive) a member. Returns the assigned join_id, or `None` if the
@@ -171,6 +217,9 @@ impl Cluster {
                 return None; // already a live member
             }
             self.alive[i] = true; // revive a rejoining member
+            self.members[i].host = info.host;
+            self.members[i].client_port = info.client_port;
+            self.members[i].member_port = info.member_port;
             self.bump();
             return Some(self.members[i].join_id);
         }
@@ -193,7 +242,7 @@ impl Cluster {
         members: Vec<MemberInfo>,
         alive: Vec<bool>,
     ) -> bool {
-        if generation <= self.generation {
+        if generation <= self.generation || members.len() != alive.len() {
             return false;
         }
         self.members = members;
@@ -331,5 +380,16 @@ mod tests {
         let c = Cluster::new(vec![m(0), m(1), m(2)], 1, 1);
         let total: usize = c.partition_table().iter().map(|(_, p)| p.len()).sum();
         assert_eq!(total, PARTITION_COUNT as usize);
+    }
+
+    #[test]
+    fn batch_remove_bumps_generation_once() {
+        let mut c = Cluster::new(vec![m(0), m(1), m(2)], 1, 1);
+        let g0 = c.generation;
+        assert!(c.remove_members_by_uuid(&[(1, 2), (1, 3)]));
+        assert_eq!(c.generation, g0 + 1);
+        assert_eq!(c.live_count(), 1);
+        assert!(!c.remove_members_by_uuid(&[(1, 2), (1, 3)])); // idempotent
+        assert_eq!(c.generation, g0 + 1);
     }
 }

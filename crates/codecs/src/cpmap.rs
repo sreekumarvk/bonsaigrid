@@ -44,29 +44,40 @@ pub struct CpMapRequest {
     pub op: CpMapReq,
 }
 
-fn data(frames: &[Frame], idx: usize) -> Vec<u8> {
-    frames
-        .get(idx)
-        .filter(|f| !f.is_null())
-        .map(|f| f.content.clone())
-        .unwrap_or_default()
+fn data_at(frames: &[Frame], idx: usize) -> Option<Vec<u8>> {
+    let f = frames.get(idx)?;
+    if f.is_null() {
+        Some(Vec::new())
+    } else {
+        Some(f.content.clone())
+    }
 }
 
 pub fn decode_request(req_type: i32, frames: &[Frame]) -> Option<CpMapRequest> {
-    let name = decode_string(frames.get(NAME_FRAME)?);
-    let key = || data(frames, NAME_FRAME + 1);
-    let val = || data(frames, NAME_FRAME + 2);
+    if frames.first()?.content.len() < 16 {
+        return None;
+    }
+    let name = decode_string(frames.get(NAME_FRAME)?).ok()?;
     let op = match req_type {
-        GET_REQ => CpMapReq::Get(key()),
-        REMOVE_REQ => CpMapReq::Remove(key()),
-        DELETE_REQ => CpMapReq::Delete(key()),
-        PUT_REQ => CpMapReq::Put(key(), val()),
-        SET_REQ => CpMapReq::Set(key(), val()),
-        PUT_IF_ABSENT_REQ => CpMapReq::PutIfAbsent(key(), val()),
+        GET_REQ => CpMapReq::Get(data_at(frames, NAME_FRAME + 1)?),
+        REMOVE_REQ => CpMapReq::Remove(data_at(frames, NAME_FRAME + 1)?),
+        DELETE_REQ => CpMapReq::Delete(data_at(frames, NAME_FRAME + 1)?),
+        PUT_REQ => CpMapReq::Put(
+            data_at(frames, NAME_FRAME + 1)?,
+            data_at(frames, NAME_FRAME + 2)?,
+        ),
+        SET_REQ => CpMapReq::Set(
+            data_at(frames, NAME_FRAME + 1)?,
+            data_at(frames, NAME_FRAME + 2)?,
+        ),
+        PUT_IF_ABSENT_REQ => CpMapReq::PutIfAbsent(
+            data_at(frames, NAME_FRAME + 1)?,
+            data_at(frames, NAME_FRAME + 2)?,
+        ),
         CAS_REQ => CpMapReq::CompareAndSet(
-            key(),
-            data(frames, NAME_FRAME + 2),
-            data(frames, NAME_FRAME + 3),
+            data_at(frames, NAME_FRAME + 1)?,
+            data_at(frames, NAME_FRAME + 2)?,
+            data_at(frames, NAME_FRAME + 3)?,
         ),
         _ => return None,
     };

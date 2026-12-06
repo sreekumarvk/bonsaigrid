@@ -31,12 +31,20 @@ impl MergePolicy {
 }
 
 /// Holders of a partition: owner first, then backups (by uuid).
-fn holder_uuids(c: &Cluster, p: i32) -> Vec<(i64, i64)> {
+pub fn holder_uuids(c: &Cluster, p: i32) -> Vec<(i64, i64)> {
+    if c.is_empty() {
+        return Vec::new();
+    }
     let mut v = vec![c.members[c.owner(p)].uuid];
     for b in c.backups_of(p) {
         v.push(c.members[b].uuid);
     }
     v
+}
+
+/// True if `uuid` is currently either the owner or a backup of `partition`.
+pub fn is_holder(c: &Cluster, p: i32, uuid: (i64, i64)) -> bool {
+    holder_uuids(c, p).contains(&uuid)
 }
 
 fn alive_in(c: &Cluster, uuid: (i64, i64)) -> bool {

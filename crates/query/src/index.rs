@@ -134,6 +134,9 @@ impl Index {
     /// Return the matching keys for a between range query.
     pub fn query_between(&self, from: &FieldValue, to: &FieldValue) -> HashSet<Vec<u8>> {
         let mut out = HashSet::new();
+        if from > to {
+            return out;
+        }
         match self {
             Index::Sorted(map) => {
                 for (_, set) in map.range(from..=to) {
@@ -190,5 +193,25 @@ pub fn plan_and_resolve(
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_between_inverted_bounds_returns_empty() {
+        let mut idx = Index::new(IndexType::Sorted);
+        idx.insert(FieldValue::I32(10), b"k1".to_vec());
+        idx.insert(FieldValue::I32(20), b"k2".to_vec());
+        assert!(idx
+            .query_between(&FieldValue::I32(30), &FieldValue::I32(5))
+            .is_empty());
+        assert_eq!(
+            idx.query_between(&FieldValue::I32(10), &FieldValue::I32(20))
+                .len(),
+            2
+        );
     }
 }

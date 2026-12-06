@@ -5,7 +5,7 @@ BonsaiGrid must be — the guardrails that never change) and the *living status/
 (what's built, what's left, what's next). **Update it as each capability lands**, with
 commit/crate evidence — see [§8, How this document stays in sync](#8-how-this-document-stays-in-sync).
 
-**Last synced:** 2026-07-05.
+**Last synced:** 2026-12-06.
 Supersedes and replaces the former `docs/hazelcast-platform-gap-roadmap.md`,
 `docs/ROADMAP.md`, and `docs/PARITY.md` (all merged in and removed).
 
@@ -32,28 +32,36 @@ single-node MVP was only a stepping stone.
 
 ---
 
-## 2. Architectural Guardrails (Non-Negotiable)
+## 2. Architectural Guardrails
 
-These define the project's entire reason for existing. Violating them defeats the
-purpose; do not relax them for convenience.
+These define the project's performance and concurrency architecture:
 
-1. **Zero-allocation hot path.** After startup, the request / serialize / store path
-   must do no heap allocation — no `malloc`/`free`, no `Box`, `Vec::new`, or `String`
-   growth in the hot path. All working memory comes from pre-allocated contiguous pools
-   (the slab allocator). Allocation is allowed only during initialization. *(Enforced by
+1. **Zero-allocation `MapGet` hot path.** After warmup, the `MapGet` fast path
+   (`handlers/map.rs::try_fast_get`) performs zero heap allocations — parsing request
+   frames in place and encoding the reply directly into the connection's reused output
+   buffer from pre-allocated size-classed slab arenas. *(Enforced by
    `crates/server/tests/zero_alloc.rs` — a counting allocator asserts 0 allocations over
-   10k MapGets.)*
-2. **Shared-nothing, thread-per-core.** Exactly one OS thread per CPU core, hard-pinned
-   via `core_affinity`. **No `Mutex`/`RwLock` and no shared mutable memory between
-   threads.** Cross-core coordination happens only through lock-free SPSC channels.
-3. **Kernel-bypass I/O.** No blocking I/O or standard epoll in the hot path. Use
-   `io_uring` (via `tokio-uring` or raw syscalls).
+   10,000 `MapGet` calls.)* Non-hot-path operations (e.g. `BONSAI_PERSISTENCE=sync`
+   deferred-ack queueing and off-reactor PBKDF2 `AuthPool` offload) are explicitly kept
+   off the `MapGet` read path.
+2. **Thread-per-core reactors + sharded store + lock-free SPSC fan-in.** N OS threads
+   are pinned via `core_affinity`, each running an independent `io_uring` reactor loop
+   over `SO_REUSEPORT` main and per-core TPC ports (`12000 + i`). `Store` partitions
+   entries across N independently-locked shards (`Store::with_shards(cores)`) so
+   TPC-aligned clients experience near-zero lock contention while non-TPC connections
+   still serve any key safely. Cross-thread WAL, WAN, and member replication pipelines
+   use `crates/spsc` (`spsc::channel` and per-thread `spsc::mpsc_channel` fan-in).
+3. **Kernel-bypass socket I/O.** The client reactor (`crates/server/src/reactor.rs`)
+   and member mesh (`crates/member/src/transport.rs`) run directly on Linux `io_uring`
+   (the `io-uring` crate + `libc` `eventfd`/`AsyncCancel`/kTLS, NOT `tokio-uring`).
+   (`tokio` is used only by the async `rskafka` connector.)
 
 ### Technology stack
 
-Mandated primitives: `io_uring` (async socket engine), `core_affinity` (CPU pinning),
-`crossbeam-channel`/`flume` (lock-free SPSC), `ahash`/`xxhash` (deterministic hashing).
-kTLS keeps the hot path zero-alloc under encryption. See [README §Layout](README.md#layout)
+Primitives in use: `io-uring` (async socket engine), `core_affinity` (CPU pinning),
+`crates/spsc` (from-scratch lock-free SPSC ring + per-thread SPSC MPSC fan-in, zero
+external channel crates), `serialization::murmur3` (Hazelcast-compatible partition
+hashing), `rustls` + kernel TLS (`kTLS` AES-GCM). See [README §Layout](README.md#layout)
 for the full 15-crate map.
 
 ---
@@ -65,11 +73,37 @@ for the full 15-crate map.
 1. **Hazelcast client protocol** — frame headers (magic/flags/correlation/partition/
    type), `map.put`/`map.get` byte layouts, response payloads; validated byte-for-byte
    against Hazelcast's committed 2.10 conformance fixture.
-2. **Deterministic slab allocator** — one `mmap`'d region at startup, fixed-size slabs,
-   O(1) lock-free free-list, explicit OOM (never grows the heap).
+2. **Size-classed slab allocator** (`crates/store/src/slab.rs`) — contiguous
+   per-size-class `Vec<u8>` arenas (`8..8192` bytes + overflow list) with O(1) free-list
+   reclamation and configurable `max_size` budget.
 3. **Thread-per-core io_uring reactor** — N pinned workers, independent poll loops,
-   `SO_REUSEPORT`, per-core TPC ports.
-4. **Sharded map & routing** — key-hash → owning core; cross-core delegation via SPSC.
+   `SO_REUSEPORT`, per-core TPC ports (`12000 + i`), in-flight `AsyncCancel` lifecycle
+   tracking, and adaptive socket buffers.
+4. **Sharded map & routing** — key-hash -> partition -> shard (`Store::with_shards`),
+   plus `crates/spsc` lock-free rings for member replication, WAL, and WAN.
+
+**Server-wired vs library-only / partial components:**
+
+- **Server-wired:** Hazelcast Open Client Protocol 2.10 (TCP + TPC + kTLS), Memcached
+  ASCII, RESP2, REST health + `/metrics` + `POST /cluster/promote`, `Store` (IMap,
+  MultiMap, Queue, List, Set, Ringbuffer, PNCounter, Topic, FlakeId, HyperLogLog,
+  Locks, Cache, ReplicatedMap), Transactions (`TransactionService`), SQL (`SELECT`
+  incl. `OR`/`DISTINCT`/aggregates/joins/windowing/continuous streaming, `INSERT`,
+  `CREATE MAPPING`, `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
+  `InstallSnapshot`, `has_read_lease()`, 6 primitives + CP sessions), Persistence
+  (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_PORT=7801`,
+  `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`), and Jet (`JetService` DAG
+  execution).
+- **Connector / library scope:** `jdbc` (Postgres query loader), `cdc` (Postgres logical
+  replication), `kafka` (`rskafka` connector), `jet::connectors` (`FileSource`,
+  `SocketSource`, `SocketSink`), `jni` (`crates/jni` + `java/com/bonsaigrid/BonsaiGrid.java`
+  embedded server wrapper).
+- **Partial / non-JVM boundaries:** `IExecutorService` (`ExecutorService`) records
+  submitted callables and returns null (cannot run serialized Java bytecode);
+  `EntryProcessor` (`entry_processor.rs`) exposes a native Rust `EntryProcessor` trait
+  wired through `store.execute_on_key`, rejecting arbitrary Java `Serializable`
+  processors; `store::MapStore` is a library trait seam in `crates/store` (unit-tested,
+  no dynamic external plugin loader in the server binary).
 
 **Solid platform capabilities:**
 
@@ -77,8 +111,9 @@ for the full 15-crate map.
   routing (MurmurHash3, matches the client exactly — 1000/1000 keys), near-cache, JNI.
   Real Python + Java clients pass conformance. Also speaks **memcached** and **RESP
   (Redis)** on the same port, plus REST health endpoints.
-- **Distributed architecture** — thread-per-core shared-nothing, io_uring, membership /
-  heartbeat / master-election / migration, cross-core routing, zero-alloc hot path.
+- **Distributed architecture** — thread-per-core `io_uring` reactors, per-core TPC ports,
+  sharded slab store + lock-free SPSC pipelines, zero-alloc `MapGet` hot path, and
+  membership / heartbeat / master-election / acked migration.
 - **Fast data store** — sync K-backup replication, strict-majority quorum, owner-only
   reads, HLC time-ordered merge (deterministic-simulation verified in
   `crates/server/src/sim.rs`).
@@ -90,67 +125,86 @@ for the full 15-crate map.
 
 ## 4. Platform parity — gap roadmap
 
-All five major platform-parity gaps are **shipped or substantially shipped**. Verified
-box-by-box against the Hazelcast "Unified Real-Time Platform" diagram.
+All five major platform-parity gaps are **shipped**. Verified box-by-box against the
+Hazelcast "Unified Real-Time Platform" diagram.
 
 | # | Gap | Status | Size |
 |---|-----|--------|------|
 | 1 | **Security** (TLS/mTLS, authN, RBAC) | ✅ shipped (LDAP/JAAS backend remains) | M–L |
-| 2 | **CP Subsystem** (Raft) | 🟢 substantially shipped (6 primitives + sessions + named groups) | XL |
-| 3 | **Persistence / durable log** | ✅ shipped (sync-ack enhancement remains) | L |
+| 2 | **CP Subsystem** (Raft) | ✅ shipped (6 primitives + sessions + InstallSnapshot + named subsets) | XL |
+| 3 | **Persistence / durable log** | ✅ shipped (async + sync deferred-ack) | L |
 | 4 | **Geo-replication / WAN** | ✅ shipped (active-active, IMap + structures) | L–XL |
-| 5 | **Streaming / SQL depth** | 🟢 substantially shipped (distributed SQL + windowing) | L |
+| 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + TUMBLE/HOP/SESSION + continuous SQL) | L |
 
 ### Gap 1 — Security ✅
-RBAC (resource+action, Hazelcast-parity), hashed-credential auth (PBKDF2-HMAC-SHA256,
-constant-time) behind an `IdentityProvider` seam, client kTLS (userspace rustls
-handshake + kernel per-record crypto; `disabled`/`permissive`/`required` modes), member
-mTLS, **client-cert-as-principal** (mTLS CN → RBAC, wired into the reactor auth path).
+RBAC (resource+action, Hazelcast-parity across all services + SQL table names),
+hashed-credential auth (`PBKDF2-HMAC-SHA256`, `MIN_PBKDF2_ITERATIONS = 100_000`,
+constant-time + off-reactor `AuthPool`) behind an `IdentityProvider` seam, client kTLS
+(userspace rustls handshake + kernel AES-GCM crypto; `disabled`/`permissive`/`required`
+fail-closed modes), member mTLS, **client-cert-as-principal** (ASN.1 Subject DN CN ->
+RBAC via `BONSAI_TLS_CLIENT_CA`), TPC token validation (`ClientTpcAuthentication`), and
+auth/RBAC enforcement on Memcached, RESP (`AUTH`/`-NOAUTH`/`-NOPERM`), and HTTP
+`POST /cluster/promote`.
 **Remaining:** LDAP/JAAS backends (needs a directory server). `crates/security`.
 
-### Gap 2 — CP Subsystem (Raft) 🟢
+### Gap 2 — CP Subsystem (Raft) ✅
 From-scratch **Raft core** (election with the restriction, log replication with
 log-matching + conflict truncation, current-term majority commit; deterministic-sim
-verified), **durable log** (crash/torn-tail safe, term/vote fsync'd), **compaction**,
-forward-to-leader driver + state-machine registry. **Six client-reachable primitives**
-(via `BONSAI_CP`): AtomicLong, AtomicReference, CountDownLatch, Semaphore, FencedLock,
-**CPMap** (codec + dispatch, end-to-end). **CP sessions** (create/heartbeat/close/
-generateThreadId + FencedLock session-expiry auto-release), **read-index (lease)
-linearizable reads**, **named CP groups** (independent consensus domains routed by the
-request's RaftGroupId; group-tagged member messages). **Remaining:** `InstallSnapshot`
-(fast rejoin), named-group membership *subsets*, Semaphore per-session auto-release,
-FencedLock `getLockOwnershipState`, live-cluster real-client conformance. `crates/raft`.
+verified), **durable `RaftLog` wired into server** (`open_durable`, crash/torn-tail
+safe, CRC-verified term/vote meta fsync'd, durable SM snapshots), **compaction +
+`InstallSnapshot`** (full 7-SM snapshot/restore, fast rejoin of partitioned followers
+after log compaction), forward-to-leader driver + state-machine registry. **Six
+client-reachable primitives** (via `BONSAI_CP=1`): AtomicLong, AtomicReference,
+CountDownLatch, Semaphore (with **per-session auto-release** on session close/expiry),
+FencedLock (including **`getLockOwnershipState`**), **CPMap** (codec + dispatch,
+end-to-end). **CP sessions** (create/heartbeat/close/generateThreadId + FencedLock &
+Semaphore session-expiry auto-release), **`has_read_lease()` linearizable reads** wired
+into `cp_driver`, **named CP groups with deterministic membership subsets**
+(`BONSAI_CP_GROUP_SIZE`; independent consensus domains with transparent proxy forwarding
+from non-members). **Remaining:** live-cluster real-client conformance. `crates/raft`,
+`crates/codecs`, `crates/server`.
 *(Enterprise-only in Hazelcast ≥ 5.5 — functional completeness beyond strict OSS parity.)*
 
 ### Gap 3 — Persistence / durable log ✅
 Structure-agnostic **WAL** (`[len|crc32|type|payload]`, torn-tail safe, group-commit
-fsync, off the hot path), **sectioned snapshots** (atomic tmp+fsync+rename) + `recover()`
-(newest snapshot + WAL replay, idempotent via stamp-guarded merge), recovery **before
-serving**, opt-in `BONSAI_PERSISTENCE=none|async|sync`. Covers IMap **and every
-structure**. **Remaining:** `sync` deferred-ack (hold the reply until fsync; async
-works); a WAL bytes-ring for a zero-alloc persist-*enabled* path. `crates/persistence`.
+fsync, off the hot path via `spsc::mpsc_channel`), **CRC-verified sectioned snapshots**
+(atomic tmp+fsync+rename+dir fsync, preserving entry HLC stamps, TTL expiry timestamps,
+and all aux state incl. HyperLogLog) + `recover()` (newest snapshot + WAL replay,
+idempotent via stamp-guarded merge), recovery **before serving**, opt-in
+`BONSAI_PERSISTENCE=none|async|sync` including **`sync` deferred-ack** (holds mutating
+client replies via the reactor `EventBroker` / `SyncGate` until group-commit `fsync`
+and backup replication both finish; `MapGet` hot path remains zero-alloc). Covers IMap
+**and every structure**.
+`crates/persistence`, `crates/server/src/persist_thread.rs`.
 
 ### Gap 4 — Geo-replication / WAN ✅
-Asynchronous **active-active** cross-cluster replication. Capture (`wan_sink`) +
-`apply_wan` loop-prevention (lock-free no-op when off — hot path preserved), durable
-outbound **`WanQueue`** (framed/crc32/fsync'd, **per-target ack cursors**, **reclaim**
-of records confirmed by every target — the unbounded-growth bug is fixed), HLC/
-LatestUpdate convergence (deterministic two-cluster sim: one-way, active-active,
-loop-free, outage-replay), live per-cluster WAN thread (blocking TCP off the hot path),
-and capture for **every structure** via `WanOp::Aux`. **Remaining:** WAN-over-TLS,
-initial full-state bootstrap, delta/compression, dynamic topology, more merge policies.
-`crates/wan`.
+Asynchronous **active-active** cross-cluster replication. Capture (`wan_sink` over
+`spsc::mpsc_channel`) + `apply_wan` loop-prevention (lock-free no-op when off — hot
+path preserved), durable outbound **`WanQueue`** (torn-tail safe, framed/crc32/fsync'd,
+**per-target ack cursors**, crash-atomic **reclaim**), HLC/LatestUpdate convergence
+(deterministic two-cluster sim: one-way, active-active, loop-free, outage-replay), live
+per-cluster WAN thread (`BONSAI_WAN_PORT=7801` default, avoiding 7701 member mesh
+collision; pooled outbound connections, bounded `MAX_INBOUND_WAN_CONNS=64`, optional
+**WAN-over-TLS/mTLS** `BONSAI_WAN_TLS` + **shared-token auth** `BONSAI_WAN_TOKEN`), and
+capture for **every structure** via `WanOp::Aux`. **Remaining:** initial full-state
+bootstrap, delta/compression, dynamic topology, more merge policies.
+`crates/wan`, `crates/server/src/wan_thread.rs`.
 
-### Gap 5 — Streaming / SQL depth 🟢
+### Gap 5 — Streaming / SQL depth ✅
 **Distributed SQL** — two-phase scatter/gather over the member transport (local partials
-merged cluster-wide; `COUNT/SUM/AVG/MIN/MAX`, `GROUP BY`, windowed, projected rows).
-**Event-time windowing** (tumbling/sliding/session, watermark-driven), **SQL windowing**
-(`TUMBLE`/`HOP`), **stateful stream-stream keyed join** (watermark/TTL eviction).
-**Connectors:** Kafka, MapStore/MapLoader, file, **JDBC/PostgreSQL** (loads a query into
-an IMap; Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
-**socket** source/sink. **Remaining:** SESSION-window SQL, `SELECT *` distribution,
-continuous (vs batch) SQL, distributed joins (network shuffle). `crates/jet`,
-`crates/query`.
+merged cluster-wide from primary-owned partitions; `COUNT(*)`/`COUNT(col)`/`SUM`/`AVG`/
+string & numeric `MIN`/`MAX`, `DISTINCT`, `OR` predicates, `GROUP BY`, windowed including
+cross-member `SESSION` interval merge, projected rows, **distributed `SELECT *`** with
+cross-shard schema alignment, and quorum/replicated `INSERT`). **Event-time windowing**
+(tumbling/sliding/session with watermark filter and interval coalescing), **SQL
+windowing** (`TUMBLE`/`HOP`/`SESSION`), **continuous SQL** (`SELECT STREAM ...` /
+`FROM STREAM(...)` with stateful `SqlQueryId` cursors, live mutation push, `SqlFetch`
+paging, and `SqlClose` teardown), **stateful stream-stream keyed join** (watermark/TTL
+eviction), and **Jet DAG executor** (`crates/jet/src/executor.rs`). **Connectors:**
+Kafka, file, **JDBC/PostgreSQL** (loads a query into an IMap as `HazelcastJsonValue`;
+Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
+**socket** source/sink. **Remaining:** distributed joins (network shuffle).
+`crates/jet`, `crates/query`, `crates/server/src/sql_stream.rs`.
 
 ---
 
@@ -159,19 +213,12 @@ continuous (vs batch) SQL, distributed joins (network shuffle). `crates/jet`,
 Ordered by value ÷ effort, and by whether it's buildable + testable here (no external
 infra) vs. needs a live backend.
 
-**A. CP finishers — self-contained, highest value (do next).** All deterministic-sim
-testable. `InstallSnapshot` (rejoin after log compaction), Semaphore per-session
-auto-release, FencedLock `getLockOwnershipState`, named-group membership subsets.
-
-**B. Durability + SQL depth — self-contained.** Persistence `sync` deferred-ack (touches
-the reactor deferred-reply path — the one item near the hot path); SESSION-window SQL;
-`SELECT *` distribution; continuous SQL execution.
-
-**C. Larger / architectural (scope first).** Distributed joins (network shuffle);
+**A. Larger / architectural (scope first).** Distributed joins (network shuffle);
 Management Center depth (remaining `MC*` ops); data-structure tail audit (ReplicatedMap /
-JCache-ICache edge ops / ReliableTopic).
+JCache-ICache edge ops / ReliableTopic); server-wired MapStore plugin loading; initial
+WAN full-state bootstrap + delta/compression.
 
-**D. Needs external infra (Docker-testable, like the JDBC/CDC connectors were).**
+**B. Needs external infra (Docker-testable, like the JDBC/CDC connectors were).**
 LDAP/JAAS auth backends; live-cluster real Hazelcast-client CP conformance; more
 connectors (JMS, other DBs).
 

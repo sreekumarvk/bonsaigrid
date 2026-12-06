@@ -95,6 +95,9 @@ pub fn type_id(data: &[u8]) -> i32 {
 
 /// `hashToIndex(partition_hash(data), partition_count)` — the partition id.
 pub fn partition_id(data: &[u8], partition_count: i32) -> i32 {
+    if partition_count <= 0 {
+        return 0;
+    }
     let h = partition_hash(data);
     if h == i32::MIN {
         0
@@ -143,5 +146,12 @@ mod tests {
             murmur3_x86_32(b"the quick brown fox", 0)
         );
         assert_ne!(murmur3_x86_32(b"a", 0), murmur3_x86_32(b"b", 0));
+    }
+
+    #[test]
+    fn partition_id_handles_non_positive_count_and_short_data() {
+        assert_eq!(partition_id(&[], 271), 0);
+        assert_eq!(partition_id(&[1, 2, 3], 0), 0);
+        assert_eq!(partition_id(&[1, 2, 3], -5), 0);
     }
 }

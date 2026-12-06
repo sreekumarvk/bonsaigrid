@@ -4,24 +4,44 @@
 
 use crate::processor::{Item, Processor};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+
+/// Default maximum buffered bytes for [`SocketSource`] before rejecting an
+/// unterminated line to prevent unbounded memory growth.
+pub const DEFAULT_MAX_BUF_BYTES: usize = 1024 * 1024;
 
 /// Reads a text file and emits one `Item::Data(line_bytes)` per line, then `Done`.
 /// Lines are buffered at construction so `process` is pure (no I/O in the loop).
 pub struct FileSource {
     lines: VecDeque<Vec<u8>>,
     done: bool,
+    error: Option<std::io::Error>,
 }
 
 impl FileSource {
-    /// Open `path` and buffer its lines. A read error yields an empty source
-    /// (immediately `Done`) rather than panicking.
+    /// Open `path` and buffer its lines, propagating any I/O error.
+    pub fn try_open(path: &std::path::Path) -> std::io::Result<FileSource> {
+        let content = std::fs::read_to_string(path)?;
+        let lines = content.lines().map(|l| l.as_bytes().to_vec()).collect();
+        Ok(FileSource {
+            lines,
+            done: false,
+            error: None,
+        })
+    }
+
+    /// Open `path` and buffer its lines. On I/O failure, records `self.error()`
+    /// and yields an empty source that finishes with `Done`.
     pub fn open(path: &std::path::Path) -> FileSource {
-        let lines = std::fs::read_to_string(path)
-            .map(|s| s.lines().map(|l| l.as_bytes().to_vec()).collect())
-            .unwrap_or_default();
-        FileSource { lines, done: false }
+        match Self::try_open(path) {
+            Ok(src) => src,
+            Err(e) => FileSource {
+                lines: VecDeque::new(),
+                done: false,
+                error: Some(e),
+            },
+        }
     }
 
     /// A source over already-collected lines (tests / in-memory).
@@ -29,7 +49,18 @@ impl FileSource {
         FileSource {
             lines: lines.into(),
             done: false,
+            error: None,
         }
+    }
+
+    /// Returns the I/O error encountered by [`FileSource::open`], if any.
+    pub fn error(&self) -> Option<&std::io::Error> {
+        self.error.as_ref()
+    }
+
+    /// Takes and clears the I/O error encountered by [`FileSource::open`], if any.
+    pub fn take_error(&mut self) -> Option<std::io::Error> {
+        self.error.take()
     }
 }
 
@@ -56,7 +87,11 @@ impl Processor for FileSource {
 pub struct SocketSource {
     stream: Option<TcpStream>,
     buf: Vec<u8>,
+    read_pos: usize,
+    scan_pos: usize,
+    max_buf: usize,
     done: bool,
+    error: Option<std::io::Error>,
 }
 
 impl SocketSource {
@@ -68,17 +103,67 @@ impl SocketSource {
         Ok(SocketSource {
             stream: Some(stream),
             buf: Vec::new(),
+            read_pos: 0,
+            scan_pos: 0,
+            max_buf: DEFAULT_MAX_BUF_BYTES,
             done: false,
+            error: None,
         })
     }
+
+    pub fn with_max_buf_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_buf = max_bytes.max(1);
+        self
+    }
+
+    pub fn error(&self) -> Option<&std::io::Error> {
+        self.error.as_ref()
+    }
+
+    pub fn take_error(&mut self) -> Option<std::io::Error> {
+        self.error.take()
+    }
+
+    fn live_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.read_pos)
+    }
+
+    fn compact(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            self.scan_pos = 0;
+            return;
+        }
+        let rem = self.buf.len() - self.read_pos;
+        self.buf.copy_within(self.read_pos.., 0);
+        self.buf.truncate(rem);
+        self.scan_pos = self.scan_pos.saturating_sub(self.read_pos);
+        self.read_pos = 0;
+    }
+
     fn emit_lines(&mut self, outbox: &mut VecDeque<Item>) {
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-            line.pop(); // drop the '\n'
-            if line.last() == Some(&b'\r') {
-                line.pop(); // CRLF
+        while self.scan_pos < self.buf.len() {
+            if let Some(rel) = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n') {
+                let end = self.scan_pos + rel;
+                let mut line = self.buf[self.read_pos..end].to_vec();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                outbox.push_back(Item::Data(line));
+                self.read_pos = end + 1;
+                self.scan_pos = self.read_pos;
+            } else {
+                self.scan_pos = self.buf.len();
             }
-            outbox.push_back(Item::Data(line));
+        }
+        if self.read_pos >= self.buf.len()
+            || (self.read_pos >= 64 * 1024 && self.read_pos * 2 >= self.buf.len())
+        {
+            self.compact();
         }
     }
 }
@@ -90,10 +175,25 @@ impl Processor for SocketSource {
         }
         let mut progressed = false;
         let mut eof = false;
-        if let Some(s) = self.stream.as_mut() {
+        let mut overflowed = false;
+        if let Some(mut s) = self.stream.take() {
             let mut tmp = [0u8; 8192];
             loop {
-                match s.read(&mut tmp) {
+                if self.live_len() >= self.max_buf {
+                    self.compact();
+                    if self.live_len() >= self.max_buf {
+                        self.error = Some(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "socket source line buffer exceeded max capacity",
+                        ));
+                        overflowed = true;
+                        eof = true;
+                        progressed = true;
+                        break;
+                    }
+                }
+                let to_read = tmp.len().min(self.max_buf - self.live_len());
+                match s.read(&mut tmp[..to_read]) {
                     Ok(0) => {
                         eof = true;
                         progressed = true;
@@ -101,22 +201,31 @@ impl Processor for SocketSource {
                     }
                     Ok(n) => {
                         self.buf.extend_from_slice(&tmp[..n]);
+                        self.emit_lines(outbox);
                         progressed = true;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        self.error = Some(e);
                         eof = true;
                         progressed = true;
                         break;
                     }
                 }
             }
+            if !eof {
+                self.stream = Some(s);
+            }
         }
         self.emit_lines(outbox);
         if eof {
-            if !self.buf.is_empty() {
-                outbox.push_back(Item::Data(std::mem::take(&mut self.buf)));
+            if !overflowed && self.live_len() > 0 {
+                let rem = self.buf[self.read_pos..].to_vec();
+                outbox.push_back(Item::Data(rem));
             }
+            self.buf.clear();
+            self.read_pos = 0;
+            self.scan_pos = 0;
             outbox.push_back(Item::Done);
             self.done = true;
         }
@@ -128,31 +237,74 @@ impl Processor for SocketSource {
 /// TCP connection.
 pub struct SocketSink {
     stream: TcpStream,
+    error: Option<std::io::Error>,
 }
 
 impl SocketSink {
     pub fn connect(addr: &str) -> std::io::Result<SocketSink> {
         Ok(SocketSink {
             stream: TcpStream::connect(addr)?,
+            error: None,
         })
     }
     pub fn from_stream(stream: TcpStream) -> SocketSink {
-        SocketSink { stream }
+        SocketSink {
+            stream,
+            error: None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&std::io::Error> {
+        self.error.as_ref()
+    }
+
+    pub fn take_error(&mut self) -> Option<std::io::Error> {
+        self.error.take()
+    }
+
+    pub fn try_process(
+        &mut self,
+        inbox: &mut VecDeque<Item>,
+        _outbox: &mut VecDeque<Item>,
+    ) -> std::io::Result<bool> {
+        if let Some(e) = &self.error {
+            return Err(std::io::Error::new(e.kind(), e.to_string()));
+        }
+        let mut progressed = false;
+        while let Some(item) = inbox.pop_front() {
+            match item {
+                Item::Data(mut line) => {
+                    line.push(b'\n');
+                    if let Err(e) = self.stream.write_all(&line) {
+                        self.error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                        return Err(e);
+                    }
+                    progressed = true;
+                }
+                Item::Done => {
+                    progressed = true;
+                }
+                Item::Watermark(_) => {
+                    progressed = true;
+                }
+            }
+        }
+        if progressed {
+            if let Err(e) = self.stream.flush() {
+                self.error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                return Err(e);
+            }
+        }
+        Ok(progressed)
     }
 }
 
 impl Processor for SocketSink {
-    fn process(&mut self, inbox: &mut VecDeque<Item>, _outbox: &mut VecDeque<Item>) -> bool {
-        let mut progressed = false;
-        while let Some(item) = inbox.pop_front() {
-            if let Item::Data(mut line) = item {
-                line.push(b'\n');
-                let _ = self.stream.write_all(&line);
-                progressed = true;
-            }
+    fn process(&mut self, inbox: &mut VecDeque<Item>, outbox: &mut VecDeque<Item>) -> bool {
+        if self.error.is_some() {
+            return false;
         }
-        let _ = self.stream.flush();
-        progressed
+        self.try_process(inbox, outbox).unwrap_or(false)
     }
 }
 
@@ -271,5 +423,72 @@ mod tests {
             server.join().unwrap(),
             vec!["one".to_string(), "two".to_string()]
         );
+    }
+
+    #[test]
+    fn file_source_try_open_and_open_record_errors() {
+        let missing = std::path::Path::new("/no/such/file/jet_missing_test");
+        assert!(FileSource::try_open(missing).is_err());
+        let src = FileSource::open(missing);
+        assert!(src.error().is_some());
+    }
+
+    #[test]
+    fn socket_source_bounds_unterminated_line_buffer() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let payload = vec![b'x'; 256]; // no newline
+            let _ = conn.write_all(&payload);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        let mut src = SocketSource::connect(&addr.to_string())
+            .unwrap()
+            .with_max_buf_bytes(64);
+        let mut done = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !done && std::time::Instant::now() < deadline {
+            let (mut inbox, mut outbox) = (VecDeque::new(), VecDeque::new());
+            src.process(&mut inbox, &mut outbox);
+            for item in outbox {
+                if matches!(item, Item::Done) {
+                    done = true;
+                }
+            }
+            if !done {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        server.join().unwrap();
+        assert!(done);
+        assert!(src.error().is_some());
+    }
+
+    #[test]
+    fn socket_sink_propagates_write_error() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            drop(conn); // immediately close peer
+        });
+        let mut sink = SocketSink::connect(&addr.to_string()).unwrap();
+        server.join().unwrap();
+
+        let mut hit_err = false;
+        for _ in 0..16 {
+            let mut inbox = VecDeque::new();
+            inbox.push_back(Item::Data(vec![b'a'; 4096]));
+            if sink.try_process(&mut inbox, &mut VecDeque::new()).is_err() {
+                hit_err = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(hit_err);
+        assert!(sink.error().is_some());
     }
 }

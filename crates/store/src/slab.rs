@@ -22,33 +22,88 @@ struct SizeClass {
     obj: usize,
     bytes: Vec<u8>,
     free: Vec<u32>,
+    allocated: Vec<u64>,
     used: u32,
     cap: u32,
 }
 
 impl SizeClass {
     fn new(obj: usize, cap: u32) -> Self {
+        let words = (cap as usize).div_ceil(64);
         SizeClass {
             obj,
             bytes: vec![0u8; obj * cap as usize],
             free: Vec::new(),
+            allocated: vec![0u64; words],
             used: 0,
             cap,
         }
     }
-    fn alloc(&mut self) -> u32 {
+
+    fn is_allocated(&self, slot: u32) -> bool {
+        let word = (slot as usize) / 64;
+        let bit = (slot as usize) % 64;
+        self.allocated
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << bit)) != 0)
+    }
+
+    fn set_allocated(&mut self, slot: u32, val: bool) {
+        let word = (slot as usize) / 64;
+        let bit = (slot as usize) % 64;
+        if word >= self.allocated.len() {
+            self.allocated.resize(word + 1, 0);
+        }
+        if val {
+            self.allocated[word] |= 1u64 << bit;
+        } else {
+            self.allocated[word] &= !(1u64 << bit);
+        }
+    }
+
+    fn try_alloc(&mut self) -> Option<u32> {
         if let Some(s) = self.free.pop() {
-            return s;
+            self.set_allocated(s, true);
+            return Some(s);
         }
         if self.used == self.cap {
-            // Grow 1.5x to bound slack (vs doubling).
-            self.cap = (self.cap + self.cap / 2).max(self.cap + 1);
-            self.bytes.resize(self.obj * self.cap as usize, 0);
+            if self.cap == u32::MAX {
+                return None;
+            }
+            // Grow 1.5x to bound slack (vs doubling), guarding u32 and usize overflow.
+            let half = self.cap / 2;
+            let grown = self
+                .cap
+                .saturating_add(half)
+                .max(self.cap.saturating_add(1));
+            let new_bytes = self.obj.checked_mul(grown as usize)?;
+            self.bytes.resize(new_bytes, 0);
+            let words = (grown as usize).div_ceil(64);
+            if words > self.allocated.len() {
+                self.allocated.resize(words, 0);
+            }
+            self.cap = grown;
         }
         let s = self.used;
-        self.used += 1;
-        s
+        self.used = self.used.checked_add(1)?;
+        self.set_allocated(s, true);
+        Some(s)
     }
+
+    fn alloc(&mut self) -> u32 {
+        self.try_alloc()
+            .expect("slab size class u32 capacity overflow")
+    }
+
+    fn try_free(&mut self, slot: u32) -> bool {
+        if slot >= self.used || !self.is_allocated(slot) {
+            return false;
+        }
+        self.set_allocated(slot, false);
+        self.free.push(slot);
+        true
+    }
+
     fn off(&self, slot: u32) -> usize {
         slot as usize * self.obj
     }
@@ -58,6 +113,7 @@ pub struct Slab {
     classes: Vec<SizeClass>,
     overflow: Vec<Vec<u8>>,
     overflow_free: Vec<u32>,
+    overflow_allocated: Vec<bool>,
 }
 
 impl Default for Slab {
@@ -72,6 +128,7 @@ impl Slab {
             classes: CLASSES.iter().map(|&o| SizeClass::new(o, 64)).collect(),
             overflow: Vec::new(),
             overflow_free: Vec::new(),
+            overflow_allocated: Vec::new(),
         }
     }
 
@@ -81,7 +138,10 @@ impl Slab {
 
     /// Store the concatenation `a ++ b` and return a handle to it.
     pub fn put_two(&mut self, a: &[u8], b: &[u8]) -> Handle {
-        let len = a.len() + b.len();
+        let len = a
+            .len()
+            .checked_add(b.len())
+            .expect("slab entry length overflow");
         match Self::class_for(len) {
             Some(ci) => {
                 let slot = self.classes[ci].alloc();
@@ -100,10 +160,14 @@ impl Slab {
                 v.extend_from_slice(b);
                 let slot = if let Some(f) = self.overflow_free.pop() {
                     self.overflow[f as usize] = v;
+                    self.overflow_allocated[f as usize] = true;
                     f
                 } else {
+                    let idx = u32::try_from(self.overflow.len())
+                        .expect("slab overflow slot u32 overflow");
                     self.overflow.push(v);
-                    (self.overflow.len() - 1) as u32
+                    self.overflow_allocated.push(true);
+                    idx
                 };
                 Handle {
                     class: OVERFLOW,
@@ -124,13 +188,23 @@ impl Slab {
         }
     }
 
-    /// Reclaim the slot in O(1).
-    pub fn free(&mut self, h: Handle) {
+    /// Reclaim the slot in O(1). Returns `false` (and ignores) on double-free
+    /// or out-of-range handles.
+    pub fn free(&mut self, h: Handle) -> bool {
         if h.class == OVERFLOW {
-            self.overflow[h.slot as usize] = Vec::new();
+            let idx = h.slot as usize;
+            if idx >= self.overflow.len() || !self.overflow_allocated[idx] {
+                return false;
+            }
+            self.overflow_allocated[idx] = false;
+            self.overflow[idx] = Vec::new();
             self.overflow_free.push(h.slot);
+            true
         } else {
-            self.classes[h.class as usize].free.push(h.slot);
+            let Some(c) = self.classes.get_mut(h.class as usize) else {
+                return false;
+            };
+            c.try_free(h.slot)
         }
     }
 }
@@ -150,7 +224,7 @@ mod tests {
     fn free_reuses_the_slot() {
         let mut s = Slab::new();
         let h1 = s.put_two(b"ab", b"cd"); // len 4 -> class 8
-        s.free(h1);
+        assert!(s.free(h1));
         let h2 = s.put_two(b"ef", b"gh");
         assert_eq!(h1, h2, "freed slot is reused O(1)");
         assert_eq!(s.get(h2, 4), b"efgh");
@@ -163,5 +237,40 @@ mod tests {
         let h = s.put_two(&big, &[]);
         assert_eq!(h.class, OVERFLOW);
         assert_eq!(s.get(h, 20_000), &big[..]);
+    }
+
+    #[test]
+    fn double_free_is_ignored_without_aliasing() {
+        let mut s = Slab::new();
+        let h1 = s.put_two(b"aa", b"bb");
+        assert!(s.free(h1));
+        assert!(!s.free(h1), "second free of same handle must be rejected");
+
+        let a = s.put_two(b"11", b"22");
+        let b = s.put_two(b"33", b"44");
+        assert_ne!(a, b, "double free must not hand out aliased slots");
+        assert_eq!(s.get(a, 4), b"1122");
+        assert_eq!(s.get(b, 4), b"3344");
+
+        let big = vec![5u8; 20_000];
+        let ho = s.put_two(&big, &[]);
+        assert!(s.free(ho));
+        assert!(!s.free(ho), "overflow double free must be rejected");
+        let o1 = s.put_two(&vec![1u8; 20_000], &[]);
+        let o2 = s.put_two(&vec![2u8; 20_000], &[]);
+        assert_ne!(o1, o2);
+    }
+
+    #[test]
+    fn size_class_guards_u32_overflow() {
+        let mut sc = SizeClass {
+            obj: 8,
+            bytes: Vec::new(),
+            free: Vec::new(),
+            allocated: Vec::new(),
+            used: u32::MAX,
+            cap: u32::MAX,
+        };
+        assert_eq!(sc.try_alloc(), None);
     }
 }

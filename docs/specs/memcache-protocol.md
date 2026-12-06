@@ -1,6 +1,6 @@
 # Spec: Memcached ASCII protocol for BonsaiGrid
 
-**Status:** design → implementing. **Date:** 2026-07-04.
+**Status:** implemented. **Date:** 2026-12-06.
 **Companion:** [`docs/plans/memcache-protocol.md`](../plans/memcache-protocol.md) (implementation + test plan).
 
 ## 1. Motivation
@@ -31,6 +31,8 @@ protocol delivers two things:
 - UDP transport, SASL auth, `stats` (and sub-stats), `gat`/`gats`.
 - Delayed `flush_all <delay>` precision (we honour immediate flush; a delay is
   accepted but treated as immediate — documented).
+  *(Note: plaintext `auth <user> <pass>` + mTLS `peer_cert` principal binding and
+  RBAC on `"memcache"` ARE implemented via `execute_with_auth`.)*
 
 ## 3. Command surface & completeness vs memcached
 
@@ -53,6 +55,7 @@ memcached's ASCII protocol (`doc/protocol.txt`) command set, and our coverage:
 | Admin | `flush_all` | ✅ | immediate (delay accepted, treated as immediate) |
 | Admin | `version` | ✅ | `VERSION bonsaigrid-<v>` |
 | Admin | `verbosity` | ✅ | accepted, `OK` |
+| Admin | `auth <user> <pass>` | ✅ | validates against `Cfg`/`SecurityContext` (`OK` / `CLIENT_ERROR authentication failed`) |
 | Admin | `quit` | ✅ | close connection |
 | Admin | `stats [sub]` | ❌ phase 2 | large surface |
 | Meta | `mg/ms/md/ma/mn/me` | ❌ phase 2 | meta protocol |
@@ -62,10 +65,14 @@ memcached's ASCII protocol (`doc/protocol.txt`) command set, and our coverage:
 - **Text lines** terminated by `\r\n`. A command is one line, except **storage
   commands** which are `<line>\r\n<data block>\r\n` where the line's `<bytes>` field
   gives the data length.
-- **Framing** (`memcache::frame(acc) -> Frame`): find the first `\r\n`. If the verb
-  is a storage command (`set/add/replace/append/prepend/cas`), parse `<bytes>` and
-  require `line_len + bytes + 2` bytes present (data + trailing `\r\n`); otherwise the
-  command ends at the first `\r\n`. Returns `Need` (buffer more) or `Have(n)`.
+- **Framing** (`memcache::frame(acc) -> Frame`): find the first `\r\n` (capped at
+  `MAX_LINE = 4096`). If the verb is a storage command
+  (`set/add/replace/append/prepend/cas`), parse `<bytes>` and enforce
+  `<bytes> <= MAX_VALUE` (1 MiB) **before** buffering the body (oversize headers
+  emit `SERVER_ERROR object too large for cache\r\n` and close the connection).
+  Otherwise require `line_end + bytes + 2` bytes present (data + trailing `\r\n`).
+  Non-storage commands end at the first `\r\n`. Returns `Need` (buffer more) or
+  `Have(n)`.
 - The reactor accumulates partial reads in `Conn.acc` already; `Mode::Memcache`
   loops `frame` → dispatch → `drain(0..n)` like the binary path.
 
@@ -99,13 +106,17 @@ memcached's ASCII protocol (`doc/protocol.txt`) command set, and our coverage:
 
 ## 7. Reactor integration
 
-- New `Mode::Memcache`. Detection: after `CP2` (binary), a **lowercase** memcached
-  verb (`get `, `gets `, `set `, `add `, …) selects `Memcache`; uppercase HTTP methods
-  still select `Http`. (memcached verbs are lowercase; HTTP methods uppercase — no
-  collision.)
-- `reactor::run` gains a `memcache: FnMut(&[u8], &mut Vec<u8>) -> bool` closure
-  (returns `true` to close the connection, for `quit`). Both call sites (main.rs
-  single-core + per-core) build it over the shared `Store`, exactly like `dispatch`.
+- `Mode::Memcache`. Detection (`reactor.rs::sniff_mode`): after `CP2` (binary) and
+  `*` (RESP), HTTP preambles (`GET`/`POST`/`PUT`/`DELETE`/`HEAD`/`OPTIONS`/`PATCH` with
+  `/path` or ` HTTP/`) select `Mode::Http`, uppercase RESP inline verbs (`PING`, `QUIT`,
+  `AUTH`, `GET`, `SET`, ...) select `Mode::Resp`, and lowercase Memcached verbs (`get`,
+  `gets`, `set`, `add`, `replace`, `append`, `prepend`, `cas`, `delete`, `touch`,
+  `incr`, `decr`, `stats`, `flush_all`, `version`, `verbosity`, `quit`, `auth`) select
+  `Mode::Memcache`.
+- `reactor::run_ex` passes `(cmd, conn_id, peer_cert, out)` so each Memcache connection
+  tracks its authenticated `Principal`, enforces RBAC (`ResourceType::Map`, `"memcache"`),
+  and offloads PBKDF2 `auth` via `AuthPool` (`reactor::run` keeps the simpler signature
+  for embedded `crates/jni` and unit tests).
 
 ## 8. Error handling
 

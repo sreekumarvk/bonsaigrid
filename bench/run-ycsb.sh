@@ -21,9 +21,13 @@ RECORDS="${RECORDS:-500000}"; OPS="${OPS:-500000}"; THREADS="${THREADS:-50}"
 FIELDLEN="${FIELDLEN:-100}"; WORKLOADS="${WORKLOADS:-a b c d f}"
 DOCKER="${DOCKER:-docker}"; IMG_GO="${IMG_GO:-golang:1.24}"; IMG_RUN="${IMG_RUN:-alpine:3}"
 IMG_REDIS="${IMG_REDIS:-redis:7.4-alpine}"; IMG_MEMCACHED="${IMG_MEMCACHED:-memcached:1.6-alpine}"; MC_MEM_MB="${MC_MEM_MB:-4096}"
+REDIS_IO_THREADS="${REDIS_IO_THREADS:-1}"
+REDIS_IO_THREADS_DO_READS="${REDIS_IO_THREADS_DO_READS:-yes}"
 _OSID=ubuntu; _OSVER=24.04; [ -r /etc/os-release ] && . /etc/os-release && _OSID="${ID:-ubuntu}" && _OSVER="${VERSION_ID:-24.04}"
 IMG_BONSAI_BASE="${IMG_BONSAI_BASE:-${_OSID}:${_OSVER}}"
 YBIN="${YBIN:-$ROOT/bench/ycsb/go-ycsb}"
+GO_YCSB_TAG="${GO_YCSB_TAG:-v1.0.3}"
+GO_YCSB_SHA="${GO_YCSB_SHA:-f030f9942393a8febbf4365c2d582711723159f5}"
 
 BACKENDS_DEFAULT="memcached bonsaigrid-mc redis bonsaigrid-redis"
 POS=(); for a in "$@"; do case "$a" in -h|--help) sed -n '2,16p' "$0"; exit 0;; *) POS+=("$a");; esac; done
@@ -45,8 +49,14 @@ port_of(){ case "$1" in memcached) echo 11211;; redis) echo 6379;; bonsaigrid-mc
 start_server(){ case "$1" in
   memcached) $DOCKER run -d --name bench_memcached --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
       "$IMG_MEMCACHED" memcached -m "$MC_MEM_MB" -p 11211 -t "$SERVER_NCPU" >/dev/null; wait_port 127.0.0.1 11211 ;;
-  redis) $DOCKER run -d --name bench_redis --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
-      "$IMG_REDIS" redis-server --port 6379 --save '' --appendonly no >/dev/null; wait_port 127.0.0.1 6379 ;;
+  redis)
+      local redis_args=(--port 6379 --save '' --appendonly no)
+      if [ "$REDIS_IO_THREADS" -gt 1 ] 2>/dev/null; then
+        redis_args+=(--io-threads "$REDIS_IO_THREADS")
+        [ "$REDIS_IO_THREADS_DO_READS" = "yes" ] && redis_args+=(--io-threads-do-reads yes)
+      fi
+      $DOCKER run -d --name bench_redis --network host --cpuset-cpus="$SERVER_CPUS" --memory="$SERVER_MEM" \
+        "$IMG_REDIS" redis-server "${redis_args[@]}" >/dev/null; wait_port 127.0.0.1 6379 ;;
   bonsaigrid-mc|bonsaigrid-redis) $DOCKER run -d --name bench_bonsaigrid --network host --cpuset-cpus="$SERVER_CPUS" \
       --memory="$SERVER_MEM" --security-opt seccomp=unconfined -v "$ROOT":/w -w /w -e BONSAI_CORES="$SERVER_NCPU" \
       "$IMG_BONSAI_BASE" ./target/release/server >/dev/null; wait_port 127.0.0.1 5701 30 || die "bonsaigrid :5701" ;;
@@ -61,22 +71,30 @@ if [[ " $BACKENDS " == *bonsaigrid* ]]; then cargo build --release -q -p server 
 # driver (bench/ycsb/patch/) that go-ycsb lacks, so the matrix can target the
 # memcached-protocol backends too. Delete the cached binary to force a rebuild.
 if [ ! -x "$YBIN" ]; then
-  log "Building go-ycsb (static, + memcache driver) via $IMG_GO"
+  log "Building go-ycsb ($GO_YCSB_TAG, static, + memcache driver) via $IMG_GO"
   GOCACHE_DIR="${GOCACHE_DIR:-$HOME/.cache/bonsai-bench/gocache}"; mkdir -p "$GOCACHE_DIR" "$(dirname "$YBIN")"
   $DOCKER run --rm -v "$(dirname "$YBIN")":/out -v "$ROOT":/src -v "$GOCACHE_DIR":/go \
-    -e CGO_ENABLED=0 -e GOFLAGS=-mod=mod "$IMG_GO" sh -c '
-      git clone --depth 1 -q https://github.com/pingcap/go-ycsb /s &&
-      mkdir -p /s/db/memcache &&
-      cp /src/bench/ycsb/patch/memcache_db.go /s/db/memcache/db.go &&
-      cp /src/bench/ycsb/patch/memcache_register.go /s/cmd/go-ycsb/zz_memcache.go &&
-      cd /s && go get github.com/bradfitz/gomemcache/memcache &&
+    -e CGO_ENABLED=0 -e GOFLAGS=-mod=mod \
+    -e GO_YCSB_TAG="$GO_YCSB_TAG" -e GO_YCSB_SHA="$GO_YCSB_SHA" \
+    "$IMG_GO" sh -c '
+      set -e
+      git clone --branch "$GO_YCSB_TAG" --depth 1 -q https://github.com/pingcap/go-ycsb /s
+      actual=$(git -C /s rev-parse HEAD)
+      if [ "$actual" != "$GO_YCSB_SHA" ]; then
+        echo "go-ycsb SHA mismatch: got $actual expected $GO_YCSB_SHA" >&2
+        exit 1
+      fi
+      mkdir -p /s/db/memcache
+      cp /src/bench/ycsb/patch/memcache_db.go /s/db/memcache/db.go
+      cp /src/bench/ycsb/patch/memcache_register.go /s/cmd/go-ycsb/zz_memcache.go
+      cd /s && go get github.com/bradfitz/gomemcache/memcache
       go build -o /out/go-ycsb ./cmd/go-ycsb' \
     || die "go-ycsb build failed"
   info "built $YBIN"
 fi
 
 log "YCSB matrix: records=$RECORDS ops=$OPS threads=$THREADS fieldlen=${FIELDLEN}B workloads=[$WORKLOADS]"
-info "server cpuset=$SERVER_CPUS mem=$SERVER_MEM · client cpuset=$CLIENT_CPUS"
+info "server cpuset=$SERVER_CPUS mem=$SERVER_MEM · client cpuset=$CLIENT_CPUS · redis_io_threads=$REDIS_IO_THREADS"
 mkdir -p "$LOADDIR/ycsb"; rm -f "$LOADDIR/ycsb"/*.txt
 
 # run go-ycsb (load or run) in the client cpuset against a backend, picking the
@@ -97,17 +115,19 @@ ydriver(){ # phase backend port workload_file out
 
 for t in $BACKENDS; do
   port=$(port_of "$t"); [ -n "$port" ] || { warn "unknown backend $t"; continue; }
-  log "$t (redis driver :$port)"; start_server "$t"
-  info "load $RECORDS records ..."
-  ydriver load "$t" "$port" workloada "/tmp/ycsb_load_$t.txt"
+  log "$t ($(driver_of "$t") driver :$port)"
   for w in $WORKLOADS; do
-    printf '    workload %s ... ' "$w"
+    # Fresh server + load per workload so mutations/inserts from earlier workloads
+    # (e.g. workload D inserts) never leak into subsequent workloads.
+    start_server "$t"
+    ydriver load "$t" "$port" workloada "/tmp/ycsb_load_${t}_${w}.txt"
+    printf '    workload %s (fresh load %s records) ... ' "$w" "$RECORDS"
     ydriver run "$t" "$port" "workload$w" "$LOADDIR/ycsb/${t}-${w}.txt"
     grep '^TOTAL' "$LOADDIR/ycsb/${t}-${w}.txt" | tail -1 | \
       sed -E 's/.*OPS: ([0-9.]+).* 99th\(us\): ([0-9]+), 99\.9th\(us\): ([0-9]+).*/\1 ops\/s  p99=\2us p99.9=\3us/' \
       || echo "(no result)"
+    stop_server "$t"
   done
-  stop_server "$t"
 done
 
 log "Merging + plotting"

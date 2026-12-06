@@ -16,18 +16,26 @@ PORT="${PORT:-5701}"
 echo "Building server + bench (release)..."
 cargo build --release -q -p server -p bench
 
+SRV_PID=""
+cleanup() {
+  [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null || true
+  [ -n "$SRV_PID" ] && wait "$SRV_PID" 2>/dev/null || true
+  SRV_PID=""
+}
+trap cleanup EXIT INT TERM
+
 fail=0
 check() { # op (put|set)
-  local op="$1" srv out
+  local op="$1" out rc=0
   ./target/release/server >/tmp/vc_"$op".log 2>&1 &
-  srv=$!
+  SRV_PID=$!
   # wait for the port
   timeout 30 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; do sleep 0.2; done"
-  out=$(BENCH_ADDR="127.0.0.1:$PORT" ./target/release/bench verify "$N" 128 0 "$op")
-  kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
+  out=$(BENCH_ADDR="127.0.0.1:$PORT" ./target/release/bench verify "$N" 128 0 "$op") || rc=$?
+  cleanup
   echo "--- $op ---"; echo "$out" | sed -n '2,6p'
-  if ! echo "$out" | grep -q "PASS"; then
-    echo "  >>> FAIL: $op round-trip did not return stored data"; fail=1
+  if [ "$rc" -ne 0 ] || ! echo "$out" | grep -q "PASS"; then
+    echo "  >>> FAIL: $op round-trip did not return stored data (exit=$rc)"; fail=1
   fi
 }
 

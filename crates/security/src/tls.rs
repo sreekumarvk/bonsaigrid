@@ -19,6 +19,13 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
+/// Maximum permitted TLS record size on the wire during userspace handshake
+/// (16 KiB plaintext + 2 KiB cipher/header overhead).
+pub const MAX_TLS_RECORD_CIPHERTEXT: usize = 16384 + 2048;
+
+/// Maximum buffered incomplete handshake bytes per connection (256 KiB).
+pub const MAX_HANDSHAKE_BUF: usize = 256 * 1024;
+
 /// Per-node TLS posture. `permissive` accepts both TLS and plaintext (for a
 /// zero-downtime rollout); `required` is TLS-only; `disabled` is plaintext-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,14 +36,30 @@ pub enum TlsMode {
 }
 
 impl TlsMode {
-    /// Parse `BONSAI_TLS_MODE` (case-insensitive); unknown/empty → `Disabled`.
-    pub fn parse(s: &str) -> TlsMode {
-        match s.to_ascii_lowercase().as_str() {
-            "permissive" => TlsMode::Permissive,
-            "required" => TlsMode::Required,
-            _ => TlsMode::Disabled,
+    /// Parse a TLS mode string (case-insensitive). Returns `Err` for unknown values
+    /// so misconfiguration fails fast instead of silently disabling TLS.
+    pub fn parse(s: &str) -> Result<TlsMode, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "false" | "0" | "none" => Ok(TlsMode::Disabled),
+            "permissive" | "optional" | "allow" => Ok(TlsMode::Permissive),
+            "required" | "require" | "strict" => Ok(TlsMode::Required),
+            _ => Err(format!(
+                "invalid TLS mode {s:?}: expected disabled, permissive, or required"
+            )),
         }
     }
+
+    /// Parse `BONSAI_TLS_MODE` from an optional environment variable value.
+    /// Unset (`None`) or empty (`""`) defaults to `Disabled`; any non-empty
+    /// unknown value returns `Err`.
+    pub fn from_env(opt: Option<&str>) -> Result<TlsMode, String> {
+        match opt {
+            None => Ok(TlsMode::Disabled),
+            Some(s) if s.trim().is_empty() => Ok(TlsMode::Disabled),
+            Some(s) => Self::parse(s),
+        }
+    }
+
     pub fn tls_enabled(self) -> bool {
         self != TlsMode::Disabled
     }
@@ -70,14 +93,28 @@ pub fn load_ca(pem: &[u8]) -> io::Result<RootCertStore> {
 
 // ---- rustls config ----------------------------------------------------------
 
-/// Server config (TLS 1.3, secret extraction on for kTLS). `client_ca` present
-/// enables mutual TLS (the peer must present a cert trusted by that CA).
+/// Build a rustls `CryptoProvider` restricted solely to the TLS 1.3 AES-GCM
+/// suites supported by Linux kTLS (`TLS_AES_256_GCM_SHA384` and
+/// `TLS_AES_128_GCM_SHA256`), excluding ChaCha20-Poly1305 and legacy TLS 1.2
+/// suites so negotiated connections never fail kTLS offload.
+fn ktls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = ring::default_provider();
+    provider.cipher_suites = vec![
+        ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    Arc::new(provider)
+}
+
+/// Server config (TLS 1.3, AES-GCM only, secret extraction on for kTLS).
+/// `client_ca` present enables mutual TLS (the peer must present a cert trusted
+/// by that CA).
 pub fn server_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_ca: Option<RootCertStore>,
 ) -> io::Result<Arc<ServerConfig>> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = ktls_crypto_provider();
     let builder = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(to_io)?;
@@ -99,13 +136,13 @@ pub fn server_config(
     Ok(Arc::new(config))
 }
 
-/// Client config (TLS 1.3, secret extraction on). `client_auth` present presents
-/// a client certificate (for member mTLS).
+/// Client config (TLS 1.3, AES-GCM only, secret extraction on). `client_auth`
+/// present presents a client certificate (for member mTLS).
 pub fn client_config(
     roots: RootCertStore,
     client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> io::Result<Arc<ClientConfig>> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = ktls_crypto_provider();
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(to_io)?
@@ -237,9 +274,15 @@ fn pump_conn<S: rustls::SideData>(
     plain: &mut Vec<u8>,
 ) -> io::Result<bool> {
     use std::io::Read;
+    if buf.len().saturating_add(incoming.len()) > MAX_HANDSHAKE_BUF {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS handshake buffer exceeded limit",
+        ));
+    }
     buf.extend_from_slice(incoming);
 
-    while let Some(rec_len) = complete_record_len(buf) {
+    while let Some(rec_len) = complete_record_len(buf)? {
         let mut rec: &[u8] = &buf[..rec_len];
         conn.read_tls(&mut rec)?;
         buf.drain(0..rec_len);
@@ -328,18 +371,25 @@ fn clone_key(key: &PrivateKeyDer<'static>) -> PrivateKeyDer<'static> {
 }
 
 /// Length (header + payload) of the first complete TLS record in `buf`, or
-/// `None` if a full record isn't present yet. A TLS record is
+/// `Ok(None)` if a full record isn't present yet. Returns `Err(InvalidData)` if
+/// the record length exceeds [`MAX_TLS_RECORD_CIPHERTEXT`]. A TLS record is
 /// `type(1) | version(2) | length(2, big-endian) | payload(length)`.
-fn complete_record_len(buf: &[u8]) -> Option<usize> {
+fn complete_record_len(buf: &[u8]) -> io::Result<Option<usize>> {
     if buf.len() < 5 {
-        return None;
+        return Ok(None);
     }
     let payload = u16::from_be_bytes([buf[3], buf[4]]) as usize;
     let total = 5 + payload;
+    if total > MAX_TLS_RECORD_CIPHERTEXT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("TLS record length {total} exceeds maximum {MAX_TLS_RECORD_CIPHERTEXT}"),
+        ));
+    }
     if buf.len() < total {
-        None
+        Ok(None)
     } else {
-        Some(total)
+        Ok(Some(total))
     }
 }
 
@@ -470,10 +520,25 @@ mod tests {
 
     #[test]
     fn mode_parse() {
-        assert_eq!(TlsMode::parse("disabled"), TlsMode::Disabled);
-        assert_eq!(TlsMode::parse("Permissive"), TlsMode::Permissive);
-        assert_eq!(TlsMode::parse("REQUIRED"), TlsMode::Required);
-        assert_eq!(TlsMode::parse("bogus"), TlsMode::Disabled);
+        for s in ["disabled", "DISABLED", "off", "false", "0", "none"] {
+            assert_eq!(TlsMode::parse(s), Ok(TlsMode::Disabled));
+        }
+        for s in ["permissive", "Permissive", "optional", "allow"] {
+            assert_eq!(TlsMode::parse(s), Ok(TlsMode::Permissive));
+        }
+        for s in ["required", "REQUIRED", "require", "strict"] {
+            assert_eq!(TlsMode::parse(s), Ok(TlsMode::Required));
+        }
+        assert!(TlsMode::parse("bogus").is_err());
+        assert!(TlsMode::parse("").is_err());
+        assert!(TlsMode::parse("   ").is_err());
+
+        assert_eq!(TlsMode::from_env(None), Ok(TlsMode::Disabled));
+        assert_eq!(TlsMode::from_env(Some("")), Ok(TlsMode::Disabled));
+        assert_eq!(TlsMode::from_env(Some("  ")), Ok(TlsMode::Disabled));
+        assert_eq!(TlsMode::from_env(Some("required")), Ok(TlsMode::Required));
+        assert!(TlsMode::from_env(Some("bogus")).is_err());
+
         assert!(TlsMode::Required.tls_enabled());
         assert!(!TlsMode::Disabled.tls_enabled());
     }
@@ -487,5 +552,122 @@ mod tests {
         assert_eq!(certs.len(), 1);
         load_private_key(key_pem.as_bytes()).unwrap();
         load_ca(cert_pem.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn cipher_suites_restricted_to_aes_gcm() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let certs = load_certs(cert_pem.as_bytes()).unwrap();
+        let key = load_private_key(key_pem.as_bytes()).unwrap();
+        let server_cfg = server_config(certs.clone(), key, None).unwrap();
+
+        // Build a client offering ONLY ChaCha20-Poly1305: server must reject it.
+        let mut chacha_provider = ring::default_provider();
+        chacha_provider.cipher_suites = vec![ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256];
+        let mut roots = RootCertStore::empty();
+        for c in certs {
+            roots.add(c).unwrap();
+        }
+        let chacha_client = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(chacha_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth(),
+        );
+
+        let mut srv = Handshake::server(server_cfg.clone()).unwrap();
+        let mut cli = Handshake::client(chacha_client, "localhost").unwrap();
+        let (mut c2s, mut s2c, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        cli.pump(&[], &mut c2s, &mut plain).unwrap();
+        let err = srv.pump(&c2s, &mut s2c, &mut plain).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // An AES-GCM client configured via `client_config` succeeds.
+        let aes_client = client_config(roots, None).unwrap();
+        let mut srv = Handshake::server(server_cfg).unwrap();
+        let mut cli = Handshake::client(aes_client, "localhost").unwrap();
+        c2s.clear();
+        s2c.clear();
+        cli.pump(&[], &mut c2s, &mut plain).unwrap();
+        loop {
+            let mut next_s2c = Vec::new();
+            let srv_done = srv.pump(&c2s, &mut next_s2c, &mut plain).unwrap();
+            c2s.clear();
+            let cli_done = cli.pump(&next_s2c, &mut c2s, &mut plain).unwrap();
+            if srv_done && cli_done {
+                break;
+            }
+        }
+        assert!(srv.peer_cert_der().is_none());
+    }
+
+    #[test]
+    fn mtls_exposes_peer_cert_der() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let certs = load_certs(cert_pem.as_bytes()).unwrap();
+        let expected_der = certs[0].as_ref().to_vec();
+        let key = load_private_key(key_pem.as_bytes()).unwrap();
+        let ca = load_ca(cert_pem.as_bytes()).unwrap();
+
+        let server_cfg = server_config(certs.clone(), clone_key(&key), Some(ca.clone())).unwrap();
+        let client_cfg = client_config(ca, Some((certs, key))).unwrap();
+
+        let mut srv = Handshake::server(server_cfg).unwrap();
+        let mut cli = Handshake::client(client_cfg, "localhost").unwrap();
+        let (mut c2s, mut plain) = (Vec::new(), Vec::new());
+        cli.pump(&[], &mut c2s, &mut plain).unwrap();
+        loop {
+            let mut s2c = Vec::new();
+            let srv_done = srv.pump(&c2s, &mut s2c, &mut plain).unwrap();
+            c2s.clear();
+            let cli_done = cli.pump(&s2c, &mut c2s, &mut plain).unwrap();
+            if srv_done && cli_done {
+                break;
+            }
+        }
+        assert_eq!(
+            srv.peer_cert_der().as_deref(),
+            Some(expected_der.as_slice())
+        );
+    }
+
+    #[test]
+    fn rejects_oversize_tls_record_and_handshake_buf() {
+        // Record header claiming payload length > MAX_TLS_RECORD_CIPHERTEXT - 5.
+        let payload_len = (MAX_TLS_RECORD_CIPHERTEXT - 4) as u16;
+        let mut hdr = vec![0x16, 0x03, 0x01];
+        hdr.extend_from_slice(&payload_len.to_be_bytes());
+        let err = complete_record_len(&hdr).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Exact boundary is accepted (returns Ok(None) while incomplete, Ok(Some) when complete).
+        let ok_len = (MAX_TLS_RECORD_CIPHERTEXT - 5) as u16;
+        let mut ok_hdr = vec![0x16, 0x03, 0x01];
+        ok_hdr.extend_from_slice(&ok_len.to_be_bytes());
+        assert_eq!(complete_record_len(&ok_hdr).unwrap(), None);
+        ok_hdr.resize(MAX_TLS_RECORD_CIPHERTEXT, 0);
+        assert_eq!(
+            complete_record_len(&ok_hdr).unwrap(),
+            Some(MAX_TLS_RECORD_CIPHERTEXT)
+        );
+
+        // Oversized incoming buffer into Handshake::pump fails with InvalidData.
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_cfg = server_config(
+            load_certs(ck.cert.pem().as_bytes()).unwrap(),
+            load_private_key(ck.key_pair.serialize_pem().as_bytes()).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut hs = Handshake::server(server_cfg).unwrap();
+        let huge = vec![0u8; MAX_HANDSHAKE_BUF + 1];
+        let (mut send, mut plain) = (Vec::new(), Vec::new());
+        let err = hs.pump(&huge, &mut send, &mut plain).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

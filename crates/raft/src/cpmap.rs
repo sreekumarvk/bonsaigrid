@@ -38,10 +38,12 @@ fn put_blob(b: &mut Vec<u8>, x: &[u8]) {
     b.extend_from_slice(x);
 }
 fn get_blob(b: &[u8], p: &mut usize) -> Option<Vec<u8>> {
-    let n = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?) as usize;
-    *p += 4;
-    let s = b.get(*p..*p + n)?.to_vec();
-    *p += n;
+    let n_end = p.checked_add(4)?;
+    let n = u32::from_le_bytes(b.get(*p..n_end)?.try_into().ok()?) as usize;
+    *p = n_end;
+    let end = p.checked_add(n)?;
+    let s = b.get(*p..end)?.to_vec();
+    *p = end;
     Some(s)
 }
 
@@ -149,8 +151,8 @@ impl CpMapSm {
                 }
             }
             MapOp::Replace(k, v) => {
-                if m.contains_key(&k) {
-                    CpReply::Data(m.insert(k, v))
+                if let std::collections::hash_map::Entry::Occupied(mut e) = m.entry(k) {
+                    CpReply::Data(Some(e.insert(v)))
                 } else {
                     CpReply::Data(None)
                 }
@@ -177,6 +179,47 @@ impl CpMapSm {
     }
     pub fn size(&self, name: &str) -> usize {
         self.maps.get(name).map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.maps.len() as u32).to_le_bytes());
+        for (name, m) in &self.maps {
+            put_blob(out, name.as_bytes());
+            out.extend_from_slice(&(m.len() as u32).to_le_bytes());
+            for (k, v) in m {
+                put_blob(out, k);
+                put_blob(out, v);
+            }
+        }
+    }
+
+    pub(crate) fn decode_snapshot(b: &[u8], p: &mut usize) -> Option<CpMapSm> {
+        let nm_end = p.checked_add(4)?;
+        let nm = u32::from_le_bytes(b.get(*p..nm_end)?.try_into().ok()?) as usize;
+        *p = nm_end;
+        let rem = b.len().saturating_sub(*p);
+        if nm > rem / 8 {
+            return None;
+        }
+        let mut maps = HashMap::with_capacity(nm.min(4096));
+        for _ in 0..nm {
+            let name = String::from_utf8(get_blob(b, p)?).ok()?;
+            let ne_end = p.checked_add(4)?;
+            let ne = u32::from_le_bytes(b.get(*p..ne_end)?.try_into().ok()?) as usize;
+            *p = ne_end;
+            let rem = b.len().saturating_sub(*p);
+            if ne > rem / 8 {
+                return None;
+            }
+            let mut m = HashMap::with_capacity(ne.min(4096));
+            for _ in 0..ne {
+                let k = get_blob(b, p)?;
+                let v = get_blob(b, p)?;
+                m.insert(k, v);
+            }
+            maps.insert(name, m);
+        }
+        Some(CpMapSm { maps })
     }
 }
 

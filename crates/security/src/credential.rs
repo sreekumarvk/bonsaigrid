@@ -10,6 +10,9 @@ use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+/// Minimum permitted PBKDF2 iteration count for configured credentials.
+pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+
 /// Default PBKDF2 iteration count (OWASP-recommended floor for HMAC-SHA256).
 pub const DEFAULT_ITERATIONS: u32 = 600_000;
 
@@ -22,7 +25,10 @@ pub struct CredentialHash {
 }
 
 /// Derive the PBKDF2-HMAC-SHA256 hash of `password` under `salt`/`iterations`.
+///
+/// Panics if `iterations == 0` (`pbkdf2_hmac` would otherwise emit an all-zero digest).
 pub fn hash_password(password: &[u8], salt: &[u8; 16], iterations: u32) -> [u8; 32] {
+    assert!(iterations > 0, "PBKDF2 iterations must be greater than 0");
     let mut out = [0u8; 32];
     pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out);
     out
@@ -30,7 +36,10 @@ pub fn hash_password(password: &[u8], salt: &[u8; 16], iterations: u32) -> [u8; 
 
 impl CredentialHash {
     /// Build a verifier from a plaintext password and a random salt.
+    ///
+    /// Panics if `iterations == 0`.
     pub fn new(password: &[u8], salt: [u8; 16], iterations: u32) -> CredentialHash {
+        assert!(iterations > 0, "PBKDF2 iterations must be greater than 0");
         CredentialHash {
             salt,
             iterations,
@@ -40,6 +49,9 @@ impl CredentialHash {
 
     /// Constant-time check that `password` matches this credential.
     pub fn verify(&self, password: &[u8]) -> bool {
+        if self.iterations == 0 {
+            return false;
+        }
         let candidate = hash_password(password, &self.salt, self.iterations);
         candidate.ct_eq(&self.hash).into()
     }
@@ -81,7 +93,11 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 
 impl CredentialConfig {
     /// Resolve the JSON form into a usable [`CredentialHash`].
+    /// Returns `None` if `iterations < MIN_PBKDF2_ITERATIONS` or hex decoding fails.
     pub fn resolve(&self) -> Option<CredentialHash> {
+        if self.iterations < MIN_PBKDF2_ITERATIONS {
+            return None;
+        }
         Some(CredentialHash {
             salt: hex_to_bytes::<16>(&self.salt_hex)?,
             iterations: self.iterations,
@@ -137,5 +153,50 @@ mod tests {
         let resolved = cfg.resolve().unwrap();
         assert!(resolved.verify(b"pw"));
         assert!(!resolved.verify(b"nope"));
+    }
+
+    #[test]
+    fn credential_config_enforces_min_pbkdf2_iterations() {
+        let salt = [6u8; 16];
+        for below in [0, 1, 10_000, MIN_PBKDF2_ITERATIONS - 1] {
+            let cfg = CredentialConfig {
+                salt_hex: bytes_to_hex(&salt),
+                hash_hex: bytes_to_hex(&[0u8; 32]),
+                iterations: below,
+            };
+            assert!(
+                cfg.resolve().is_none(),
+                "iterations={below} below MIN_PBKDF2_ITERATIONS must be rejected"
+            );
+        }
+        let ok_hash = hash_password(b"pw", &salt, MIN_PBKDF2_ITERATIONS);
+        let ok_cfg = CredentialConfig {
+            salt_hex: bytes_to_hex(&salt),
+            hash_hex: bytes_to_hex(&ok_hash),
+            iterations: MIN_PBKDF2_ITERATIONS,
+        };
+        assert!(ok_cfg.resolve().unwrap().verify(b"pw"));
+    }
+
+    #[test]
+    #[should_panic(expected = "PBKDF2 iterations must be greater than 0")]
+    fn hash_password_rejects_zero_iterations() {
+        let _ = hash_password(b"secret", &[0u8; 16], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "PBKDF2 iterations must be greater than 0")]
+    fn credential_hash_new_rejects_zero_iterations() {
+        let _ = CredentialHash::new(b"secret", [0u8; 16], 0);
+    }
+
+    #[test]
+    fn verify_rejects_zero_iterations_safely() {
+        let c = CredentialHash {
+            salt: [0u8; 16],
+            iterations: 0,
+            hash: [0u8; 32],
+        };
+        assert!(!c.verify(b"anything"));
     }
 }

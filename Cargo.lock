@@ -102,7 +102,6 @@ dependencies = [
 name = "bonsaigrid-jni"
 version = "0.0.0"
 dependencies = [
- "core_affinity",
  "jet",
  "jni",
  "security",
@@ -110,7 +109,6 @@ dependencies = [
  "server",
  "socket2 0.5.10",
  "store",
- "tokio",
 ]
 
 [[package]]

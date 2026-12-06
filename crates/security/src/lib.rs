@@ -14,7 +14,9 @@ pub mod principal;
 pub mod tls;
 
 pub use identity::{IdentityProvider, StaticIdentityProvider};
-pub use optable::{classify, resource_name, Decision};
+pub use optable::{
+    check_sql_access, classify, classify_create_proxy, resource_name, Decision, SqlOpKind,
+};
 pub use permission::{Action, ResourceType};
 pub use principal::Principal;
 
@@ -77,5 +79,36 @@ mod tests {
         assert!(!ctx.requires_auth());
         let p = ctx.authenticate(None, None).unwrap();
         assert!(p.authorize(ResourceType::Map, "any", Action::Put));
+    }
+
+    #[test]
+    fn authenticate_cert_resolves_subject_cn() {
+        let salt = [7u8; 16];
+        let hash = credential::hash_password(b"pw", &salt, credential::DEFAULT_ITERATIONS);
+        let json = format!(
+            r#"{{"principals":[{{"name":"svc-a","credential":{{"salt_hex":"{}","hash_hex":"{}","iterations":{}}},"permissions":[{{"resource_type":"map","name":"orders*","actions":["read"]}}]}}]}}"#,
+            credential::bytes_to_hex(&salt),
+            credential::bytes_to_hex(&hash),
+            credential::DEFAULT_ITERATIONS,
+        );
+        let ctx = SecurityContext::from_json(&json).unwrap();
+
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "svc-a");
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        let princ = ctx.authenticate_cert(cert.der().as_ref()).unwrap();
+        assert_eq!(princ.name, "svc-a");
+        assert!(princ.authorize(ResourceType::Map, "orders1", Action::Read));
+        assert!(!princ.authorize(ResourceType::Map, "orders1", Action::Put));
+
+        let mut unknown_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        unknown_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "unknown");
+        let unknown_cert = unknown_params.self_signed(&kp).unwrap();
+        assert!(ctx.authenticate_cert(unknown_cert.der().as_ref()).is_none());
     }
 }

@@ -80,16 +80,17 @@ impl SessionSm {
 
     /// Create a session; returns its id (its deadline is `clock + TTL`).
     pub fn create(&mut self) -> i64 {
-        self.next_id += 1;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let id = self.next_id;
-        self.sessions.insert(id, self.clock + TTL_TICKS);
+        self.sessions
+            .insert(id, self.clock.saturating_add(TTL_TICKS));
         id
     }
 
     /// Renew a session's lease; returns whether it existed.
     pub fn heartbeat(&mut self, id: i64) -> bool {
         if let Some(d) = self.sessions.get_mut(&id) {
-            *d = self.clock + TTL_TICKS;
+            *d = self.clock.saturating_add(TTL_TICKS);
             true
         } else {
             false
@@ -103,7 +104,7 @@ impl SessionSm {
 
     /// Advance the logical clock one tick and return newly-expired session ids.
     pub fn tick(&mut self) -> Vec<i64> {
-        self.clock += 1;
+        self.clock = self.clock.saturating_add(1);
         let now = self.clock;
         let expired: Vec<i64> = self
             .sessions
@@ -119,12 +120,63 @@ impl SessionSm {
 
     /// A fresh, unique thread id.
     pub fn generate_thread_id(&mut self) -> i64 {
-        self.next_thread_id += 1;
+        self.next_thread_id = self.next_thread_id.checked_add(1).unwrap_or(1);
         self.next_thread_id
     }
 
     pub fn is_active(&self, id: i64) -> bool {
         self.sessions.contains_key(&id)
+    }
+
+    /// Whether any CP sessions are currently active.
+    pub fn has_active_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    pub(crate) fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.clock.to_le_bytes());
+        out.extend_from_slice(&self.next_id.to_le_bytes());
+        out.extend_from_slice(&self.next_thread_id.to_le_bytes());
+        out.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());
+        for (&id, &deadline) in &self.sessions {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&deadline.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn decode_snapshot(b: &[u8], p: &mut usize) -> Option<SessionSm> {
+        let c_end = p.checked_add(8)?;
+        let clock = i64::from_le_bytes(b.get(*p..c_end)?.try_into().ok()?);
+        *p = c_end;
+        let nid_end = p.checked_add(8)?;
+        let next_id = i64::from_le_bytes(b.get(*p..nid_end)?.try_into().ok()?);
+        *p = nid_end;
+        let ntid_end = p.checked_add(8)?;
+        let next_thread_id = i64::from_le_bytes(b.get(*p..ntid_end)?.try_into().ok()?);
+        *p = ntid_end;
+        let n_end = p.checked_add(4)?;
+        let n = u32::from_le_bytes(b.get(*p..n_end)?.try_into().ok()?) as usize;
+        *p = n_end;
+        let rem = b.len().saturating_sub(*p);
+        if n > rem / 16 {
+            return None;
+        }
+        let mut sessions = HashMap::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let id_end = p.checked_add(8)?;
+            let id = i64::from_le_bytes(b.get(*p..id_end)?.try_into().ok()?);
+            *p = id_end;
+            let dl_end = p.checked_add(8)?;
+            let deadline = i64::from_le_bytes(b.get(*p..dl_end)?.try_into().ok()?);
+            *p = dl_end;
+            sessions.insert(id, deadline);
+        }
+        Some(SessionSm {
+            sessions,
+            clock,
+            next_id,
+            next_thread_id,
+        })
     }
 }
 

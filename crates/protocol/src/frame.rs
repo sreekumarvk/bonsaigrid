@@ -2,7 +2,7 @@
 //! Wire frame = [u32 LE length = 6 + content.len][u16 LE flags][content].
 //! A message is a sequence of frames; the last frame has IS_FINAL set.
 
-use crate::fixed::{read_i32_le, read_u16_le, write_i32_le, write_u16_le};
+use crate::fixed::{try_read_i32_le, try_read_u16_le, write_i32_le, write_u16_le};
 
 pub const PREFIX_LEN: usize = 6;
 pub const BEGIN_FRAGMENT: u16 = 0x8000;
@@ -52,41 +52,55 @@ pub fn write_message(frames: &[Frame]) -> Vec<u8> {
 }
 
 /// Length in bytes of the first complete message in `bytes`, without allocating
-/// (walks frame prefixes to the IS_FINAL frame). None if more bytes are needed.
+/// (walks frame prefixes to the IS_FINAL frame). None if more bytes are needed
+/// or if a frame prefix is malformed (e.g. negative or < PREFIX_LEN).
 pub fn message_len(bytes: &[u8]) -> Option<usize> {
-    let mut off = 0;
+    let mut off = 0usize;
     loop {
-        if bytes.len() < off + PREFIX_LEN {
+        let prefix_end = off.checked_add(PREFIX_LEN)?;
+        if bytes.len() < prefix_end {
             return None;
         }
-        let len = read_i32_le(bytes, off) as usize;
-        let flags = read_u16_le(bytes, off + 4);
-        if len < PREFIX_LEN || bytes.len() < off + len {
+        let raw_len = try_read_i32_le(bytes, off)?;
+        if raw_len < PREFIX_LEN as i32 {
             return None;
         }
-        off += len;
+        let len = raw_len as usize;
+        let flags = try_read_u16_le(bytes, off + 4)?;
+        let next_off = off.checked_add(len)?;
+        if bytes.len() < next_off {
+            return None;
+        }
+        off = next_off;
         if flags & IS_FINAL != 0 {
             return Some(off);
         }
     }
 }
 
-/// Parse one complete message; returns frames + bytes consumed, or None if more bytes are needed.
+/// Parse one complete message; returns frames + bytes consumed, or None if more bytes
+/// are needed or if a frame prefix is malformed.
 pub fn read_message(bytes: &[u8]) -> Option<(Vec<Frame>, usize)> {
     let mut frames = Vec::new();
-    let mut off = 0;
+    let mut off = 0usize;
     loop {
-        if bytes.len() < off + PREFIX_LEN {
+        let prefix_end = off.checked_add(PREFIX_LEN)?;
+        if bytes.len() < prefix_end {
             return None;
         }
-        let len = read_i32_le(bytes, off) as usize;
-        let flags = read_u16_le(bytes, off + 4);
-        if len < PREFIX_LEN || bytes.len() < off + len {
+        let raw_len = try_read_i32_le(bytes, off)?;
+        if raw_len < PREFIX_LEN as i32 {
             return None;
         }
-        let content = bytes[off + PREFIX_LEN..off + len].to_vec();
+        let len = raw_len as usize;
+        let flags = try_read_u16_le(bytes, off + 4)?;
+        let next_off = off.checked_add(len)?;
+        if bytes.len() < next_off {
+            return None;
+        }
+        let content = bytes[prefix_end..next_off].to_vec();
         frames.push(Frame { flags, content });
-        off += len;
+        off = next_off;
         if flags & IS_FINAL != 0 {
             return Some((frames, off));
         }
@@ -142,5 +156,41 @@ mod tests {
         assert_eq!(used, wire.len());
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].content, vec![0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn negative_and_zero_frame_lengths_are_rejected_without_loop_or_panic() {
+        for bad_len in [0i32, 5, -1, -6, i32::MIN] {
+            let mut buf = [0u8; 16];
+            write_i32_le(&mut buf, 0, bad_len);
+            write_u16_le(&mut buf, 4, IS_FINAL);
+            assert!(
+                message_len(&buf).is_none(),
+                "message_len must reject {bad_len}"
+            );
+            assert!(
+                read_message(&buf).is_none(),
+                "read_message must reject {bad_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_frame_negative_length_is_rejected() {
+        let mut buf = write_message(&[
+            Frame {
+                flags: 0,
+                content: vec![1, 2],
+            },
+            Frame {
+                flags: 0,
+                content: vec![3, 4],
+            },
+        ]);
+        // Overwrite second frame's length to -8 (would step backwards to offset 0 -> infinite loop!)
+        let second_off = PREFIX_LEN + 2;
+        write_i32_le(&mut buf, second_off, -(second_off as i32));
+        assert!(message_len(&buf).is_none());
+        assert!(read_message(&buf).is_none());
     }
 }

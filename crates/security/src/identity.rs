@@ -3,7 +3,7 @@
 //! The [`IdentityProvider`] trait is the seam for future backends (LDAP/JAAS);
 //! v1 ships only [`StaticIdentityProvider`] built from config.
 
-use crate::credential::CredentialHash;
+use crate::credential::{CredentialHash, DEFAULT_ITERATIONS};
 use crate::principal::Principal;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +30,15 @@ pub struct StaticIdentityProvider {
     principals: HashMap<String, (CredentialHash, Arc<Principal>)>,
     anonymous: Arc<Principal>,
     require_auth: bool,
+    dummy: CredentialHash,
+}
+
+fn dummy_credential() -> CredentialHash {
+    CredentialHash {
+        salt: [0x5Au8; 16],
+        iterations: DEFAULT_ITERATIONS,
+        hash: [0u8; 32],
+    }
 }
 
 impl StaticIdentityProvider {
@@ -42,6 +51,7 @@ impl StaticIdentityProvider {
             principals,
             anonymous,
             require_auth,
+            dummy: dummy_credential(),
         }
     }
 
@@ -52,6 +62,7 @@ impl StaticIdentityProvider {
             principals: HashMap::new(),
             anonymous: Arc::new(Principal::anonymous_full()),
             require_auth: false,
+            dummy: dummy_credential(),
         }
     }
 }
@@ -68,14 +79,22 @@ impl IdentityProvider for StaticIdentityProvider {
                     Some(self.anonymous.clone())
                 }
             }
-            Some(name) => {
-                let (cred, principal) = self.principals.get(name)?;
-                if cred.verify(pass.unwrap_or("").as_bytes()) {
-                    Some(principal.clone())
-                } else {
+            Some(name) => match self.principals.get(name) {
+                Some((cred, principal)) => {
+                    if cred.verify(pass.unwrap_or("").as_bytes()) {
+                        Some(principal.clone())
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    // Constant-time timing resistance: perform full PBKDF2 work against
+                    // a dummy verifier so unknown usernames don't short-circuit faster
+                    // than known usernames with a wrong password.
+                    let _ = self.dummy.verify(pass.unwrap_or("").as_bytes());
                     None
                 }
-            }
+            },
         }
     }
 
@@ -142,8 +161,16 @@ mod tests {
     }
 
     #[test]
-    fn unknown_user_rejected() {
-        assert!(provider().authenticate(Some("ghost"), Some("x")).is_none());
+    fn unknown_user_rejected_with_pbkdf2_dummy_work() {
+        let p = provider();
+        assert_eq!(p.dummy.iterations, DEFAULT_ITERATIONS);
+        let t0 = std::time::Instant::now();
+        assert!(p.authenticate(Some("ghost"), Some("x")).is_none());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(5),
+            "unknown-user path returned too quickly ({elapsed:?}), dummy PBKDF2 did not run"
+        );
     }
 
     #[test]
