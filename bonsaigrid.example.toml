@@ -38,6 +38,24 @@ shutdown_wan_timeout_ms = 5000
 # Verify partition ownership on MapPut hot path (false by default).
 verify_partition = false
 
+# Global node store memory ceiling (unset = unlimited).
+# Accepts non-negative integer bytes or a size string with unit:
+#   B (1), K/KiB (1024), KB (1000), M/MiB (1024^2), MB (1000^2),
+#   G/GiB (1024^3), GB (1000^3), T/TiB (1024^4), TB (1000^4).
+# Must be >= 1 byte when set.
+# max_memory = "512M"
+
+# Global memory eviction policy when max_memory is reached:
+# "lru", "lfu", "reject", or "none".
+# Defaults to "lru" when max_memory is set, or "none" otherwise.
+# eviction_policy = "lru"
+
+# Structured log output format on stderr: "text" (default) or "json".
+# log_format = "text"
+
+# Structured log verbosity level: "error", "warn", "info" (default), "debug", or "trace".
+# log_level = "info"
+
 [cluster]
 # Logical cluster name clients must present during authentication.
 name = "dev"
@@ -116,7 +134,7 @@ auth_threads = 4
 # user = "bonsai"
 # pass = "change-me"
 
-# Optional Bearer token protecting HTTP POST /cluster/promote.
+# Optional Bearer token protecting HTTP POST /cluster/promote and /ui* routes.
 # admin_token = "change-me-admin-token"
 
 [wan]

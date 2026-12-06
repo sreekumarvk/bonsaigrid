@@ -38,7 +38,7 @@ All five major platform-parity gaps are **shipped** (see
   automatic userspace `rustls` record-framing fallback when the Linux `tls` module is
   unavailable; `disabled`/`permissive`/`required` fail-closed), member mTLS,
   client-cert-as-principal, and auth/RBAC enforced across Hazelcast binary (incl. TPC
-  token), Memcached, RESP, and HTTP `POST /cluster/promote`.
+  token), Memcached, RESP, HTTP `POST /cluster/promote`, and `/ui*` routes.
 - **Persistence** — WAL + CRC-verified snapshots + HLC-guarded crash recovery for IMap
   and every structure (`BONSAI_PERSISTENCE=none|async|sync`, non-blocking `sync`
   deferred-ack).
@@ -54,13 +54,19 @@ All five major platform-parity gaps are **shipped** (see
 - **Geo / WAN** — asynchronous active-active cross-cluster replication with HLC
   convergence, optional TLS/mTLS (`BONSAI_WAN_TLS`) and shared token (`BONSAI_WAN_TOKEN`),
   default inbound listener port `7801` (`BONSAI_WAN_PORT`).
+- **Observability, memory guardrails & Management Center** — global store memory ceiling
+  (`--max-memory` / `--eviction-policy`: `lru`, `lfu`, `reject`, `none`), zero-dep
+  structured `text`/`json` logger (`--log-format` / `--log-level`), rich lock-free
+  Prometheus `/metrics`, built-in zero-dependency `/ui` web dashboard, and all 40
+  Hazelcast 2.10 `MC*` Management Center operations (`2097408..=2107393`, `AdminOnly`
+  RBAC-gated; `MCRunScript` / `MCRunConsoleCommand` explicitly return
+  `UnsupportedOperationException` on the non-JVM boundary).
 
 ### Protocols and operator surface
 
 Besides the Hazelcast client protocol, the same server port also speaks **memcached**
 and **RESP (Redis)** (protocol-detected from the first bytes), plus Hazelcast's REST
-health endpoints — so existing health checks / k8s probes / load balancers work
-unchanged:
+health endpoints, Prometheus `/metrics`, and a built-in zero-dependency `/ui` dashboard:
 
 ```
 GET  /hazelcast/health/node-state           -> ACTIVE
@@ -70,9 +76,15 @@ GET  /hazelcast/health/migration-queue-size -> 0
 GET  /hazelcast/health/cluster-size         -> <member count>
 GET  /hazelcast/health/ready                -> 200 OK (or 503 NOT READY)
 GET  /hazelcast/health                      -> {"nodeState":"ACTIVE",...,"clusterSize":N}
-GET  /metrics                               -> Prometheus metrics
+GET  /metrics                               -> Prometheus metrics (ops, memory, conns, WAL, CP, WAN)
+GET  /ui                                    -> Built-in zero-dependency web status dashboard
+GET  /ui/api/status                         -> JSON node, cluster, memory, maps, CP/persistence/WAN status
+POST /ui/api/sql                            -> Read-only SELECT SQL query API ({"sql":"..."} or raw SQL)
 POST /cluster/promote?dead=<index>          -> trigger promotion (admin Basic/Bearer auth required)
 ```
+
+- **`/ui` authentication & RBAC:** When security is enabled (`--security-config`, `--user`/`--pass`, or `--admin-token`), **all** `/ui` routes (`GET /ui`, `GET /ui/api/status`, and `POST /ui/api/sql`) enforce `SecurityContext` Basic or Bearer authentication (`401` on missing/invalid credentials) and RBAC authorization (`403` when denied; `GET /ui` and `GET /ui/api/status` require cluster read or admin, and `POST /ui/api/sql` checks per-table `SELECT` grants via `check_sql_access` and rejects non-`SELECT` or continuous `STREAM` queries with `400`).
+- **Expanded `/metrics`:** Lock-free atomic exposition of `bonsaigrid_requests_total`, `bonsaigrid_cluster_size`, per-op request counters and latency histograms (`bonsaigrid_op_requests_total`, `bonsaigrid_op_duration_seconds_{bucket,sum,count}` with `op="map_get|map_put|map_remove|map_other|sql|memcache|resp|cp|other"`), store memory & cache stats (`bonsaigrid_store_bytes_used`, `bonsaigrid_store_bytes_limit`, `bonsaigrid_store_entries_total`, `bonsaigrid_store_maps_total`, `bonsaigrid_store_evictions_total`, `bonsaigrid_store_oom_rejections_total`, `bonsaigrid_store_hits_total`, `bonsaigrid_store_misses_total`), connections (`bonsaigrid_connections_{active,accepted_total,closed_total}`), persistence (`bonsaigrid_persistence_wal_records_{written,dropped}_total`, `bonsaigrid_persistence_fsync_total`, `bonsaigrid_persistence_fsync_duration_seconds_*`, `bonsaigrid_persistence_snapshots_total`, `bonsaigrid_persistence_snapshot_errors_total`), Raft/CP (`bonsaigrid_cp_groups`, `bonsaigrid_cp_{term,is_leader,commit_index,last_applied}{group="..."}`), and WAN (`bonsaigrid_wan_{queued_records,queued_bytes,shipped_batches_total,errors_total}`, `bonsaigrid_wan_ack_lag_records{target="..."}`).
 
 Server-side **partition computation** (MurmurHash3) matches the client exactly
 (verified: 1000/1000 keys across a cluster).
@@ -150,6 +162,10 @@ BonsaiGrid supports CLI flags, environment variables, and a strict TOML configur
 | `--shutdown-drain-ms <MS>` | `BONSAI_SHUTDOWN_DRAIN_MS` | `[server] shutdown_drain_ms` | `5000` |
 | `--shutdown-wan-timeout-ms <MS>` | `BONSAI_SHUTDOWN_WAN_TIMEOUT_MS` | `[server] shutdown_wan_timeout_ms` | `5000` |
 | `--verify-partition` | `BONSAI_VERIFY_PARTITION` | `[server] verify_partition` | `false` |
+| `--max-memory <SIZE>` | `BONSAI_MAX_MEMORY` | `[server] max_memory` | Unset (unlimited). Size in bytes or with unit (`B`, `K`/`KiB`, `KB`, `M`/`MiB`, `MB`, `G`/`GiB`, `GB`, `T`/`TiB`, `TB`); `>= 1` byte |
+| `--eviction-policy <POLICY>` | `BONSAI_EVICTION_POLICY` | `[server] eviction_policy` | `"lru"`, `"lfu"`, `"reject"`, or `"none"` (defaults to `"lru"` when `max_memory` is set, else `"none"`) |
+| `--log-format <FORMAT>` | `BONSAI_LOG_FORMAT` | `[server] log_format` | `"text"` or `"json"` (default `"text"`) |
+| `--log-level <LEVEL>` | `BONSAI_LOG_LEVEL` | `[server] log_level` | `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"` (default `"info"`) |
 | `--cluster-name <NAME>` | `BONSAI_CLUSTER` | `[cluster] name` | `"dev"` |
 | `--members <K>` | `BONSAI_MEMBERS` | `[cluster] members` | `1` |
 | `--member-index <I>` | `BONSAI_MEMBER_INDEX` | `[cluster] member_index` | `0` (auto-detected from `peers` + `advertise_host` when unset) |
@@ -178,7 +194,7 @@ BonsaiGrid supports CLI flags, environment variables, and a strict TOML configur
 | `--auth-threads <N>` | `BONSAI_AUTH_THREADS` | `[security] auth_threads` | `4` (`1..=256`) |
 | `--user <USER>` | `BONSAI_USER` | `[security] user` | Optional basic-auth user (`pass` required if set) |
 | `--pass <PASS>` | `BONSAI_PASS` | `[security] pass` | Optional basic-auth password |
-| `--admin-token <TOKEN>` | `BONSAI_ADMIN_TOKEN` | `[security] admin_token` | Bearer token for HTTP `POST /cluster/promote` |
+| `--admin-token <TOKEN>` | `BONSAI_ADMIN_TOKEN` | `[security] admin_token` | Bearer token for HTTP `POST /cluster/promote` and `/ui*` routes |
 | `--wan-port <PORT>` | `BONSAI_WAN_PORT` | `[wan] port` | `7801` |
 | `--wan-targets <LIST>` | `BONSAI_WAN_TARGETS` | `[wan] targets` | Comma-separated or TOML array of `host:port` |
 | `--wan-dir <PATH>` | `BONSAI_WAN_DIR` | `[wan] dir` | `"./wan-data"` |
@@ -275,11 +291,11 @@ bonsai-cli hash-password --username alice --admin --password-stdin <<< "s3cr3t"
 
 - **`Dockerfile`**: Multi-stage `rust:1.96-bookworm` -> `debian:bookworm-slim` image running as non-root `bonsai` (`uid/gid 10001`), bundling `bonsaigrid`, `server`, `bonsai-cli`, and `/etc/bonsaigrid/bonsaigrid.toml.example`, exposing `5701`, `7701`, `7801`, and `12000-12007`.
 - **`docker-compose.yml`**: Minimal 3-node cluster (`bonsai-1`, `bonsai-2`, `bonsai-3` on host ports `5701`, `5702`, `5703`, with `BONSAI_CORES=2`, `BONSAI_QUORUM=2`, `seccomp:unconfined` for `io_uring`, and `bonsai-cli health` healthchecks).
-- **Opt-in observability:** Start Prometheus (`:9090`, scraping `bonsai-{1,2,3}:5701/metrics` via `deploy/observability/prometheus.yml`) with the `observability` profile:
+- **Opt-in observability:** Start Prometheus (`:9090`, scraping `bonsai-{1,2,3}:5701/metrics` via `deploy/observability/prometheus.yml`) and Grafana (`:3000`, pre-provisioned with the Prometheus datasource and `BonsaiGrid Overview` dashboard from `deploy/observability/grafana/`) using the `observability` profile:
 
 ```bash
 docker compose up -d                                # minimal 3-node cluster
-docker compose --profile observability up -d        # 3-node cluster + Prometheus
+docker compose --profile observability up -d        # 3-node cluster + Prometheus (:9090) + Grafana (:3000)
 docker compose down
 ```
 

@@ -860,3 +860,494 @@ fn unified_write_paths_and_execute_on_key() {
     );
     assert!(paged.is_empty());
 }
+
+#[test]
+fn bytes_used_tracks_puts_overwrites_overflow_indexes_expiry_removes_and_clear() {
+    use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+
+    let s = Store::with_shards(4);
+    assert_eq!(s.memory_stats().bytes_used, 0);
+    assert_eq!(s.recompute_total_bytes(), 0);
+
+    // Small put -> overwrite larger class -> overwrite overflow -> overwrite small
+    s.put("m", b"k1".to_vec(), b"v1".to_vec());
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    assert!(s.memory_stats().bytes_used > 0);
+
+    s.put("m", b"k1".to_vec(), vec![7u8; 500]);
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    s.put("m", b"k1".to_vec(), vec![9u8; 20_000]); // OVERFLOW slab slot
+    let overflow_bytes = s.memory_stats().bytes_used;
+    assert!(overflow_bytes >= 20_000);
+    assert_eq!(overflow_bytes, s.recompute_total_bytes());
+
+    s.put("m", b"k1".to_vec(), b"tiny".to_vec());
+    assert!(s.memory_stats().bytes_used < overflow_bytes);
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // Remove creates tombstone, clear drops entries & tombstones back to 0
+    assert_eq!(s.remove("m", b"k1"), Some(b"tiny".to_vec()));
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    s.clear("m");
+    assert_eq!(s.memory_stats().bytes_used, 0);
+    assert_eq!(s.recompute_total_bytes(), 0);
+
+    // Secondary index + lazy TTL expiry
+    let schemas = serialization::schema::SchemaService::new();
+    let schema = Schema::new(
+        "person".into(),
+        vec![
+            FieldDescriptor::new("name".into(), STRING),
+            FieldDescriptor::new("age".into(), INT32),
+        ],
+    );
+    let schema_id = schema.id;
+    schemas.put(schema);
+    s.set_schemas(schemas.clone());
+
+    s.put_ttl(
+        "people",
+        b"p1".to_vec(),
+        compact_person(schema_id, "Alice", 25),
+        10,
+    );
+    s.put(
+        "people",
+        b"p2".to_vec(),
+        compact_person(schema_id, "Bob", 30),
+    );
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // Wait for p1 to expire before adding index, so add_index reaps p1 cleanly
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    s.add_index(
+        "people",
+        query::index::IndexConfig {
+            name: None,
+            ty: query::index::IndexType::Sorted,
+            attributes: vec!["age".to_string()],
+        },
+    );
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    s.put_ttl(
+        "people",
+        b"p3".to_vec(),
+        compact_person(schema_id, "Carol", 35),
+        10,
+    );
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(s.get_with("people", b"p3", |v| v.is_none()));
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    s.clear("people");
+    assert_eq!(s.memory_stats().bytes_used, 0);
+    assert_eq!(s.recompute_total_bytes(), 0);
+}
+
+#[test]
+fn bytes_used_tracks_all_aux_and_lock_structures() {
+    let s = Store::with_shards(2);
+    assert_eq!(s.memory_stats().bytes_used, 0);
+
+    // Queue
+    s.queue_offer("q1", b"a".to_vec());
+    s.queue_offer("q1", b"bb".to_vec());
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    assert_eq!(s.queue_poll("q1"), Some(b"a".to_vec()));
+    assert!(s.queue_remove("q1", b"bb"));
+    s.queue_offer("q1", b"ccc".to_vec());
+    s.queue_clear("q1");
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // List
+    s.list_add("l1", b"x".to_vec());
+    s.list_add("l1", b"yy".to_vec());
+    assert!(s.list_remove("l1", b"x"));
+    s.list_clear("l1");
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // Set (including duplicate)
+    assert!(s.set_add("s1", b"k".to_vec()));
+    assert!(!s.set_add("s1", b"k".to_vec()));
+    assert!(s.set_remove("s1", b"k"));
+    s.set_add("s1", b"k2".to_vec());
+    s.set_clear("s1");
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // MultiMap
+    assert!(s.mm_put("mm1", b"k1".to_vec(), b"v1".to_vec()));
+    assert!(!s.mm_put("mm1", b"k1".to_vec(), b"v1".to_vec()));
+    assert!(s.mm_put("mm1", b"k1".to_vec(), b"v2".to_vec()));
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    s.mm_remove("mm1", b"k1");
+    s.mm_install("mm1", b"k2".to_vec(), vec![b"va".to_vec(), b"vb".to_vec()]);
+    s.mm_install("mm1", b"k2".to_vec(), vec![]);
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // Ringbuffer, PNCounter, HLL, Flake
+    s.rb_add("rb1", b"r1".to_vec());
+    s.pn_add("pn1", 10, false);
+    s.pn_add("pn1", 5, true);
+    s.hll_add("hll1", 123);
+    s.hll_add("hll1", 456);
+    s.flake_batch("flk1", 4);
+    s.flake_batch("flk1", 4);
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // Snapshot/install_aux roundtrip into another store
+    let dst = Store::new();
+    for (kind, name, data) in s.all_aux() {
+        dst.install_aux(kind, &name, &data);
+    }
+    assert_eq!(dst.memory_stats().bytes_used, dst.recompute_total_bytes());
+    // Re-install overwrites cleanly
+    for (kind, name, data) in s.all_aux() {
+        dst.install_aux(kind, &name, &data);
+    }
+    assert_eq!(dst.memory_stats().bytes_used, dst.recompute_total_bytes());
+
+    // Locks + waiters
+    assert!(s.lock_or_wait("lm", b"lk1", 1, 10, 100));
+    assert!(!s.lock_or_wait("lm", b"lk1", 2, 20, 200));
+    assert!(!s.lock_or_wait("lm", b"lk1", 3, 30, 300));
+    assert!(s.try_lock_conn("lm", b"lk2", 1, 10));
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    let _ = s.unlock_conn(10);
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+    let _ = s.force_unlock("lm", b"lk1");
+    let _ = s.force_unlock("lm", b"lk1");
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+}
+
+#[test]
+fn reject_policy_enforces_cap_on_imap_and_aux_without_partial_writes() {
+    let s = Store::with_shards_seed_and_limit(4, 0, Some(256), GlobalEvictionPolicy::Reject);
+    // Insert first small entry
+    assert_eq!(
+        s.try_put_ttl("m", b"k1".to_vec(), b"v1".to_vec(), 0),
+        Ok(None)
+    );
+    let used_after_one = s.memory_stats().bytes_used;
+    assert!(used_after_one <= 256);
+
+    // Fill until a put rejects
+    let mut i = 2u32;
+    loop {
+        let key = format!("k{i}").into_bytes();
+        match s.try_put_ttl("m", key, vec![1u8; 32], 0) {
+            Ok(_) => i += 1,
+            Err(MemoryLimitExceeded) => break,
+        }
+        assert!(i < 100, "should hit 256-byte limit quickly");
+    }
+    let stats_at_cap = s.memory_stats();
+    assert_eq!(stats_at_cap.oom_rejections_total, 1);
+    assert!(stats_at_cap.bytes_used <= 256);
+    let rejected_key = format!("k{i}").into_bytes();
+    assert_eq!(s.get("m", &rejected_key), None, "no partial write on OOM");
+
+    // Non-growing / no-op ops still succeed at the cap
+    assert_eq!(
+        s.try_put_if_absent("m", b"k1".to_vec(), b"other".to_vec(), 0),
+        Ok(Some(b"v1".to_vec()))
+    );
+    assert_eq!(
+        s.try_replace("m", b"absent".to_vec(), b"x".to_vec()),
+        Ok(None)
+    );
+    assert_eq!(
+        s.try_replace("m", b"k1".to_vec(), b"v2".to_vec()),
+        Ok(Some(b"v1".to_vec()))
+    );
+    assert_eq!(
+        s.try_execute_on_key("m", b"k1", |cur| {
+            assert_eq!(cur, Some(&b"v2"[..]));
+            (McAction::Keep, 42)
+        }),
+        Ok(42)
+    );
+
+    // Growing write ops reject cleanly
+    assert_eq!(
+        s.try_put_if_absent("m", b"new_absent".to_vec(), vec![1u8; 200], 0),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(s.get("m", b"new_absent"), None);
+    assert_eq!(
+        s.try_replace("m", b"k1".to_vec(), vec![1u8; 200]),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(s.get("m", b"k1"), Some(b"v2".to_vec()));
+    assert_eq!(
+        s.try_execute_on_key("m", b"k1", |_| (McAction::Store(vec![2u8; 200], 0), ())),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(
+        s.try_mc_update("m", b"new_mc", |_| (McAction::Store(vec![3u8; 200], 0), ())),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(
+        s.try_queue_offer("q", vec![4u8; 200]),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(
+        s.try_list_add("l", vec![4u8; 200]),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(s.try_set_add("s", vec![4u8; 200]), Err(MemoryLimitExceeded));
+    assert_eq!(
+        s.try_mm_put("mm", b"mk".to_vec(), vec![4u8; 200]),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(s.try_rb_add("rb", vec![4u8; 200]), Err(MemoryLimitExceeded));
+    assert_eq!(s.try_hll_add("hll", 999), Err(MemoryLimitExceeded));
+    // Reject PN counter when limit is tight
+    let s_pn = Store::with_shards_seed_and_limit(1, 0, Some(4), GlobalEvictionPolicy::Reject);
+    assert_eq!(
+        s_pn.try_pn_add("counter", 1, false),
+        Err(MemoryLimitExceeded)
+    );
+    // Existing PN counter with 0 byte delta succeeds even if limit later lowered
+    let s_pn2 = Store::new();
+    s_pn2.pn_add("counter", 5, false);
+    s_pn2.set_memory_limit(Some(1), GlobalEvictionPolicy::Reject);
+    assert_eq!(s_pn2.try_pn_add("counter", 3, false), Ok(8));
+
+    // Deletes remain allowed
+    assert_eq!(s.remove("m", b"k1"), Some(b"v2".to_vec()));
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+}
+
+#[test]
+fn lru_and_lfu_eviction_across_shards_and_index_cleanup() {
+    use serialization::schema::{FieldDescriptor, Schema, INT32, STRING};
+
+    let s = Store::with_shards_seed_and_limit(4, 0, Some(600), GlobalEvictionPolicy::Lru);
+    let schemas = serialization::schema::SchemaService::new();
+    let schema = Schema::new(
+        "person".into(),
+        vec![
+            FieldDescriptor::new("name".into(), STRING),
+            FieldDescriptor::new("age".into(), INT32),
+        ],
+    );
+    let schema_id = schema.id;
+    schemas.put(schema);
+    s.set_schemas(schemas.clone());
+    s.add_index(
+        "people",
+        query::index::IndexConfig {
+            name: None,
+            ty: query::index::IndexType::Sorted,
+            attributes: vec!["age".to_string()],
+        },
+    );
+
+    // Internal lock backup map must NOT be evicted
+    s.put("\u{1}lock:people", b"lk".to_vec(), vec![1u8; 64]);
+
+    for i in 0..20u32 {
+        let k = format!("p{i}").into_bytes();
+        let v = compact_person(schema_id, &format!("User{i}"), i as i32);
+        s.try_put_ttl("people", k, v, 0).unwrap();
+    }
+    let stats = s.memory_stats();
+    assert!(
+        stats.bytes_used <= 600,
+        "bytes_used={} > 600",
+        stats.bytes_used
+    );
+    assert!(stats.evictions_total > 0);
+    assert_eq!(stats.bytes_used, s.recompute_total_bytes());
+    assert_eq!(
+        s.size("\u{1}lock:people"),
+        1,
+        "internal lock backup must not be evicted"
+    );
+
+    // Every entry returned by secondary index query must actually exist in store
+    let pred = query::Predicate::Compare {
+        field: "age".to_string(),
+        op: query::Op::Ge,
+        value: serialization::compact::FieldValue::I32(0),
+    };
+    let indexed_rows = s.query("people", &pred, &schemas);
+    assert_eq!(indexed_rows.len(), s.size("people"));
+
+    // Non-IMap write evicts IMap entries to make room, without evicting existing aux items
+    assert_eq!(s.try_queue_offer("q", vec![5u8; 100]), Ok(true));
+    assert!(s.memory_stats().bytes_used <= 600);
+    assert_eq!(s.queue_size("q"), 1);
+
+    // Single item larger than limit fails closed even under LRU
+    assert_eq!(
+        s.try_put_ttl("people", b"huge".to_vec(), vec![8u8; 1000], 0),
+        Err(MemoryLimitExceeded)
+    );
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+
+    // LFU policy test
+    let s_lfu = Store::with_shards_seed_and_limit(4, 0, Some(400), GlobalEvictionPolicy::Lfu);
+    s_lfu
+        .try_put_ttl("m", b"hot".to_vec(), vec![1u8; 40], 0)
+        .unwrap();
+    for _ in 0..25 {
+        assert!(s_lfu.get_with("m", b"hot", |v| v.is_some()));
+    }
+    for i in 0..20u32 {
+        s_lfu
+            .try_put_ttl("m", format!("cold{i}").into_bytes(), vec![2u8; 40], 0)
+            .unwrap();
+    }
+    assert!(s_lfu.memory_stats().bytes_used <= 400);
+    assert!(s_lfu.memory_stats().evictions_total > 0);
+    assert_eq!(
+        s_lfu.memory_stats().bytes_used,
+        s_lfu.recompute_total_bytes()
+    );
+}
+
+#[test]
+fn cross_shard_eviction_with_contended_peer_shard_is_deadlock_free() {
+    use std::sync::{Arc, Barrier};
+
+    let s = Arc::new(Store::with_shards_seed_and_limit(
+        4,
+        0,
+        Some(512),
+        GlobalEvictionPolicy::Lru,
+    ));
+
+    // Populate entries across shards
+    for i in 0..10u32 {
+        let _ = s.try_put_ttl("m", format!("seed-{i}").into_bytes(), vec![1u8; 40], 0);
+    }
+
+    // Find a key on shard 0 and a key on shard 1
+    let mut k_shard0 = None;
+    let mut k_shard1 = None;
+    for i in 0..1000u32 {
+        let k = format!("probe-{i}").into_bytes();
+        let idx = entry::shard_of("m", &k, 4);
+        if idx == 0 && k_shard0.is_none() {
+            k_shard0 = Some(k);
+        } else if idx == 1 && k_shard1.is_none() {
+            k_shard1 = Some(k);
+        }
+        if k_shard0.is_some() && k_shard1.is_some() {
+            break;
+        }
+    }
+    let k0 = k_shard0.unwrap();
+    let k1 = k_shard1.unwrap();
+
+    // Thread 1 holds shard 0 lock via execute_on_key while Thread 2 runs try_execute_on_key
+    // on shard 1 (which sweeps peers with non-blocking try_lock()).
+    let b1 = Arc::new(Barrier::new(2));
+    let b2 = Arc::new(Barrier::new(2));
+    let s1 = s.clone();
+    let b1_t = b1.clone();
+    let b2_t = b2.clone();
+    let h = std::thread::spawn(move || {
+        s1.execute_on_key("m", &k0, |_| {
+            b1_t.wait();
+            b2_t.wait();
+            (McAction::Keep, ())
+        });
+    });
+
+    b1.wait();
+    // While shard 0 is locked, shard 1's try_execute_on_key / try_mc_update must NOT deadlock!
+    let _ = s.try_mc_update("m", &k1, |_| (McAction::Store(vec![9u8; 200], 0), ()));
+    b2.wait();
+    h.join().unwrap();
+
+    assert_eq!(s.memory_stats().bytes_used, s.recompute_total_bytes());
+}
+
+#[test]
+fn global_none_policy_and_replication_bypass_keep_bytes_accurate() {
+    let s = Store::with_shards_seed_and_limit(2, 0, Some(100), GlobalEvictionPolicy::None);
+    for i in 0..10u32 {
+        assert_eq!(
+            s.try_put_ttl("m", format!("k{i}").into_bytes(), vec![1u8; 64], 0),
+            Ok(None)
+        );
+    }
+    let st = s.memory_stats();
+    assert!(st.bytes_used > 100);
+    assert_eq!(st.evictions_total, 0);
+    assert_eq!(st.oom_rejections_total, 0);
+    assert_eq!(st.bytes_used, s.recompute_total_bytes());
+
+    // Under Reject, internal replication/recovery/WAN paths bypass OOM rejection
+    // while keeping bytes_used accurate.
+    let sr = Store::with_shards_seed_and_limit(2, 0, Some(64), GlobalEvictionPolicy::Reject);
+    let st1 = sr.next_stamp();
+    sr.apply_backup(true, "m", b"bk", &[1u8; 100], 0, st1);
+    sr.apply_migrated("m", b"mig", &[2u8; 100], 0, st1 + 1, true);
+    sr.apply_wan(true, "m", b"wan", &[3u8; 100], 0, st1 + 2);
+    sr.recover_put("m", b"rec", &[4u8; 100], 0, st1 + 3);
+    let stats = sr.memory_stats();
+    assert!(stats.bytes_used > 64);
+    assert_eq!(stats.oom_rejections_total, 0);
+    assert_eq!(stats.bytes_used, sr.recompute_total_bytes());
+}
+
+#[test]
+fn get_config_sums_across_shards_and_map_entry_counts_and_hit_miss_stats() {
+    let s = Store::with_shards(4);
+    assert_eq!(s.get_config("missing").max_size, 0);
+
+    s.set_config(
+        "bounded",
+        MapConfig {
+            max_size: 10,
+            eviction_policy: EvictionPolicy::Lru,
+            max_idle_ms: 500,
+        },
+    );
+    let cfg = s.get_config("bounded");
+    assert_eq!(cfg.max_size, 10);
+    assert_eq!(cfg.eviction_policy, EvictionPolicy::Lru);
+    assert_eq!(cfg.max_idle_ms, 500);
+
+    s.set_config(
+        "tiny",
+        MapConfig {
+            max_size: 2,
+            eviction_policy: EvictionPolicy::Lfu,
+            max_idle_ms: 0,
+        },
+    );
+    assert_eq!(s.get_config("tiny").max_size, 2);
+
+    // map_entry_counts & maps_total exclude \u{1}* and empty/cleared maps
+    s.put("alpha", b"a1".to_vec(), b"1".to_vec());
+    s.put("alpha", b"a2".to_vec(), b"2".to_vec());
+    s.put("beta", b"b1".to_vec(), b"3".to_vec());
+    s.put("\u{1}lock:alpha", b"a1".to_vec(), b"lock".to_vec());
+    s.put("\u{1}repl:cache", b"r1".to_vec(), b"repl".to_vec());
+    s.put("cleared", b"c1".to_vec(), b"x".to_vec());
+    s.clear("cleared");
+
+    assert_eq!(
+        s.map_entry_counts(),
+        vec![("alpha".to_string(), 2), ("beta".to_string(), 1)]
+    );
+
+    // Hits and misses tracking
+    assert_eq!(s.get("alpha", b"a1"), Some(b"1".to_vec()));
+    assert!(s.get_with("beta", b"b1", |v| v == Some(b"3".as_slice())));
+    assert_eq!(s.get("alpha", b"nope"), None);
+    assert!(s.get_with("beta", b"nope", |v| v.is_none()));
+
+    let stats = s.memory_stats();
+    assert_eq!(stats.maps_total, 2);
+    assert_eq!(stats.entries_total, 5); // alpha(2) + beta(1) + lock(1) + repl(1)
+    assert_eq!(stats.hits_total, 2);
+    assert_eq!(stats.misses_total, 2);
+}

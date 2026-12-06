@@ -527,12 +527,20 @@ fn execute_inner(
                     StoreOp::Set => {
                         if expired {
                             store.remove(MAP, key);
+                            b"STORED\r\n"
                         } else {
-                            store.put_ttl(MAP, key.clone(), pack(*flags, next_cas(), data), ttl_ms);
+                            match store.try_put_ttl(
+                                MAP,
+                                key.clone(),
+                                pack(*flags, next_cas(), data),
+                                ttl_ms,
+                            ) {
+                                Ok(_) => b"STORED\r\n",
+                                Err(_) => b"SERVER_ERROR out of memory\r\n",
+                            }
                         }
-                        b"STORED\r\n"
                     }
-                    StoreOp::Add => store.mc_update(MAP, key, |cur| {
+                    StoreOp::Add => match store.try_mc_update(MAP, key, |cur| {
                         if cur.is_some() {
                             (McAction::Keep, &b"NOT_STORED\r\n"[..])
                         } else if expired {
@@ -543,8 +551,11 @@ fn execute_inner(
                                 &b"STORED\r\n"[..],
                             )
                         }
-                    }),
-                    StoreOp::Replace => store.mc_update(MAP, key, |cur| {
+                    }) {
+                        Ok(r) => r,
+                        Err(_) => b"SERVER_ERROR out of memory\r\n",
+                    },
+                    StoreOp::Replace => match store.try_mc_update(MAP, key, |cur| {
                         if cur.is_none() {
                             (McAction::Keep, &b"NOT_STORED\r\n"[..])
                         } else if expired {
@@ -555,18 +566,26 @@ fn execute_inner(
                                 &b"STORED\r\n"[..],
                             )
                         }
-                    }),
-                    StoreOp::Cas => store.mc_update(MAP, key, |cur| match cur.and_then(unpack) {
-                        None => (McAction::Keep, &b"NOT_FOUND\r\n"[..]),
-                        Some((_, cur_cas, _)) if cur_cas != *cas => {
-                            (McAction::Keep, &b"EXISTS\r\n"[..])
+                    }) {
+                        Ok(r) => r,
+                        Err(_) => b"SERVER_ERROR out of memory\r\n",
+                    },
+                    StoreOp::Cas => {
+                        match store.try_mc_update(MAP, key, |cur| match cur.and_then(unpack) {
+                            None => (McAction::Keep, &b"NOT_FOUND\r\n"[..]),
+                            Some((_, cur_cas, _)) if cur_cas != *cas => {
+                                (McAction::Keep, &b"EXISTS\r\n"[..])
+                            }
+                            Some(_) if expired => (McAction::Remove, &b"STORED\r\n"[..]),
+                            Some(_) => (
+                                McAction::Store(pack(*flags, next_cas(), data), ttl_ms),
+                                &b"STORED\r\n"[..],
+                            ),
+                        }) {
+                            Ok(r) => r,
+                            Err(_) => b"SERVER_ERROR out of memory\r\n",
                         }
-                        Some(_) if expired => (McAction::Remove, &b"STORED\r\n"[..]),
-                        Some(_) => (
-                            McAction::Store(pack(*flags, next_cas(), data), ttl_ms),
-                            &b"STORED\r\n"[..],
-                        ),
-                    }),
+                    }
                 }
             };
             if !noreply {
@@ -589,14 +608,17 @@ fn execute_inner(
             noreply,
         } => {
             let ttl = classify_exptime(*exptime, now_unix);
-            let reply = store.mc_update(MAP, key, |cur| match cur {
+            let reply = match store.try_mc_update(MAP, key, |cur| match cur {
                 None => (McAction::Keep, &b"NOT_FOUND\r\n"[..]),
                 Some(blob) => match ttl {
                     Ttl::Past => (McAction::Remove, &b"TOUCHED\r\n"[..]),
                     Ttl::Never => (McAction::Store(blob.to_vec(), 0), &b"TOUCHED\r\n"[..]),
                     Ttl::Ms(m) => (McAction::Store(blob.to_vec(), m), &b"TOUCHED\r\n"[..]),
                 },
-            });
+            }) {
+                Ok(r) => r,
+                Err(_) => b"SERVER_ERROR out of memory\r\n",
+            };
             if !noreply {
                 out.extend_from_slice(reply);
             }
@@ -632,3 +654,65 @@ fn execute_inner(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+    use store::GlobalEvictionPolicy;
+
+    #[test]
+    fn memcache_write_paths_enforce_oom_and_honor_noreply() {
+        let store = Store::with_shards_seed_and_limit(1, 0, None, GlobalEvictionPolicy::Reject);
+        let cas_ctr = AtomicU64::new(1);
+
+        // Seed an existing key so Replace and Cas attempt an expanding overwrite.
+        let seed = Command::Store {
+            op: StoreOp::Set,
+            key: b"existing".to_vec(),
+            flags: 0,
+            exptime: 0,
+            cas: 0,
+            data: b"a".to_vec(),
+            noreply: false,
+        };
+        let (r, _) = execute(&store, &seed, 0, &cas_ctr, "1.0");
+        assert_eq!(r, b"STORED\r\n");
+        let cur_cas = unpack(&store.get(MAP, b"existing").unwrap()).unwrap().1;
+
+        let used = store.memory_stats().bytes_used;
+        store.set_memory_limit(Some(used), GlobalEvictionPolicy::Reject);
+
+        for (op, key) in [
+            (StoreOp::Set, &b"k"[..]),
+            (StoreOp::Add, &b"k"[..]),
+            (StoreOp::Replace, &b"existing"[..]),
+            (StoreOp::Cas, &b"existing"[..]),
+        ] {
+            let cmd = Command::Store {
+                op,
+                key: key.to_vec(),
+                flags: 0,
+                exptime: 0,
+                cas: cur_cas,
+                data: vec![b'x'; 256],
+                noreply: false,
+            };
+            let (reply, close) = execute(&store, &cmd, 0, &cas_ctr, "1.0");
+            assert!(!close);
+            assert_eq!(reply, b"SERVER_ERROR out of memory\r\n");
+        }
+
+        // With noreply=true, OOM reply is suppressed.
+        let cmd_noreply = Command::Store {
+            op: StoreOp::Set,
+            key: b"k".to_vec(),
+            flags: 0,
+            exptime: 0,
+            cas: 0,
+            data: vec![b'x'; 256],
+            noreply: true,
+        };
+        let (reply_nr, _) = execute(&store, &cmd_noreply, 0, &cas_ctr, "1.0");
+        assert!(reply_nr.is_empty());
+    }
+}

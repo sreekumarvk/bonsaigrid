@@ -95,17 +95,21 @@ for the full 16-crate map (including `crates/cli`).
   `BONSAI_CORES=N` per-core TPC reactors), graceful `SIGTERM`/`SIGINT` shutdown
   (`/hazelcast/health/ready` `503`, `InflightGuard` request drain, `Msg::Leave` clean
   departure, WAL/snapshot flush, WAN batch drain), Hazelcast Open Client Protocol 2.10
-  (TCP + TPC + kTLS/userspace TLS), Memcached ASCII, RESP2, REST health + `/metrics` +
-  `POST /cluster/promote`, `Store` (IMap, MultiMap, Queue, List, Set, Ringbuffer,
-  PNCounter, Topic, FlakeId, HyperLogLog, Locks, Cache, ReplicatedMap), Transactions
-  (`TransactionService`), SQL (`SELECT` incl. `OR`/`DISTINCT`/aggregates/distributed
-  hash-shuffle joins/windowing/continuous streaming, `INSERT`, `CREATE MAPPING`,
-  `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`, `InstallSnapshot`,
-  `has_read_lease()`, 6 primitives + CP sessions), Persistence
+  (TCP + TPC + kTLS/userspace TLS, incl. all 40 `MC*` Management Center ops), Memcached
+  ASCII, RESP2, REST health + expanded `/metrics` + `POST /cluster/promote` + built-in
+  `/ui` dashboard (`/ui`, `/ui/api/status`, `/ui/api/sql`), global store memory cap &
+  eviction (`--max-memory`, `--eviction-policy`), structured `text`/`json` logger
+  (`--log-format`, `--log-level`), `Store` (IMap, MultiMap, Queue, List, Set,
+  Ringbuffer, PNCounter, Topic, FlakeId, HyperLogLog, Locks, Cache, ReplicatedMap),
+  Transactions (`TransactionService`), SQL (`SELECT` incl. `OR`/`DISTINCT`/aggregates/
+  distributed hash-shuffle joins/windowing/continuous streaming, `INSERT`,
+  `CREATE MAPPING`, `CREATE JOB`), Raft CP (`BONSAI_CP=1`: durable `RaftLog`,
+  `InstallSnapshot`, `has_read_lease()`, 6 primitives + CP sessions), Persistence
   (`BONSAI_PERSISTENCE=none|async|sync`), WAN (`BONSAI_WAN_PORT=7801`,
   `BONSAI_WAN_TARGETS`, `BONSAI_WAN_TLS`, `BONSAI_WAN_TOKEN`), Jet (`JetService` DAG
   execution), and operator tooling/packaging (`crates/cli` `bonsai-cli`, `Dockerfile`,
-  `docker-compose.yml`, `deploy/k8s/`, `.github/workflows/release.yml`).
+  `docker-compose.yml` + `observability` Prometheus/Grafana profile, `deploy/k8s/`,
+  `.github/workflows/release.yml`).
 - **Connector / library scope:** `jdbc` (Postgres query loader), `cdc` (Postgres logical
   replication), `kafka` (`rskafka` connector), `jet::connectors` (`FileSource`,
   `SocketSource`, `SocketSink`), `jni` (`crates/jni` + `java/com/bonsaigrid/BonsaiGrid.java`
@@ -137,7 +141,8 @@ for the full 16-crate map (including `crates/cli`).
 
 ## 4. Platform parity — gap roadmap
 
-All five major platform-parity gaps are **shipped**. Verified box-by-box against the
+All five major platform-parity gaps (plus Management Center `MC*` depth, memory guardrails,
+and production observability) are **shipped**. Verified box-by-box against the
 Hazelcast "Unified Real-Time Platform" diagram.
 
 | # | Gap | Status | Size |
@@ -147,6 +152,7 @@ Hazelcast "Unified Real-Time Platform" diagram.
 | 3 | **Persistence / durable log** | ✅ shipped (async + sync deferred-ack) | L |
 | 4 | **Geo-replication / WAN** | ✅ shipped (active-active, IMap + structures) | L–XL |
 | 5 | **Streaming / SQL depth** | ✅ shipped (distributed SQL + joins + TUMBLE/HOP/SESSION + continuous SQL) | L |
+| 6 | **Observability, Memory Guardrails & Management Center (`MC*`)** | ✅ shipped (`--max-memory`, structured logging, rich `/metrics`, Grafana, `/ui`, all 40 `MC*` ops) | M–L |
 
 ### Gap 1 — Security ✅
 RBAC (resource+action, Hazelcast-parity across all services + SQL table names),
@@ -224,6 +230,33 @@ Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
 **socket** source/sink.
 `crates/jet`, `crates/query`, `crates/member`, `crates/server`.
 
+### Gap 6 — Management Center (`MC*`), Observability & Memory Guardrails ✅
+- **Complete Hazelcast 2.10 Management Center (`MC*`) depth (40/40 ops):** All 40
+  standard `MC*` request/response pairs (`2097408..=2107393`, `0x200100..=0x202801`) are
+  implemented and verified byte-for-byte against
+  `tests/golden/2.10.protocol.compatibility.binary`
+  (`crates/codecs/src/mc.rs`, `crates/codecs/tests/golden.rs::mc_all_40_ops_golden_requests_and_responses`),
+  classified as `Decision::AdminOnly` in `crates/security/src/optable.rs`, and dispatched
+  in `crates/server/src/handlers/mc.rs` (`tests::mc_handlers_cover_all_40_ops_and_security_boundaries`),
+  including shared `McRuntimeState` cluster state / MC config / diagnostics / event queue,
+  live `MCGetMapConfig` / `MCUpdateMapConfig`, `MCShutdownMember` / `MCShutdownCluster`
+  graceful shutdown triggers, secret-redacted `MCGetSystemProperties`, and explicit
+  `UnsupportedOperationException (61)` on `MCRunScript` / `MCRunConsoleCommand` (non-JVM
+  boundary).
+- **Global memory guardrails:** `--max-memory` / `BONSAI_MAX_MEMORY` / `[server] max_memory`
+  and `--eviction-policy` (`lru`, `lfu`, `reject`, `none`; defaults to `lru` when
+  `max_memory` is set) with incremental shard + aux byte accounting, zero-alloc `MapGet`
+  preserved (`crates/server/tests/zero_alloc.rs`), and OOM error mapping across Hazelcast
+  binary (`72`), RESP (`-OOM`), and Memcached (`SERVER_ERROR out of memory`).
+  `crates/store`, `crates/server`.
+- **Structured logging, `/metrics`, Grafana & `/ui`:** Zero-dep UTC RFC3339 `text`/`json`
+  logger (`crates/server/src/logging.rs`), lock-free Prometheus `/metrics` (`op` latency
+  histograms, store memory/hit/eviction/OOM, connections, persistence WAL/fsync/snapshots,
+  Raft/CP, WAN; `crates/server/src/metrics.rs`), `docker-compose.yml` `observability`
+  profile with Prometheus + Grafana `:3000` (`deploy/observability/grafana/`), and
+  zero-dependency `/ui`, `/ui/api/status`, and read-only `/ui/api/sql` gated behind
+  `SecurityContext` auth/RBAC (`crates/server/src/ui.rs`).
+
 ---
 
 ## 5. Next up — prioritized
@@ -231,10 +264,9 @@ Docker-tested), **CDC** (Postgres logical-replication capture; Docker-tested),
 Ordered by value ÷ effort, and by whether it's buildable + testable here (no external
 infra) vs. needs a live backend.
 
-**A. Larger / architectural (scope first).** Management Center depth (remaining `MC*`
-ops); data-structure tail audit (ReplicatedMap / JCache-ICache edge ops /
-ReliableTopic); server-wired MapStore plugin loading; initial WAN full-state bootstrap +
-delta/compression.
+**A. Larger / architectural (scope first).** Data-structure tail audit (ReplicatedMap /
+JCache-ICache edge ops / ReliableTopic); server-wired MapStore plugin loading; initial WAN
+full-state bootstrap + delta/compression.
 
 **B. Needs external infra (Docker-testable, like the JDBC/CDC connectors were).**
 LDAP/JAAS auth backends; live-cluster real Hazelcast-client CP conformance; more

@@ -148,6 +148,7 @@ pub struct Persister {
     dropped_records: Arc<AtomicU64>,
     sync_mode: bool,
     inflight_counter: Option<Arc<AtomicUsize>>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 impl Persister {
@@ -167,6 +168,7 @@ impl Persister {
             dropped_records: Arc::new(AtomicU64::new(0)),
             sync_mode: false,
             inflight_counter: None,
+            metrics: None,
         }
     }
 
@@ -179,6 +181,12 @@ impl Persister {
     /// operations across graceful shutdown.
     pub fn with_inflight_counter(mut self, inflight: Option<Arc<AtomicUsize>>) -> Persister {
         self.inflight_counter = inflight;
+        self
+    }
+
+    /// Attach an optional shared metrics registry for reporting dropped WAL records.
+    pub fn with_metrics(mut self, metrics: Option<Arc<crate::metrics::Metrics>>) -> Persister {
+        self.metrics = metrics;
         self
     }
 
@@ -291,6 +299,9 @@ impl Persister {
         } else {
             WAL_DROPPED.with(|c| c.set(c.get().wrapping_add(1)));
             self.dropped_records.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref m) = self.metrics {
+                m.record_wal_dropped(1);
+            }
         }
     }
 }
@@ -411,14 +422,33 @@ pub fn spawn_persistence(
 pub fn spawn_persistence_with_broker(
     dir: PathBuf,
     store: Arc<Store>,
-    mut rx: spsc::MpscConsumer<PersistJob>,
+    rx: spsc::MpscConsumer<PersistJob>,
     flush_ms: u64,
     snapshot_bytes: u64,
     broker: Option<Arc<EventBroker>>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_persistence_with_metrics(dir, store, rx, flush_ms, snapshot_bytes, broker, None)
+}
+
+/// Spawn the persistence thread with an optional [`EventBroker`] and [`Metrics`]
+/// registry recording WAL writes, fsync latency, and snapshot counts/errors.
+pub fn spawn_persistence_with_metrics(
+    dir: PathBuf,
+    store: Arc<Store>,
+    mut rx: spsc::MpscConsumer<PersistJob>,
+    flush_ms: u64,
+    snapshot_bytes: u64,
+    broker: Option<Arc<EventBroker>>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("persistence: cannot create dir {}: {e}", dir.display());
+            crate::logging::log_error!(
+                "server::persist",
+                "cannot create persistence dir",
+                dir = %dir.display(),
+                err = %e,
+            );
             return;
         }
         // Start a fresh generation above anything recovery replayed.
@@ -427,7 +457,11 @@ pub fn spawn_persistence_with_broker(
             match WalSegment::open(&dir.join(format!("{}{generation}", persistence::WAL_PREFIX))) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("persistence: cannot open WAL segment: {e}");
+                    crate::logging::log_error!(
+                        "server::persist",
+                        "cannot open WAL segment",
+                        err = %e,
+                    );
                     return;
                 }
             };
@@ -443,9 +477,20 @@ pub fn spawn_persistence_with_broker(
             while let Some(job) = rx.pop() {
                 match job {
                     PersistJob::Record(bytes) => {
-                        if let Err(e) = seg.append(&bytes) {
-                            eprintln!("persistence: WAL append failed: {e}");
-                            batch_err = true;
+                        match seg.append(&bytes) {
+                            Ok(()) => {
+                                if let Some(ref m) = metrics {
+                                    m.record_wal_written(1);
+                                }
+                            }
+                            Err(e) => {
+                                crate::logging::log_error!(
+                                    "server::persist",
+                                    "WAL append failed",
+                                    err = %e,
+                                );
+                                batch_err = true;
+                            }
                         }
                         dirty = true;
                     }
@@ -474,9 +519,21 @@ pub fn spawn_persistence_with_broker(
 
             if !shutdown_acks.is_empty() {
                 if dirty {
-                    if let Err(e) = seg.fsync() {
-                        eprintln!("persistence: shutdown WAL fsync failed: {e}");
-                        batch_err = true;
+                    let t0 = Instant::now();
+                    match seg.fsync() {
+                        Ok(()) => {
+                            if let Some(ref m) = metrics {
+                                m.record_fsync(t0.elapsed());
+                            }
+                        }
+                        Err(e) => {
+                            crate::logging::log_error!(
+                                "server::persist",
+                                "shutdown WAL fsync failed",
+                                err = %e,
+                            );
+                            batch_err = true;
+                        }
                     }
                 }
                 let ok = !batch_err;
@@ -492,7 +549,11 @@ pub fn spawn_persistence_with_broker(
                         true
                     }
                     Err(e) => {
-                        eprintln!("persistence: cannot roll WAL on shutdown: {e}");
+                        crate::logging::log_error!(
+                            "server::persist",
+                            "cannot roll WAL on shutdown",
+                            err = %e,
+                        );
                         false
                     }
                 };
@@ -500,21 +561,36 @@ pub fn spawn_persistence_with_broker(
                     let snap = dir.join(format!("{}{new_gen}", persistence::SNAPSHOT_PREFIX));
                     match snapshot::write_snapshot(&snap, &store) {
                         Ok(()) => {
+                            if let Some(ref m) = metrics {
+                                m.record_snapshot(true);
+                            }
                             if let Err(e) = std::fs::remove_file(&old) {
-                                eprintln!(
-                                    "persistence: cannot remove old WAL {}: {e}",
-                                    old.display()
+                                crate::logging::log_warn!(
+                                    "server::persist",
+                                    "cannot remove old WAL",
+                                    path = %old.display(),
+                                    err = %e,
                                 );
                             }
                             if let Err(e) = persistence::prune_below(&dir, new_gen) {
-                                eprintln!("persistence: prune_below({new_gen}) failed: {e}");
+                                crate::logging::log_warn!(
+                                    "server::persist",
+                                    "prune_below failed",
+                                    generation = new_gen,
+                                    err = %e,
+                                );
                             }
                         }
                         Err(e) => {
-                            eprintln!(
-                                "persistence: shutdown snapshot {} failed ({e}); keeping old WAL {}",
-                                snap.display(),
-                                old.display()
+                            if let Some(ref m) = metrics {
+                                m.record_snapshot(false);
+                            }
+                            crate::logging::log_error!(
+                                "server::persist",
+                                "shutdown snapshot failed; keeping old WAL",
+                                snapshot = %snap.display(),
+                                wal = %old.display(),
+                                err = %e,
                             );
                         }
                     }
@@ -532,9 +608,21 @@ pub fn spawn_persistence_with_broker(
             let async_due = dirty && last_flush.elapsed() >= Duration::from_millis(flush_ms);
             if sync_due || async_due {
                 if dirty {
-                    if let Err(e) = seg.fsync() {
-                        eprintln!("persistence: WAL fsync failed: {e}");
-                        batch_err = true;
+                    let t0 = Instant::now();
+                    match seg.fsync() {
+                        Ok(()) => {
+                            if let Some(ref m) = metrics {
+                                m.record_fsync(t0.elapsed());
+                            }
+                        }
+                        Err(e) => {
+                            crate::logging::log_error!(
+                                "server::persist",
+                                "WAL fsync failed",
+                                err = %e,
+                            );
+                            batch_err = true;
+                        }
                     }
                     dirty = false;
                     last_flush = Instant::now();
@@ -547,9 +635,21 @@ pub fn spawn_persistence_with_broker(
             // Snapshot + truncate once the segment grows past the threshold.
             if seg.len() >= snapshot_bytes {
                 if dirty {
-                    if let Err(e) = seg.fsync() {
-                        eprintln!("persistence: pre-snapshot WAL fsync failed: {e}");
-                        batch_err = true;
+                    let t0 = Instant::now();
+                    match seg.fsync() {
+                        Ok(()) => {
+                            if let Some(ref m) = metrics {
+                                m.record_fsync(t0.elapsed());
+                            }
+                        }
+                        Err(e) => {
+                            crate::logging::log_error!(
+                                "server::persist",
+                                "pre-snapshot WAL fsync failed",
+                                err = %e,
+                            );
+                            batch_err = true;
+                        }
                     }
                     dirty = false;
                     last_flush = Instant::now();
@@ -567,7 +667,11 @@ pub fn spawn_persistence_with_broker(
                         generation = new_gen;
                     }
                     Err(e) => {
-                        eprintln!("persistence: cannot roll WAL: {e}");
+                        crate::logging::log_error!(
+                            "server::persist",
+                            "cannot roll WAL",
+                            err = %e,
+                        );
                         continue;
                     }
                 }
@@ -576,20 +680,38 @@ pub fn spawn_persistence_with_broker(
                 let snap = dir.join(format!("{}{new_gen}", persistence::SNAPSHOT_PREFIX));
                 match snapshot::write_snapshot(&snap, &store) {
                     Ok(()) => {
+                        if let Some(ref m) = metrics {
+                            m.record_snapshot(true);
+                        }
                         // 3) Only remove the superseded segment and older files
                         //    after the snapshot and its directory entry are durable.
                         if let Err(e) = std::fs::remove_file(&old) {
-                            eprintln!("persistence: cannot remove old WAL {}: {e}", old.display());
+                            crate::logging::log_warn!(
+                                "server::persist",
+                                "cannot remove old WAL",
+                                path = %old.display(),
+                                err = %e,
+                            );
                         }
                         if let Err(e) = persistence::prune_below(&dir, new_gen) {
-                            eprintln!("persistence: prune_below({new_gen}) failed: {e}");
+                            crate::logging::log_warn!(
+                                "server::persist",
+                                "prune_below failed",
+                                generation = new_gen,
+                                err = %e,
+                            );
                         }
                     }
                     Err(e) => {
-                        eprintln!(
-                            "persistence: snapshot {} failed ({e}); keeping old WAL {}",
-                            snap.display(),
-                            old.display()
+                        if let Some(ref m) = metrics {
+                            m.record_snapshot(false);
+                        }
+                        crate::logging::log_error!(
+                            "server::persist",
+                            "snapshot failed; keeping old WAL",
+                            snapshot = %snap.display(),
+                            wal = %old.display(),
+                            err = %e,
                         );
                     }
                 }
@@ -743,6 +865,53 @@ mod tests {
                 Some(format!("val-{i}").into_bytes())
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persister_and_thread_record_wal_fsync_snapshot_and_drop_metrics() {
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+
+        // Dropped record metric via Persister::with_metrics
+        let (drop_p, _rx_full) = Persister::channel(2);
+        let drop_p = drop_p.with_metrics(Some(metrics.clone()));
+        drop_p.map_put(1, 0, "m", b"k1", b"v1");
+        drop_p.map_put(2, 0, "m", b"k2", b"v2");
+        drop_p.map_put(3, 0, "m", b"k3", b"v3");
+        assert_eq!(metrics.persistence_snapshot().wal_records_dropped, 1);
+
+        // Written WAL, fsync, and shutdown snapshot metrics via spawn_persistence_with_metrics
+        let dir = std::env::temp_dir().join(format!(
+            "bonsai-persist-unit-metrics-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(Store::new());
+        let (p, rx) = Persister::channel(64);
+        let p = Arc::new(p.with_metrics(Some(metrics.clone())));
+        store.set_wal_sink(p.clone());
+        let handle = spawn_persistence_with_metrics(
+            dir.clone(),
+            store.clone(),
+            rx,
+            5,
+            1024 * 1024,
+            None,
+            Some(metrics.clone()),
+        );
+        for i in 0..5 {
+            store.put("m", format!("k{i}").into_bytes(), b"val".to_vec());
+        }
+        p.shutdown();
+        handle.join().unwrap();
+
+        let snap = metrics.persistence_snapshot();
+        assert_eq!(snap.wal_records_written, 5);
+        assert!(snap.fsync_total >= 1);
+        assert_eq!(snap.snapshots_total, 1);
+        assert_eq!(snap.snapshot_errors_total, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

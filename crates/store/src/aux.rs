@@ -1,5 +1,5 @@
-use crate::{hll, Store};
-use std::collections::{HashMap, VecDeque};
+use crate::{hll, GlobalEvictionPolicy, MemoryLimitExceeded, Store};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 // ---- Auxiliary-state blob codec ----
 pub const AUX_LIST: u8 = 1;
@@ -12,7 +12,7 @@ pub const AUX_FLAKE: u8 = 7;
 pub const AUX_HLL: u8 = 8;
 
 pub(crate) struct Ring {
-    items: VecDeque<Vec<u8>>,
+    pub(crate) items: VecDeque<Vec<u8>>,
     head: i64,
     tail: i64,
     cap: i64,
@@ -111,6 +111,58 @@ impl<'a> AuxReader<'a> {
     fn string(&mut self) -> Option<String> {
         Some(String::from_utf8_lossy(self.blob_slice()?).into_owned())
     }
+}
+
+#[inline]
+pub(crate) fn vec_item_bytes(v: &[u8]) -> usize {
+    v.len() + std::mem::size_of::<Vec<u8>>()
+}
+
+#[inline]
+pub(crate) fn queue_entry_overhead(name: &str) -> usize {
+    name.len() + std::mem::size_of::<VecDeque<Vec<u8>>>()
+}
+
+#[inline]
+pub(crate) fn list_entry_overhead(name: &str) -> usize {
+    name.len() + std::mem::size_of::<Vec<Vec<u8>>>()
+}
+
+#[inline]
+pub(crate) fn set_entry_overhead(name: &str) -> usize {
+    name.len() + std::mem::size_of::<HashSet<Vec<u8>>>()
+}
+
+#[inline]
+pub(crate) fn mm_outer_overhead(name: &str) -> usize {
+    name.len() + std::mem::size_of::<HashMap<Vec<u8>, Vec<Vec<u8>>>>()
+}
+
+#[inline]
+pub(crate) fn mm_key_overhead(key: &[u8]) -> usize {
+    key.len() + std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<Vec<Vec<u8>>>()
+}
+
+#[inline]
+pub(crate) fn rb_entry_overhead(name: &str) -> usize {
+    name.len() + std::mem::size_of::<Ring>()
+}
+
+#[inline]
+pub(crate) fn pn_entry_bytes(name: &str) -> usize {
+    name.len() + std::mem::size_of::<i64>()
+}
+
+#[inline]
+pub(crate) fn flake_entry_bytes(name: &str) -> usize {
+    name.len() + std::mem::size_of::<i64>()
+}
+
+pub(crate) const HLL_BYTE_LEN: usize = 1 << 14;
+
+#[inline]
+pub(crate) fn hll_entry_bytes(name: &str) -> usize {
+    name.len() + std::mem::size_of::<hll::Hll>() + HLL_BYTE_LEN
 }
 
 impl Store {
@@ -213,23 +265,39 @@ impl Store {
             AUX_QUEUE => {
                 let mut off = 0;
                 let items = dec_vecs(data, &mut off);
-                self.queues
-                    .lock()
-                    .unwrap()
-                    .insert(name.to_string(), items.into());
+                let new_bytes = queue_entry_overhead(name)
+                    + items.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                let mut g = self.queues.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |q| {
+                    queue_entry_overhead(name) + q.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                });
+                g.insert(name.to_string(), items.into());
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             AUX_LIST => {
                 let mut off = 0;
                 let items = dec_vecs(data, &mut off);
-                self.lists.lock().unwrap().insert(name.to_string(), items);
+                let new_bytes = list_entry_overhead(name)
+                    + items.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                let mut g = self.lists.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |l| {
+                    list_entry_overhead(name) + l.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                });
+                g.insert(name.to_string(), items);
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             AUX_SET => {
                 let mut off = 0;
                 let items = dec_vecs(data, &mut off);
-                self.sets
-                    .lock()
-                    .unwrap()
-                    .insert(name.to_string(), items.into_iter().collect());
+                let set: HashSet<Vec<u8>> = items.into_iter().collect();
+                let new_bytes =
+                    set_entry_overhead(name) + set.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                let mut g = self.sets.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |s| {
+                    set_entry_overhead(name) + s.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                });
+                g.insert(name.to_string(), set);
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             AUX_MULTIMAP => {
                 if data.len() < 4 {
@@ -260,7 +328,25 @@ impl Store {
                     let vals = dec_vecs(data, &mut off);
                     mm.insert(key, vals);
                 }
-                self.multimaps.lock().unwrap().insert(name.to_string(), mm);
+                let new_bytes = mm_outer_overhead(name)
+                    + mm.iter()
+                        .map(|(k, vs)| {
+                            mm_key_overhead(k) + vs.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                        })
+                        .sum::<usize>();
+                let mut g = self.multimaps.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |old_mm| {
+                    mm_outer_overhead(name)
+                        + old_mm
+                            .iter()
+                            .map(|(k, vs)| {
+                                mm_key_overhead(k)
+                                    + vs.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                            })
+                            .sum::<usize>()
+                });
+                g.insert(name.to_string(), mm);
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             AUX_RINGBUFFER => {
                 if data.len() < 24 {
@@ -271,7 +357,14 @@ impl Store {
                 let cap = i64::from_le_bytes(data[16..24].try_into().unwrap());
                 let mut off = 24;
                 let items = dec_vecs(data, &mut off);
-                self.ringbuffers.lock().unwrap().insert(
+                let new_bytes = rb_entry_overhead(name)
+                    + items.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                let mut g = self.ringbuffers.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |r| {
+                    rb_entry_overhead(name)
+                        + r.items.iter().map(|v| vec_item_bytes(v)).sum::<usize>()
+                });
+                g.insert(
                     name.to_string(),
                     Ring {
                         items: items.into(),
@@ -280,20 +373,29 @@ impl Store {
                         cap,
                     },
                 );
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             AUX_PNCOUNTER if data.len() >= 8 => {
                 let v = i64::from_le_bytes(data[0..8].try_into().unwrap());
-                self.pncounters.lock().unwrap().insert(name.to_string(), v);
+                let mut g = self.pncounters.lock().unwrap();
+                if g.insert(name.to_string(), v).is_none() {
+                    self.apply_bytes_delta(pn_entry_bytes(name) as isize);
+                }
             }
             AUX_FLAKE if data.len() >= 8 => {
                 let v = i64::from_le_bytes(data[0..8].try_into().unwrap());
-                self.flake.lock().unwrap().insert(name.to_string(), v);
+                let mut g = self.flake.lock().unwrap();
+                if g.insert(name.to_string(), v).is_none() {
+                    self.apply_bytes_delta(flake_entry_bytes(name) as isize);
+                }
             }
             AUX_HLL => {
-                self.hlls
-                    .lock()
-                    .unwrap()
-                    .insert(name.to_string(), hll::Hll::from_bytes(data));
+                let h = hll::Hll::from_bytes(data);
+                let new_bytes = hll_entry_bytes(name);
+                let mut g = self.hlls.lock().unwrap();
+                let old_bytes = g.get(name).map_or(0, |_| hll_entry_bytes(name));
+                g.insert(name.to_string(), h);
+                self.apply_bytes_delta(new_bytes as isize - old_bytes as isize);
             }
             _ => {}
         }
@@ -343,12 +445,58 @@ impl Store {
 
     // ---- Ringbuffer ----
     pub fn rb_add(&self, name: &str, v: Vec<u8>) -> i64 {
-        let ret = self.rb_add_inner(name, v);
-        self.emit_aux(AUX_RINGBUFFER, name);
-        ret
+        self.rb_add_checked(name, v, true)
+            .expect("evict-only rb_add cannot reject")
     }
-    fn rb_add_inner(&self, name: &str, v: Vec<u8>) -> i64 {
+    pub fn try_rb_add(&self, name: &str, v: Vec<u8>) -> Result<i64, MemoryLimitExceeded> {
+        self.rb_add_checked(name, v, false)
+    }
+    fn rb_add_checked(
+        &self,
+        name: &str,
+        v: Vec<u8>,
+        bypass_reject: bool,
+    ) -> Result<i64, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
         let mut g = self.ringbuffers.lock().unwrap();
+        let calc_delta = |g: &HashMap<String, Ring>| -> isize {
+            match g.get(name) {
+                None => (rb_entry_overhead(name) + vec_item_bytes(&v)) as isize,
+                Some(r) => {
+                    if r.cap > 0 && r.items.len() as i64 >= r.cap {
+                        let evicted = r.items.front().map_or(0, |old| vec_item_bytes(old));
+                        vec_item_bytes(&v) as isize - evicted as isize
+                    } else {
+                        vec_item_bytes(&v) as isize
+                    }
+                }
+            }
+        };
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let delta = calc_delta(&g);
+            if delta > 0 && self.bytes_used_raw().saturating_add(delta as u64) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(delta as u64);
+                    g = self.ringbuffers.lock().unwrap();
+                    let delta2 = calc_delta(&g);
+                    if !bypass_reject
+                        && delta2 > 0
+                        && self.bytes_used_raw().saturating_add(delta2 as u64) > limit
+                    {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(name);
+        let added = (if is_new { rb_entry_overhead(name) } else { 0 }) + vec_item_bytes(&v);
         let r = g.entry(name.to_string()).or_insert_with(|| Ring {
             items: VecDeque::new(),
             head: 0,
@@ -357,11 +505,18 @@ impl Store {
         });
         r.tail = r.tail.wrapping_add(1);
         r.items.push_back(v);
+        let mut removed = 0usize;
         if r.cap > 0 && r.items.len() as i64 > r.cap {
-            r.items.pop_front();
+            if let Some(old) = r.items.pop_front() {
+                removed = vec_item_bytes(&old);
+            }
             r.head = r.head.wrapping_add(1);
         }
-        r.tail
+        let tail = r.tail;
+        self.apply_bytes_delta(added as isize - removed as isize);
+        drop(g);
+        self.emit_aux(AUX_RINGBUFFER, name);
+        Ok(tail)
     }
     pub fn rb_read_one(&self, name: &str, seq: i64) -> Option<Vec<u8>> {
         let g = self.ringbuffers.lock().unwrap();
@@ -414,30 +569,107 @@ impl Store {
         *self.pncounters.lock().unwrap().get(name).unwrap_or(&0)
     }
     pub fn pn_add(&self, name: &str, delta: i64, get_before: bool) -> i64 {
-        let ret = {
-            let mut g = self.pncounters.lock().unwrap();
-            let c = g.entry(name.to_string()).or_insert(0);
-            let old = *c;
-            *c = c.wrapping_add(delta);
-            if get_before {
-                old
-            } else {
-                *c
+        self.pn_add_checked(name, delta, get_before, true)
+            .expect("evict-only pn_add cannot reject")
+    }
+    pub fn try_pn_add(
+        &self,
+        name: &str,
+        delta: i64,
+        get_before: bool,
+    ) -> Result<i64, MemoryLimitExceeded> {
+        self.pn_add_checked(name, delta, get_before, false)
+    }
+    fn pn_add_checked(
+        &self,
+        name: &str,
+        delta: i64,
+        get_before: bool,
+        bypass_reject: bool,
+    ) -> Result<i64, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.pncounters.lock().unwrap();
+        if has_limit && policy != GlobalEvictionPolicy::None && !g.contains_key(name) {
+            let needed = pn_entry_bytes(name) as u64;
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.pncounters.lock().unwrap();
+                    if !bypass_reject
+                        && !g.contains_key(name)
+                        && self.bytes_used_raw().saturating_add(needed) > limit
+                    {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
             }
-        };
+        }
+        let is_new = !g.contains_key(name);
+        let c = g.entry(name.to_string()).or_insert(0);
+        let old = *c;
+        *c = c.wrapping_add(delta);
+        let ret = if get_before { old } else { *c };
+        if is_new {
+            self.apply_bytes_delta(pn_entry_bytes(name) as isize);
+        }
+        drop(g);
         self.emit_aux(AUX_PNCOUNTER, name);
-        ret
+        Ok(ret)
     }
 
     /// Fold a 64-bit hash into the named CardinalityEstimator (HyperLogLog).
     pub fn hll_add(&self, name: &str, hash: u64) {
-        self.hlls
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_default()
-            .add(hash);
+        self.hll_add_checked(name, hash, true)
+            .expect("evict-only hll_add cannot reject");
+    }
+    pub fn try_hll_add(&self, name: &str, hash: u64) -> Result<(), MemoryLimitExceeded> {
+        self.hll_add_checked(name, hash, false)
+    }
+    fn hll_add_checked(
+        &self,
+        name: &str,
+        hash: u64,
+        bypass_reject: bool,
+    ) -> Result<(), MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.hlls.lock().unwrap();
+        if has_limit && policy != GlobalEvictionPolicy::None && !g.contains_key(name) {
+            let needed = hll_entry_bytes(name) as u64;
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.hlls.lock().unwrap();
+                    if !bypass_reject
+                        && !g.contains_key(name)
+                        && self.bytes_used_raw().saturating_add(needed) > limit
+                    {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(name);
+        g.entry(name.to_string()).or_default().add(hash);
+        if is_new {
+            self.apply_bytes_delta(hll_entry_bytes(name) as isize);
+        }
+        drop(g);
         self.emit_aux(AUX_HLL, name);
+        Ok(())
     }
     /// Estimated distinct count of the named CardinalityEstimator (0 if absent).
     pub fn hll_estimate(&self, name: &str) -> u64 {
@@ -454,9 +686,13 @@ impl Store {
         let batch = batch.max(1);
         let base = {
             let mut g = self.flake.lock().unwrap();
+            let is_new = !g.contains_key(name);
             let next = g.entry(name.to_string()).or_insert(1);
             let base = *next;
             *next = next.saturating_add(batch as i64);
+            if is_new {
+                self.apply_bytes_delta(flake_entry_bytes(name) as isize);
+            }
             base
         };
         self.emit_aux(AUX_FLAKE, name);
@@ -465,14 +701,57 @@ impl Store {
 
     // ---- Distributed List ----
     pub fn list_add(&self, name: &str, v: Vec<u8>) -> bool {
-        self.lists
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_default()
-            .push(v);
+        self.list_add_checked(name, v, true)
+            .expect("evict-only list_add cannot reject")
+    }
+    pub fn try_list_add(&self, name: &str, v: Vec<u8>) -> Result<bool, MemoryLimitExceeded> {
+        self.list_add_checked(name, v, false)
+    }
+    fn list_add_checked(
+        &self,
+        name: &str,
+        v: Vec<u8>,
+        bypass_reject: bool,
+    ) -> Result<bool, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.lists.lock().unwrap();
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let overhead = if g.contains_key(name) {
+                0
+            } else {
+                list_entry_overhead(name)
+            };
+            let needed = (overhead + vec_item_bytes(&v)) as u64;
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.lists.lock().unwrap();
+                    let overhead = if g.contains_key(name) {
+                        0
+                    } else {
+                        list_entry_overhead(name)
+                    };
+                    let needed2 = (overhead + vec_item_bytes(&v)) as u64;
+                    if !bypass_reject && self.bytes_used_raw().saturating_add(needed2) > limit {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(name);
+        let added = (if is_new { list_entry_overhead(name) } else { 0 }) + vec_item_bytes(&v);
+        g.entry(name.to_string()).or_default().push(v);
+        self.apply_bytes_delta(added as isize);
+        drop(g);
         self.emit_aux(AUX_LIST, name);
-        true
+        Ok(true)
     }
     pub fn list_get(&self, name: &str, index: i32) -> Option<Vec<u8>> {
         if index < 0 {
@@ -497,13 +776,15 @@ impl Store {
     pub fn list_remove(&self, name: &str, v: &[u8]) -> bool {
         let removed = {
             let mut g = self.lists.lock().unwrap();
-            g.get_mut(name)
-                .and_then(|l| {
-                    l.iter().position(|x| x.as_slice() == v).map(|i| {
-                        l.remove(i);
-                    })
-                })
-                .is_some()
+            let out = g.get_mut(name).and_then(|l| {
+                l.iter()
+                    .position(|x| x.as_slice() == v)
+                    .map(|i| l.remove(i))
+            });
+            if let Some(ref item) = out {
+                self.apply_bytes_delta(-(vec_item_bytes(item) as isize));
+            }
+            out.is_some()
         };
         if removed {
             self.emit_aux(AUX_LIST, name);
@@ -519,8 +800,13 @@ impl Store {
             .unwrap_or_default()
     }
     pub fn list_clear(&self, name: &str) {
-        if let Some(l) = self.lists.lock().unwrap().get_mut(name) {
-            l.clear();
+        {
+            let mut g = self.lists.lock().unwrap();
+            if let Some(l) = g.get_mut(name) {
+                let freed: usize = l.iter().map(|v| vec_item_bytes(v)).sum();
+                l.clear();
+                self.apply_bytes_delta(-(freed as isize));
+            }
         }
         self.emit_aux(AUX_LIST, name);
     }
@@ -530,23 +816,79 @@ impl Store {
 
     // ---- Distributed Set ----
     pub fn set_add(&self, name: &str, v: Vec<u8>) -> bool {
-        let added = self
-            .sets
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_default()
-            .insert(v);
+        self.set_add_checked(name, v, true)
+            .expect("evict-only set_add cannot reject")
+    }
+    pub fn try_set_add(&self, name: &str, v: Vec<u8>) -> Result<bool, MemoryLimitExceeded> {
+        self.set_add_checked(name, v, false)
+    }
+    fn set_add_checked(
+        &self,
+        name: &str,
+        v: Vec<u8>,
+        bypass_reject: bool,
+    ) -> Result<bool, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.sets.lock().unwrap();
+        if g.get(name).is_some_and(|s| s.contains(&v)) {
+            drop(g);
+            self.emit_aux(AUX_SET, name);
+            return Ok(false);
+        }
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let overhead = if g.contains_key(name) {
+                0
+            } else {
+                set_entry_overhead(name)
+            };
+            let needed = (overhead + vec_item_bytes(&v)) as u64;
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.sets.lock().unwrap();
+                    if g.get(name).is_some_and(|s| s.contains(&v)) {
+                        drop(g);
+                        self.emit_aux(AUX_SET, name);
+                        return Ok(false);
+                    }
+                    let overhead = if g.contains_key(name) {
+                        0
+                    } else {
+                        set_entry_overhead(name)
+                    };
+                    let needed2 = (overhead + vec_item_bytes(&v)) as u64;
+                    if !bypass_reject && self.bytes_used_raw().saturating_add(needed2) > limit {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(name);
+        let item_bytes = vec_item_bytes(&v);
+        let added = g.entry(name.to_string()).or_default().insert(v);
+        let delta = (if is_new { set_entry_overhead(name) } else { 0 })
+            + if added { item_bytes } else { 0 };
+        self.apply_bytes_delta(delta as isize);
+        drop(g);
         self.emit_aux(AUX_SET, name);
-        added
+        Ok(added)
     }
     pub fn set_remove(&self, name: &str, v: &[u8]) -> bool {
-        let removed = self
-            .sets
-            .lock()
-            .unwrap()
-            .get_mut(name)
-            .is_some_and(|s| s.remove(v));
+        let removed = {
+            let mut g = self.sets.lock().unwrap();
+            let r = g.get_mut(name).is_some_and(|s| s.remove(v));
+            if r {
+                self.apply_bytes_delta(-(vec_item_bytes(v) as isize));
+            }
+            r
+        };
         if removed {
             self.emit_aux(AUX_SET, name);
         }
@@ -570,30 +912,99 @@ impl Store {
             .map_or_else(Vec::new, |s| s.iter().cloned().collect())
     }
     pub fn set_clear(&self, name: &str) {
-        if let Some(s) = self.sets.lock().unwrap().get_mut(name) {
-            s.clear();
+        {
+            let mut g = self.sets.lock().unwrap();
+            if let Some(s) = g.get_mut(name) {
+                let freed: usize = s.iter().map(|v| vec_item_bytes(v)).sum();
+                s.clear();
+                self.apply_bytes_delta(-(freed as isize));
+            }
         }
         self.emit_aux(AUX_SET, name);
     }
 
     // ---- MultiMap (Set semantics) ----
     pub fn mm_put(&self, name: &str, key: Vec<u8>, value: Vec<u8>) -> bool {
-        let added = {
-            let mut g = self.multimaps.lock().unwrap();
-            let values = g
-                .entry(name.to_string())
-                .or_default()
-                .entry(key)
-                .or_default();
-            if values.contains(&value) {
-                false
-            } else {
-                values.push(value);
-                true
-            }
+        self.mm_put_checked(name, key, value, true)
+            .expect("evict-only mm_put cannot reject")
+    }
+    pub fn try_mm_put(
+        &self,
+        name: &str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<bool, MemoryLimitExceeded> {
+        self.mm_put_checked(name, key, value, false)
+    }
+    fn mm_put_checked(
+        &self,
+        name: &str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        bypass_reject: bool,
+    ) -> Result<bool, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.multimaps.lock().unwrap();
+        if g.get(name)
+            .and_then(|m| m.get(&key))
+            .is_some_and(|vs| vs.contains(&value))
+        {
+            drop(g);
+            self.emit_aux(AUX_MULTIMAP, name);
+            return Ok(false);
+        }
+        let calc_needed = |g: &crate::MultiMapTable| -> u64 {
+            let outer = match g.get(name) {
+                None => mm_outer_overhead(name) + mm_key_overhead(&key),
+                Some(m) => {
+                    if m.contains_key(&key) {
+                        0
+                    } else {
+                        mm_key_overhead(&key)
+                    }
+                }
+            };
+            (outer + vec_item_bytes(&value)) as u64
         };
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let needed = calc_needed(&g);
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.multimaps.lock().unwrap();
+                    if g.get(name)
+                        .and_then(|m| m.get(&key))
+                        .is_some_and(|vs| vs.contains(&value))
+                    {
+                        drop(g);
+                        self.emit_aux(AUX_MULTIMAP, name);
+                        return Ok(false);
+                    }
+                    let needed2 = calc_needed(&g);
+                    if !bypass_reject && self.bytes_used_raw().saturating_add(needed2) > limit {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let added_bytes = calc_needed(&g);
+        let values = g
+            .entry(name.to_string())
+            .or_default()
+            .entry(key)
+            .or_default();
+        values.push(value);
+        self.apply_bytes_delta(added_bytes as isize);
+        drop(g);
         self.emit_aux(AUX_MULTIMAP, name);
-        added
+        Ok(true)
     }
     pub fn mm_get(&self, name: &str, key: &[u8]) -> Vec<Vec<u8>> {
         self.multimaps
@@ -605,13 +1016,16 @@ impl Store {
             .unwrap_or_default()
     }
     pub fn mm_remove(&self, name: &str, key: &[u8]) -> Vec<Vec<u8>> {
-        let removed = self
-            .multimaps
-            .lock()
-            .unwrap()
-            .get_mut(name)
-            .and_then(|m| m.remove(key))
-            .unwrap_or_default();
+        let removed = {
+            let mut g = self.multimaps.lock().unwrap();
+            let out = g.get_mut(name).and_then(|m| m.remove(key));
+            if let Some(ref vs) = out {
+                let freed =
+                    mm_key_overhead(key) + vs.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                self.apply_bytes_delta(-(freed as isize));
+            }
+            out.unwrap_or_default()
+        };
         self.emit_aux(AUX_MULTIMAP, name);
         removed
     }
@@ -637,13 +1051,36 @@ impl Store {
         let mut g = self.multimaps.lock().unwrap();
         if values.is_empty() {
             if let Some(m) = g.get_mut(name) {
-                m.remove(&key);
+                let mut freed = 0usize;
+                if let Some(old_vs) = m.remove(&key) {
+                    freed += mm_key_overhead(&key)
+                        + old_vs.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                }
                 if m.is_empty() {
                     g.remove(name);
+                    freed += mm_outer_overhead(name);
                 }
+                self.apply_bytes_delta(-(freed as isize));
             }
         } else {
-            g.entry(name.to_string()).or_default().insert(key, values);
+            let new_vals_bytes = values.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+            let is_new_outer = !g.contains_key(name);
+            let m = g.entry(name.to_string()).or_default();
+            let delta = match m.insert(key.clone(), values) {
+                None => {
+                    (if is_new_outer {
+                        mm_outer_overhead(name)
+                    } else {
+                        0
+                    } + mm_key_overhead(&key)
+                        + new_vals_bytes) as isize
+                }
+                Some(old_vs) => {
+                    let old_vals_bytes = old_vs.iter().map(|v| vec_item_bytes(v)).sum::<usize>();
+                    new_vals_bytes as isize - old_vals_bytes as isize
+                }
+            };
+            self.apply_bytes_delta(delta);
         }
     }
 
@@ -667,22 +1104,67 @@ impl Store {
 
     // ---- Distributed Queue ----
     pub fn queue_offer(&self, q: &str, v: Vec<u8>) -> bool {
-        self.queues
-            .lock()
-            .unwrap()
-            .entry(q.to_string())
-            .or_default()
-            .push_back(v);
+        self.queue_offer_checked(q, v, true)
+            .expect("evict-only queue_offer cannot reject")
+    }
+    pub fn try_queue_offer(&self, q: &str, v: Vec<u8>) -> Result<bool, MemoryLimitExceeded> {
+        self.queue_offer_checked(q, v, false)
+    }
+    fn queue_offer_checked(
+        &self,
+        q: &str,
+        v: Vec<u8>,
+        bypass_reject: bool,
+    ) -> Result<bool, MemoryLimitExceeded> {
+        let (has_limit, limit, policy) = self.memory_policy();
+        let mut g = self.queues.lock().unwrap();
+        if has_limit && policy != GlobalEvictionPolicy::None {
+            let overhead = if g.contains_key(q) {
+                0
+            } else {
+                queue_entry_overhead(q)
+            };
+            let needed = (overhead + vec_item_bytes(&v)) as u64;
+            if self.bytes_used_raw().saturating_add(needed) > limit {
+                if policy == GlobalEvictionPolicy::Reject {
+                    if !bypass_reject {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                } else {
+                    drop(g);
+                    self.evict_shards_when_unlocked(needed);
+                    g = self.queues.lock().unwrap();
+                    let overhead = if g.contains_key(q) {
+                        0
+                    } else {
+                        queue_entry_overhead(q)
+                    };
+                    let needed2 = (overhead + vec_item_bytes(&v)) as u64;
+                    if !bypass_reject && self.bytes_used_raw().saturating_add(needed2) > limit {
+                        self.record_oom_rejection();
+                        return Err(MemoryLimitExceeded);
+                    }
+                }
+            }
+        }
+        let is_new = !g.contains_key(q);
+        let added = (if is_new { queue_entry_overhead(q) } else { 0 }) + vec_item_bytes(&v);
+        g.entry(q.to_string()).or_default().push_back(v);
+        self.apply_bytes_delta(added as isize);
+        drop(g);
         self.emit_aux(AUX_QUEUE, q);
-        true
+        Ok(true)
     }
     pub fn queue_poll(&self, q: &str) -> Option<Vec<u8>> {
-        let out = self
-            .queues
-            .lock()
-            .unwrap()
-            .get_mut(q)
-            .and_then(|d| d.pop_front());
+        let out = {
+            let mut g = self.queues.lock().unwrap();
+            let item = g.get_mut(q).and_then(|d| d.pop_front());
+            if let Some(ref v) = item {
+                self.apply_bytes_delta(-(vec_item_bytes(v) as isize));
+            }
+            item
+        };
         if out.is_some() {
             self.emit_aux(AUX_QUEUE, q);
         }
@@ -697,13 +1179,15 @@ impl Store {
     pub fn queue_remove(&self, q: &str, v: &[u8]) -> bool {
         let removed = {
             let mut g = self.queues.lock().unwrap();
-            g.get_mut(q)
-                .and_then(|d| {
-                    d.iter()
-                        .position(|x| x.as_slice() == v)
-                        .map(|i| d.remove(i))
-                })
-                .is_some()
+            let out = g.get_mut(q).and_then(|d| {
+                d.iter()
+                    .position(|x| x.as_slice() == v)
+                    .map(|i| d.remove(i))
+            });
+            if let Some(Some(ref item)) = out {
+                self.apply_bytes_delta(-(vec_item_bytes(item) as isize));
+            }
+            out.is_some()
         };
         if removed {
             self.emit_aux(AUX_QUEUE, q);
@@ -718,8 +1202,13 @@ impl Store {
             .is_some_and(|d| d.iter().any(|x| x.as_slice() == v))
     }
     pub fn queue_clear(&self, q: &str) {
-        if let Some(d) = self.queues.lock().unwrap().get_mut(q) {
-            d.clear();
+        {
+            let mut g = self.queues.lock().unwrap();
+            if let Some(d) = g.get_mut(q) {
+                let freed: usize = d.iter().map(|v| vec_item_bytes(v)).sum();
+                d.clear();
+                self.apply_bytes_delta(-(freed as isize));
+            }
         }
         self.emit_aux(AUX_QUEUE, q);
     }

@@ -1,22 +1,24 @@
 //! BonsaiGrid server runtime bootstrap, multi-core reactor wiring, and
 //! graceful shutdown coordinator.
 
-use crate::config::{CliAction, ClusterMode, ClusterPlan, ServerConfig};
+use crate::config::{CliAction, ClusterMode, ClusterPlan, McRuntimeState, ServerConfig};
 use crate::discovery::{self, DnsRefreshConfig, StdDnsResolver};
 use crate::events::{EventBroker, EventFd};
 use crate::handlers::{
     encode_auth_outcome, http_health_with_state, try_fast_get, verify_auth_message, AuthCheck, Cfg,
     DispatchCtx, Member,
 };
+use crate::logging::log_info;
 use crate::member_thread::{
-    spawn_with_opts, ClusterEvent, MemberJob, MemberJobRx, MemberSpawnOpts, Replicator,
+    spawn_with_opts_and_metrics, ClusterEvent, MemberJob, MemberJobRx, MemberSpawnOpts, Replicator,
     SharedCluster,
 };
 use crate::membership::Cluster;
-use crate::persist_thread::{spawn_persistence_with_broker, Persister};
+use crate::metrics::{op_kind_for_msg, Metrics, OpKind, StoreMemorySnapshot};
+use crate::persist_thread::{spawn_persistence_with_metrics, Persister};
 use crate::reactor::{self, AuthOffload, AuthPool, OffloadResult, ReactorConfig};
 use crate::shutdown::{ShutdownFlag, ShutdownHandle};
-use crate::wan_thread::{spawn_wan_with_shutdown, WanConfig, WanShutdownHandle};
+use crate::wan_thread::{spawn_wan_with_metrics, WanConfig, WanShutdownHandle};
 use protocol::fixed::{read_i32_le, write_i32_le};
 use protocol::frame::{write_message, Frame, UNFRAGMENTED};
 use protocol::message::set_correlation_id;
@@ -73,11 +75,23 @@ struct PersistenceSetup {
     sync_persister: Option<Arc<Persister>>,
 }
 
+fn convert_eviction_policy(
+    policy: crate::config::GlobalEvictionPolicy,
+) -> store::GlobalEvictionPolicy {
+    match policy {
+        crate::config::GlobalEvictionPolicy::None => store::GlobalEvictionPolicy::None,
+        crate::config::GlobalEvictionPolicy::Lru => store::GlobalEvictionPolicy::Lru,
+        crate::config::GlobalEvictionPolicy::Lfu => store::GlobalEvictionPolicy::Lfu,
+        crate::config::GlobalEvictionPolicy::Reject => store::GlobalEvictionPolicy::Reject,
+    }
+}
+
 fn setup_persistence(
     cfg: &ServerConfig,
     store: &Arc<store::Store>,
     broker: Arc<EventBroker>,
     inflight_ops: Option<Arc<AtomicUsize>>,
+    metrics: &Arc<Metrics>,
 ) -> io::Result<PersistenceSetup> {
     let durability = cfg.persistence.mode;
     if !durability.enabled() {
@@ -103,21 +117,25 @@ fn setup_persistence(
     let persister = Arc::new(
         persister
             .with_sync_mode(is_sync)
-            .with_inflight_counter(inflight_ops),
+            .with_inflight_counter(inflight_ops)
+            .with_metrics(Some(metrics.clone())),
     );
     store.set_wal_sink(persister.clone());
-    eprintln!(
-        "BonsaiGrid persistence: {durability:?} at {}",
-        dir.display()
+    log_info!(
+        "server::bootstrap",
+        "BonsaiGrid persistence enabled",
+        mode = ?durability,
+        dir = %dir.display(),
     );
     let sync_persister = is_sync.then(|| persister.clone());
-    let handle = spawn_persistence_with_broker(
+    let handle = spawn_persistence_with_metrics(
         dir,
         store.clone(),
         rx,
         flush_ms,
         snapshot_bytes,
         is_sync.then_some(broker),
+        Some(metrics.clone()),
     );
     Ok(PersistenceSetup {
         handle: Some(handle),
@@ -130,6 +148,7 @@ fn setup_wan(
     cfg: &ServerConfig,
     store: &Arc<store::Store>,
     wan_cfg: Option<WanConfig>,
+    metrics: &Arc<Metrics>,
 ) -> (Option<JoinHandle<()>>, Option<WanShutdownHandle>) {
     let Some(wc) = wan_cfg else {
         return (None, None);
@@ -137,20 +156,22 @@ fn setup_wan(
     let dir = cfg.wan.dir.clone();
     let (publisher, rx) = wan::WanPublisher::channel(1 << 16);
     store.set_wan_sink(Arc::new(publisher));
-    eprintln!(
-        "BonsaiGrid WAN: listen :{} -> targets {:?} (batch {}, queue {} MB, {:?})",
-        wc.listen,
-        wc.targets,
-        wc.batch,
-        wc.queue_bytes / (1024 * 1024),
-        wc.backpressure
+    log_info!(
+        "server::bootstrap",
+        "BonsaiGrid WAN enabled",
+        listen = wc.listen,
+        targets = ?wc.targets,
+        batch = wc.batch,
+        queue_mb = wc.queue_bytes / (1024 * 1024),
+        backpressure = ?wc.backpressure,
     );
-    let (jh, sh) = spawn_wan_with_shutdown(
+    let (jh, sh) = spawn_wan_with_metrics(
         dir,
         store.clone(),
         rx,
         wc,
         cfg.server.shutdown_wan_timeout_ms,
+        Some(metrics.clone()),
     );
     (Some(jh), Some(sh))
 }
@@ -636,6 +657,9 @@ fn build_runtime_cfg(
     plan: &ClusterPlan,
     security: Arc<security::SecurityContext>,
     sync_persister: Option<Arc<Persister>>,
+    metrics: Arc<Metrics>,
+    shutdown_flag: ShutdownFlag,
+    shutdown_handle: ShutdownHandle,
 ) -> Arc<Cfg> {
     let cfg_members: Vec<Member> = plan
         .bootstrap_members
@@ -658,6 +682,12 @@ fn build_runtime_cfg(
         security,
         sync_persister,
         verify_partition: server_cfg.server.verify_partition,
+        metrics: Some(metrics),
+        max_memory: server_cfg.server.max_memory,
+        eviction_policy: server_cfg.effective_eviction_policy(),
+        shutdown_flag: Some(shutdown_flag),
+        shutdown_handle: Some(shutdown_handle),
+        mc_state: Arc::new(McRuntimeState::new()),
         ..Cfg::single()
     })
 }
@@ -692,12 +722,18 @@ fn prebind_listeners(
 struct ReactorRuntime {
     cfg: Arc<Cfg>,
     store: Arc<store::Store>,
+    schemas: Arc<serialization::schema::SchemaService>,
+    metrics: Arc<Metrics>,
     broker: Arc<EventBroker>,
     tls_acceptor: Option<security::tls::TlsAcceptor>,
     auth_pool: Option<Arc<AuthPool>>,
     shutdown_flag: ShutdownFlag,
     inflight_ops: Arc<AtomicUsize>,
     drain_ms: u64,
+    started_at: Instant,
+    cp_enabled: bool,
+    wan_enabled: bool,
+    member_port: u16,
 }
 
 fn spawn_single_node_reactors(
@@ -706,8 +742,6 @@ fn spawn_single_node_reactors(
     per_core_listeners: Vec<Vec<TcpListener>>,
 ) -> Vec<JoinHandle<()>> {
     let cluster = Arc::new(Cluster::new(plan.bootstrap_members.clone(), 0, 1));
-    let metrics = Arc::new(crate::metrics::Metrics::new());
-    let schemas = Arc::new(serialization::schema::SchemaService::new());
     let executor = crate::executor::ExecutorService::new();
     let txn_service = crate::txn::TransactionService::new();
     let jet_service = jet::executor::JetService::new();
@@ -720,8 +754,8 @@ fn spawn_single_node_reactors(
         let store = rt.store.clone();
         let cfg = rt.cfg.clone();
         let broker = rt.broker.clone();
-        let metrics = metrics.clone();
-        let schemas = schemas.clone();
+        let metrics = rt.metrics.clone();
+        let schemas = rt.schemas.clone();
         let executor = executor.clone();
         let txn_service = txn_service.clone();
         let jet_service = jet_service.clone();
@@ -732,6 +766,10 @@ fn spawn_single_node_reactors(
         let shutdown_arc = rt.shutdown_flag.clone_arc();
         let shutdown_h = rt.shutdown_flag.clone();
         let inflight = rt.inflight_ops.clone();
+        let started_at = rt.started_at;
+        let cp_enabled = rt.cp_enabled;
+        let wan_enabled = rt.wan_enabled;
+        let member_port = rt.member_port;
         let core_id = if core_ids.is_empty() {
             None
         } else {
@@ -743,7 +781,13 @@ fn spawn_single_node_reactors(
                 core_affinity::set_for_current(id);
             }
             let (eb, cb) = (broker.clone(), broker.clone());
-            let (md, mh) = (metrics.clone(), metrics.clone());
+            let (md, mh, mmc, mresp) = (
+                metrics.clone(),
+                metrics.clone(),
+                metrics.clone(),
+                metrics.clone(),
+            );
+            let mh_body = metrics.clone();
             let exec_d = executor.clone();
             let txn_d = txn_service.clone();
             let jet_d = jet_service.clone();
@@ -778,12 +822,19 @@ fn spawn_single_node_reactors(
             let mc_store = store.clone();
             let resp_store = store.clone();
             let store_d = store.clone();
+            let store_h = store.clone();
             let store_close = store.clone();
+            let schemas_d = schemas.clone();
+            let schemas_h = schemas.clone();
+            let cluster_d = cluster.clone();
+            let cluster_h = cluster.clone();
             let cfg_d = cfg.clone();
             let cfg_h = cfg.clone();
+            let cfg_hb = cfg.clone();
             let cfg_mc = cfg.clone();
             let cfg_resp = cfg.clone();
             let broker_d = broker.clone();
+            let shutdown_hb = shutdown_h.clone();
 
             let _ = reactor::run_ex(
                 listeners,
@@ -795,15 +846,17 @@ fn spawn_single_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_hz.clone());
+                        let t0 = Instant::now();
                         if try_fast_get(msg, &store_d, &principal, out) {
+                            md.record_op(OpKind::MapGet, t0.elapsed());
                             return;
                         }
                         let ctx = DispatchCtx {
                             store: &store_d,
                             cfg: &cfg_d,
                             broker: &broker_d,
-                            schemas: &schemas,
-                            cluster: &cluster,
+                            schemas: &schemas_d,
+                            cluster: &cluster_d,
                             replicator: None,
                             executor: &exec_d,
                             txn_service: &txn_d,
@@ -817,6 +870,7 @@ fn spawn_single_node_reactors(
                             peer_cert,
                             out,
                         );
+                        md.record_op(op_kind_for_msg(msg), t0.elapsed());
                         hz_conns.borrow_mut().insert(conn_id, principal);
                     },
                     move |method, path, auth_header| {
@@ -843,6 +897,7 @@ fn spawn_single_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_mc.clone());
+                        let t0 = Instant::now();
                         let (reply, close) = crate::memcache::execute_with_auth(
                             &mc_store,
                             &crate::memcache::parse(cmd),
@@ -855,6 +910,7 @@ fn spawn_single_node_reactors(
                                 peer_cert,
                             },
                         );
+                        mmc.record_op(OpKind::Memcache, t0.elapsed());
                         mc_conns.borrow_mut().insert(conn_id, principal);
                         out.extend_from_slice(&reply);
                         close
@@ -865,6 +921,7 @@ fn spawn_single_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_resp.clone());
+                        let t0 = Instant::now();
                         let (reply, close) = match crate::resp::parse(cmd) {
                             Some(args) => crate::resp::execute_with_auth(
                                 &resp_store,
@@ -877,6 +934,7 @@ fn spawn_single_node_reactors(
                             ),
                             None => (b"-ERR protocol error\r\n".to_vec(), false),
                         };
+                        mresp.record_op(OpKind::Resp, t0.elapsed());
                         resp_conns.borrow_mut().insert(conn_id, principal);
                         out.extend_from_slice(&reply);
                         close
@@ -902,7 +960,37 @@ fn spawn_single_node_reactors(
                 .with_auth_offload(auth_offload)
                 .with_shutdown(Some(shutdown_arc))
                 .with_inflight_counter(Some(inflight))
-                .with_shutdown_drain_ms(drain_ms),
+                .with_shutdown_drain_ms(drain_ms)
+                .with_metrics(Some(metrics))
+                .with_http_body(move |method, path, auth_header, body| {
+                    let draining = shutdown_hb.is_draining();
+                    if crate::ui::is_ui_path(path) {
+                        let ui_ctx = crate::ui::UiContext {
+                            cfg: &cfg_hb,
+                            cluster: &cluster_h,
+                            store: &store_h,
+                            schemas: &schemas_h,
+                            metrics: &mh_body,
+                            draining,
+                            cp_enabled,
+                            wan_enabled,
+                            uptime_seconds: started_at.elapsed().as_secs(),
+                            member_port,
+                        };
+                        return crate::ui::handle_ui(method, path, auth_header, body, &ui_ctx);
+                    }
+                    let live = if draining { 0 } else { 1 };
+                    handle_http_request_with_state(HttpReq {
+                        method,
+                        path,
+                        auth_header,
+                        cfg: &cfg_hb,
+                        cluster_size: live,
+                        metrics: &mh_body,
+                        replicator: None,
+                        draining,
+                    })
+                }),
             );
         }));
     }
@@ -917,8 +1005,6 @@ fn spawn_multi_node_reactors(
     ev_rx: spsc::Consumer<ClusterEvent>,
     per_core_listeners: Vec<Vec<TcpListener>>,
 ) -> Vec<JoinHandle<()>> {
-    let metrics = Arc::new(crate::metrics::Metrics::new());
-    let schemas = Arc::new(serialization::schema::SchemaService::new());
     let executor = crate::executor::ExecutorService::new();
     let txn_service = crate::txn::TransactionService::new();
     let jet_service = jet::executor::JetService::new();
@@ -932,8 +1018,8 @@ fn spawn_multi_node_reactors(
         let store = rt.store.clone();
         let cfg = rt.cfg.clone();
         let broker = rt.broker.clone();
-        let metrics = metrics.clone();
-        let schemas = schemas.clone();
+        let metrics = rt.metrics.clone();
+        let schemas = rt.schemas.clone();
         let executor = executor.clone();
         let txn_service = txn_service.clone();
         let jet_service = jet_service.clone();
@@ -945,6 +1031,10 @@ fn spawn_multi_node_reactors(
         let shutdown_arc = rt.shutdown_flag.clone_arc();
         let shutdown_h = rt.shutdown_flag.clone();
         let inflight = rt.inflight_ops.clone();
+        let started_at = rt.started_at;
+        let cp_enabled = rt.cp_enabled;
+        let wan_enabled = rt.wan_enabled;
+        let member_port = rt.member_port;
         let backups = plan.backups;
         let mut ev_drain = ev_rx_opt.take();
         let core_id = if core_ids.is_empty() {
@@ -964,12 +1054,19 @@ fn spawn_multi_node_reactors(
             ));
 
             let (eb, cb) = (broker.clone(), broker.clone());
-            let (md, mh) = (metrics.clone(), metrics.clone());
+            let (md, mh, mmc, mresp) = (
+                metrics.clone(),
+                metrics.clone(),
+                metrics.clone(),
+                metrics.clone(),
+            );
+            let mh_body = metrics.clone();
             let exec_d = executor.clone();
             let txn_d = txn_service.clone();
             let jet_d = jet_service.clone();
             let rep_d = replicator.clone();
             let rep_h = replicator.clone();
+            let rep_hb = replicator.clone();
             let cl_d = local_cluster.clone();
             let gen_d = local_gen.clone();
             let shared_d = shared.clone();
@@ -977,6 +1074,7 @@ fn spawn_multi_node_reactors(
             let gen_t = local_gen.clone();
             let shared_t = shared.clone();
             let shared_h = shared.clone();
+            let shared_hb = shared.clone();
 
             let hz_conns: Rc<RefCell<HashMap<u64, Arc<Principal>>>> =
                 Rc::new(RefCell::new(HashMap::new()));
@@ -1008,12 +1106,17 @@ fn spawn_multi_node_reactors(
             let mc_store = store.clone();
             let resp_store = store.clone();
             let store_d = store.clone();
+            let store_hb = store.clone();
             let store_close = store.clone();
+            let schemas_d = schemas.clone();
+            let schemas_hb = schemas.clone();
             let cfg_d = cfg.clone();
             let cfg_h = cfg.clone();
+            let cfg_hb = cfg.clone();
             let cfg_mc = cfg.clone();
             let cfg_resp = cfg.clone();
             let broker_d = broker.clone();
+            let shutdown_hb = shutdown_h.clone();
 
             let _ = reactor::run_ex(
                 listeners,
@@ -1025,8 +1128,10 @@ fn spawn_multi_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_hz.clone());
+                        let t0 = Instant::now();
                         // Zero-alloc MapGet hot path executes before any SharedCluster check.
                         if try_fast_get(msg, &store_d, &principal, out) {
+                            md.record_op(OpKind::MapGet, t0.elapsed());
                             return;
                         }
                         let mut g = gen_d.get();
@@ -1039,7 +1144,7 @@ fn spawn_multi_node_reactors(
                             store: &store_d,
                             cfg: &cfg_d,
                             broker: &broker_d,
-                            schemas: &schemas,
+                            schemas: &schemas_d,
                             cluster: &cluster,
                             replicator: rep_d.as_ref().as_ref(),
                             executor: &exec_d,
@@ -1054,6 +1159,7 @@ fn spawn_multi_node_reactors(
                             peer_cert,
                             out,
                         );
+                        md.record_op(op_kind_for_msg(msg), t0.elapsed());
                         hz_conns.borrow_mut().insert(conn_id, principal);
                     },
                     move |method, path, auth_header| {
@@ -1080,6 +1186,7 @@ fn spawn_multi_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_mc.clone());
+                        let t0 = Instant::now();
                         let (reply, close) = crate::memcache::execute_with_auth(
                             &mc_store,
                             &crate::memcache::parse(cmd),
@@ -1092,6 +1199,7 @@ fn spawn_multi_node_reactors(
                                 peer_cert,
                             },
                         );
+                        mmc.record_op(OpKind::Memcache, t0.elapsed());
                         mc_conns.borrow_mut().insert(conn_id, principal);
                         out.extend_from_slice(&reply);
                         close
@@ -1102,6 +1210,7 @@ fn spawn_multi_node_reactors(
                             .get(&conn_id)
                             .cloned()
                             .unwrap_or_else(|| init_resp.clone());
+                        let t0 = Instant::now();
                         let (reply, close) = match crate::resp::parse(cmd) {
                             Some(args) => crate::resp::execute_with_auth(
                                 &resp_store,
@@ -1114,6 +1223,7 @@ fn spawn_multi_node_reactors(
                             ),
                             None => (b"-ERR protocol error\r\n".to_vec(), false),
                         };
+                        mresp.record_op(OpKind::Resp, t0.elapsed());
                         resp_conns.borrow_mut().insert(conn_id, principal);
                         out.extend_from_slice(&reply);
                         close
@@ -1148,7 +1258,38 @@ fn spawn_multi_node_reactors(
                 .with_auth_offload(auth_offload)
                 .with_shutdown(Some(shutdown_arc))
                 .with_inflight_counter(Some(inflight))
-                .with_shutdown_drain_ms(drain_ms),
+                .with_shutdown_drain_ms(drain_ms)
+                .with_metrics(Some(metrics))
+                .with_http_body(move |method, path, auth_header, body| {
+                    let draining = shutdown_hb.is_draining();
+                    if crate::ui::is_ui_path(path) {
+                        let snap = shared_hb.snapshot();
+                        let ui_ctx = crate::ui::UiContext {
+                            cfg: &cfg_hb,
+                            cluster: &snap,
+                            store: &store_hb,
+                            schemas: &schemas_hb,
+                            metrics: &mh_body,
+                            draining,
+                            cp_enabled,
+                            wan_enabled,
+                            uptime_seconds: started_at.elapsed().as_secs(),
+                            member_port,
+                        };
+                        return crate::ui::handle_ui(method, path, auth_header, body, &ui_ctx);
+                    }
+                    let live = if draining { 0 } else { shared_hb.live_count() };
+                    handle_http_request_with_state(HttpReq {
+                        method,
+                        path,
+                        auth_header,
+                        cfg: &cfg_hb,
+                        cluster_size: live,
+                        metrics: &mh_body,
+                        replicator: rep_hb.as_ref().as_ref(),
+                        draining,
+                    })
+                }),
             );
         }));
     }
@@ -1213,22 +1354,27 @@ pub fn main() -> io::Result<()> {
         std::process::exit(2);
     });
 
+    crate::logging::init(server_cfg.server.log_level, server_cfg.server.log_format);
+
     if tls_acceptor.is_some() {
-        eprintln!(
-            "BonsaiGrid TLS: client protocol mode={:?}",
-            server_cfg.security.tls_mode
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid TLS client protocol enabled",
+            mode = ?server_cfg.security.tls_mode,
         );
     }
     if member_tls.is_some() {
-        eprintln!(
-            "BonsaiGrid TLS: member mesh mTLS mode={:?}",
-            server_cfg.security.tls_mode
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid TLS member mesh mTLS enabled",
+            mode = ?server_cfg.security.tls_mode,
         );
     }
     if let Some(ref sec_path) = server_cfg.security.config {
-        eprintln!(
-            "BonsaiGrid security: RBAC enabled from {}",
-            sec_path.display()
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid security RBAC enabled",
+            path = %sec_path.display(),
         );
     }
 
@@ -1250,10 +1396,33 @@ pub fn main() -> io::Result<()> {
         cores,
     )?;
 
-    let store = Arc::new(store::Store::with_shards_seed(
+    let eviction_policy = server_cfg.effective_eviction_policy();
+    let store = Arc::new(store::Store::with_shards_seed_and_limit(
         cores,
         plan.self_index as u64,
+        server_cfg.server.max_memory,
+        convert_eviction_policy(eviction_policy),
     ));
+    let schemas = Arc::new(serialization::schema::SchemaService::new());
+    let metrics = Arc::new(Metrics::new());
+    {
+        let s = store.clone();
+        metrics.attach_store_reader(move || {
+            let stats = s.memory_stats();
+            StoreMemorySnapshot {
+                bytes_used: stats.bytes_used,
+                bytes_limit: stats.bytes_limit,
+                entries_total: stats.entries_total,
+                maps_total: stats.maps_total,
+                evictions_total: stats.evictions_total,
+                oom_rejections_total: stats.oom_rejections_total,
+                hits_total: stats.hits_total,
+                misses_total: stats.misses_total,
+            }
+        });
+    }
+    metrics.set_persistence_mode(server_cfg.persistence.mode);
+
     let broker = Arc::new(EventBroker::new(plan.self_uuid));
     let inflight_ops = Arc::new(AtomicUsize::new(0));
     let PersistenceSetup {
@@ -1265,11 +1434,21 @@ pub fn main() -> io::Result<()> {
         &store,
         broker.clone(),
         Some(inflight_ops.clone()),
+        &metrics,
     )?;
-    let (wan_handle, wan_shutdown) = setup_wan(&server_cfg, &store, wan_cfg);
+    let wan_enabled = wan_cfg.is_some();
+    let (wan_handle, wan_shutdown) = setup_wan(&server_cfg, &store, wan_cfg, &metrics);
     crate::jobs::set_store(store.clone());
 
-    let cfg = build_runtime_cfg(&server_cfg, &plan, security, sync_persister);
+    let cfg = build_runtime_cfg(
+        &server_cfg,
+        &plan,
+        security,
+        sync_persister,
+        metrics.clone(),
+        shutdown_flag.clone(),
+        shutdown_handle.clone(),
+    );
     let mut auth_pool = if cfg.requires_auth() {
         Some(Arc::new(AuthPool::new(
             server_cfg.security.auth_threads,
@@ -1282,12 +1461,18 @@ pub fn main() -> io::Result<()> {
     let rt = ReactorRuntime {
         cfg,
         store: store.clone(),
+        schemas,
+        metrics: metrics.clone(),
         broker: broker.clone(),
         tls_acceptor,
         auth_pool: auth_pool.clone(),
         shutdown_flag: shutdown_flag.clone(),
         inflight_ops: inflight_ops.clone(),
         drain_ms: server_cfg.server.shutdown_drain_ms,
+        started_at: Instant::now(),
+        cp_enabled: server_cfg.cp.enabled,
+        wan_enabled,
+        member_port: plan.member_port,
     };
 
     let mut dns_stop: Option<Arc<AtomicBool>> = None;
@@ -1308,7 +1493,7 @@ pub fn main() -> io::Result<()> {
         let (ev_tx, ev_rx) = spsc::channel::<ClusterEvent>(1024);
         let merge_latest = server_cfg.cluster.merge_policy.latest_update();
 
-        let mh = spawn_with_opts(
+        let mh = spawn_with_opts_and_metrics(
             MemberSpawnOpts {
                 self_index: plan.self_index,
                 member_ports,
@@ -1331,6 +1516,7 @@ pub fn main() -> io::Result<()> {
             broker.clone(),
             MemberJobRx::Mpsc(mpsc_rx),
             ev_tx,
+            Some(metrics),
         );
         member_handle = Some(mh);
         member_tx = Some(mpsc_tx.clone());
@@ -1362,18 +1548,19 @@ pub fn main() -> io::Result<()> {
             dns_handle = Some(jh);
         }
 
-        eprintln!(
-            "BonsaiGrid member {} (mode={:?}, cores={}, client={}:{}, member=:{}, K={}, quorum={}, joining={}); TPC ports {:?}",
-            plan.self_index,
-            plan.mode,
-            cores,
-            server_cfg.server.bind_host,
-            plan.client_port,
-            plan.member_port,
-            plan.backups,
-            plan.quorum,
-            plan.joining,
-            plan.tpc_ports
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid member started",
+            member_index = plan.self_index,
+            mode = ?plan.mode,
+            cores = cores,
+            bind_host = server_cfg.server.bind_host,
+            client_port = plan.client_port,
+            member_port = plan.member_port,
+            backups = plan.backups,
+            quorum = plan.quorum,
+            joining = plan.joining,
+            tpc_ports = ?plan.tpc_ports,
         );
 
         spawn_multi_node_reactors(
@@ -1385,9 +1572,13 @@ pub fn main() -> io::Result<()> {
             per_core_listeners,
         )
     } else {
-        eprintln!(
-            "BonsaiGrid listening on {}:{} (thread-per-core, {cores} cores, io_uring); TPC ports {:?}",
-            server_cfg.server.bind_host, plan.client_port, plan.tpc_ports
+        log_info!(
+            "server::bootstrap",
+            "BonsaiGrid listening",
+            bind_host = server_cfg.server.bind_host,
+            client_port = plan.client_port,
+            cores = cores,
+            tpc_ports = ?plan.tpc_ports,
         );
         spawn_single_node_reactors(&plan, &rt, per_core_listeners)
     };

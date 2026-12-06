@@ -1,6 +1,6 @@
 use crate::handlers::{
-    empty_response, invalid_arg_response, uuid_response, ReplicationCtx, PARTITION_COUNT,
-    REGISTRATION_UUID,
+    empty_response, invalid_arg_response, oom_error_response, uuid_response, ReplicationCtx,
+    PARTITION_COUNT, REGISTRATION_UUID,
 };
 use codecs::map;
 use member::wire::Msg;
@@ -80,7 +80,10 @@ pub(super) fn handle_aux(
             let Some((name, value)) = map::decode_name_value(req) else {
                 return Some(invalid_arg_response("Invalid SetAdd request"));
             };
-            let r = map::bool_response(OP_SET_ADD + 1, store.set_add(&name, value));
+            let Ok(added) = store.try_set_add(&name, value) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
+            let r = map::bool_response(OP_SET_ADD + 1, added);
             Some(aux_reply(&name, r, store, rctx))
         }
         OP_SET_REMOVE => {
@@ -139,7 +142,9 @@ pub(super) fn handle_aux(
             };
             let key = k_f.content.clone();
             let value = v_f.content.clone();
-            let ok = store.mm_put(&name, key.clone(), value);
+            let Ok(ok) = store.try_mm_put(&name, key.clone(), value) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
             Some(mm_reply(
                 name,
                 key,
@@ -188,7 +193,10 @@ pub(super) fn handle_aux(
             let Some((name, value)) = map::decode_name_value(req) else {
                 return Some(invalid_arg_response("Invalid ListAdd request"));
             };
-            let r = map::bool_response(OP_LIST_ADD + 1, store.list_add(&name, value));
+            let Ok(ok) = store.try_list_add(&name, value) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
+            let r = map::bool_response(OP_LIST_ADD + 1, ok);
             Some(aux_reply(&name, r, store, rctx))
         }
         OP_LIST_GET => {
@@ -263,7 +271,10 @@ pub(super) fn handle_aux(
             let Some((name, value)) = map::decode_name_value(req) else {
                 return Some(invalid_arg_response("Invalid QueueOffer request"));
             };
-            let r = map::bool_response(OP_QUEUE_OFFER + 1, store.queue_offer(&name, value));
+            let Ok(ok) = store.try_queue_offer(&name, value) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
+            let r = map::bool_response(OP_QUEUE_OFFER + 1, ok);
             Some(aux_reply(&name, r, store, rctx))
         }
         OP_QUEUE_POLL => {
@@ -333,7 +344,10 @@ pub(super) fn handle_aux(
             let Some((n, v)) = map::decode_name_value(req) else {
                 return Some(invalid_arg_response("Invalid RingbufferAdd request"));
             };
-            let r = map::long_response(OP_RINGBUFFER_ADD + 1, store.rb_add(&n, v));
+            let Ok(seq) = store.try_rb_add(&n, v) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
+            let r = map::long_response(OP_RINGBUFFER_ADD + 1, seq);
             Some(aux_reply(&n, r, store, rctx))
         }
         OP_RINGBUFFER_READ_ONE => {
@@ -412,7 +426,9 @@ pub(super) fn handle_aux(
             let (Some(delta), Some(&gb)) = (try_read_i64_le(c0, 16), c0.get(24)) else {
                 return Some(invalid_arg_response("Invalid PNCounterAdd delta/flag"));
             };
-            let v = store.pn_add(&n, delta, gb == 1);
+            let Ok(v) = store.try_pn_add(&n, delta, gb == 1) else {
+                return Some(vec![oom_error_response(corr)]);
+            };
             let r =
                 map::pncounter_response(OP_PN_COUNTER_ADD + 1, v, 1, self_uuid, store.pn_tick());
             Some(aux_reply(&n, r, store, rctx))
@@ -425,7 +441,9 @@ pub(super) fn handle_aux(
             let Some(hash) = req.first().and_then(|f| try_read_i64_le(&f.content, 16)) else {
                 return Some(invalid_arg_response("Invalid HLLAdd hash"));
             };
-            store.hll_add(&n, hash as u64);
+            if store.try_hll_add(&n, hash as u64).is_err() {
+                return Some(vec![oom_error_response(corr)]);
+            }
             let r = codecs::atomiclong::encode_void_response(OP_HLL_ADD + 1);
             Some(aux_reply(&n, r, store, rctx))
         }

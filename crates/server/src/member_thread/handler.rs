@@ -78,6 +78,7 @@ pub(crate) struct MemberHandler {
     leave_had_peers: bool,
     leave_tick_count: u32,
     outbound_idle: bool,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 #[cfg(test)]
@@ -189,6 +190,7 @@ impl MemberHandler {
             leave_had_peers: false,
             leave_tick_count: 0,
             outbound_idle: false,
+            metrics: None,
         };
         handler.sync_peers();
         handler
@@ -221,6 +223,18 @@ impl MemberHandler {
             group_size,
             cp_dir,
         ));
+        self.publish_cp_metrics();
+    }
+
+    pub(crate) fn set_metrics(&mut self, metrics: Option<Arc<crate::metrics::Metrics>>) {
+        self.metrics = metrics;
+        self.publish_cp_metrics();
+    }
+
+    fn publish_cp_metrics(&self) {
+        if let (Some(m), Some(cp)) = (self.metrics.as_ref(), self.cp.as_ref()) {
+            m.update_cp(cp.metrics_snapshot());
+        }
     }
 
     /// The membership view this member currently believes (test/sim only).
@@ -413,10 +427,14 @@ impl Handler for MemberHandler {
                 } else {
                     Vec::new()
                 };
+                let had_deliveries = !deliveries.is_empty();
                 for (conn, bytes) in deliveries {
                     self.broker.enqueue(conn, bytes);
                 }
                 self.prune_inflight_cp();
+                if had_deliveries {
+                    self.publish_cp_metrics();
+                }
             }
             Msg::SqlScatter { req_id, sql } => {
                 // Peer role: run the query over primary partitions only; always reply
@@ -655,12 +673,16 @@ impl Handler for MemberHandler {
         } else {
             Vec::new()
         };
+        let had_cp_deliveries = !cp_deliveries.is_empty();
         for (conn, bytes) in cp_deliveries {
             self.broker.enqueue(conn, bytes);
         }
         self.prune_inflight_cp();
 
         self.dns_tick = self.dns_tick.wrapping_add(1);
+        if had_cp_deliveries || self.dns_tick.is_multiple_of(50) {
+            self.publish_cp_metrics();
+        }
         if !self.leaving
             && self.dns_resolver.is_some()
             && ((self.dns_tick.is_multiple_of(250) && self.has_unresolved_hostnames())

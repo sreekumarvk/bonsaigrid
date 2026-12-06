@@ -1,5 +1,7 @@
 use crate::events::EventBroker;
-use crate::handlers::{empty_response, invalid_arg_response, ReplicationCtx, PARTITION_COUNT};
+use crate::handlers::{
+    empty_response, invalid_arg_response, oom_error_response, ReplicationCtx, PARTITION_COUNT,
+};
 use codecs::map;
 use member::wire::Msg;
 use protocol::fixed::try_read_i64_le;
@@ -93,19 +95,27 @@ pub(super) fn handle_map_ext(
             let processor = match crate::entry_processor::parse_processor(processor_data) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("EntryProcessor error: {}", e);
+                    crate::logging::log_warn!(
+                        "server::handlers::map_ext",
+                        "EntryProcessor error",
+                        err = %e,
+                    );
                     return Some(vec![map::encode_execute_on_key_response(None)]);
                 }
             };
-            let outcome =
-                store.execute_on_key(&name, key, |cur| match processor.process(key, cur) {
+            let outcome = match store.try_execute_on_key(&name, key, |cur| {
+                match processor.process(key, cur) {
                     Ok((Some(v), result)) => (
                         McAction::Store(v.clone(), 0),
                         Ok((Some(v), cur.map(|b| b.to_vec()), result)),
                     ),
                     Ok((None, result)) => (McAction::Keep, Ok((None, None, result))),
                     Err(e) => (McAction::Keep, Err(e)),
-                });
+                }
+            }) {
+                Ok(outcome) => outcome,
+                Err(_) => return Some(vec![oom_error_response(corr)]),
+            };
             match outcome {
                 Ok((Some(v), old, result)) => {
                     if crate::sql_stream::has_active() {
@@ -144,7 +154,11 @@ pub(super) fn handle_map_ext(
                     Some(vec![map::encode_execute_on_key_response(result.as_deref())])
                 }
                 Err(e) => {
-                    eprintln!("EntryProcessor error: {}", e);
+                    crate::logging::log_warn!(
+                        "server::handlers::map_ext",
+                        "EntryProcessor error",
+                        err = %e,
+                    );
                     Some(vec![map::encode_execute_on_key_response(None)])
                 }
             }

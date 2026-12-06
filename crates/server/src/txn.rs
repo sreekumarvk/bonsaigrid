@@ -79,6 +79,48 @@ impl TransactionService {
         }
     }
 
+    pub fn try_commit_returning(
+        &self,
+        txn_id: (i64, i64),
+        store: &store::Store,
+    ) -> Result<Option<Vec<AppliedMutation>>, store::MemoryLimitExceeded> {
+        self.try_commit_returning_partial(txn_id, store)
+            .map_err(|(e, _)| e)
+    }
+
+    pub(crate) fn try_commit_returning_partial(
+        &self,
+        txn_id: (i64, i64),
+        store: &store::Store,
+    ) -> Result<Option<Vec<AppliedMutation>>, (store::MemoryLimitExceeded, Vec<AppliedMutation>)>
+    {
+        let Some(ctx) = self.contexts.lock().unwrap().remove(&txn_id) else {
+            return Ok(None);
+        };
+        let mut applied = Vec::with_capacity(ctx.mutations.len());
+        for m in ctx.mutations {
+            match m {
+                Mutation::Put(map, key, value) => {
+                    let old = match store.try_put(&map, key.clone(), value.clone()) {
+                        Ok(old) => old,
+                        Err(e) => return Err((e, applied)),
+                    };
+                    applied.push(AppliedMutation::Put {
+                        map,
+                        key,
+                        value,
+                        old,
+                    });
+                }
+                Mutation::Remove(map, key) => {
+                    let old = store.remove(&map, &key);
+                    applied.push(AppliedMutation::Remove { map, key, old });
+                }
+            }
+        }
+        Ok(Some(applied))
+    }
+
     pub fn commit_returning(
         &self,
         txn_id: (i64, i64),

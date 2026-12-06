@@ -1134,3 +1134,217 @@ fn sync_full_ring_returns_io_exception_instead_of_success() {
         "java.io.IOException"
     );
 }
+
+#[test]
+fn oom_reject_enforced_across_binary_write_paths_without_wal_or_wan_mutation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use store::{GlobalEvictionPolicy, WalSink};
+
+    struct CountingSink(AtomicUsize);
+    impl WalSink for CountingSink {
+        fn map_put(&self, _stamp: u64, _ttl_ms: u64, _map: &str, _key: &[u8], _value: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn map_remove(&self, _stamp: u64, _map: &str, _key: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn aux_state(&self, _stamp: u64, _kind: u8, _name: &str, _state: &[u8]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn map_clear(&self, _stamp: u64, _map: &str) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let store = Store::with_shards_seed_and_limit(2, 0, Some(200), GlobalEvictionPolicy::Reject);
+    // Seed one existing entry so MapReplace can attempt an expanding overwrite.
+    store.put("m", b"existing".to_vec(), b"v".to_vec());
+    // Tighten limit to current bytes_used so any growing write triggers OOM.
+    let used = store.memory_stats().bytes_used;
+    store.set_memory_limit(Some(used), GlobalEvictionPolicy::Reject);
+
+    let wal = Arc::new(CountingSink(AtomicUsize::new(0)));
+    let wan = Arc::new(CountingSink(AtomicUsize::new(0)));
+    store.set_wal_sink(wal.clone());
+    store.set_wan_sink(wan.clone());
+
+    let cfg = Cfg::single();
+    let broker = EventBroker::new((1, 1));
+    let schemas = SchemaService::new();
+    let cluster = single_cluster();
+    let executor = crate::executor::ExecutorService::new();
+    let txn_service = crate::txn::TransactionService::new();
+    let jet_service = jet::executor::JetService::new();
+    let ctx = DispatchCtx {
+        store: &store,
+        cfg: &cfg,
+        broker: &broker,
+        schemas: &schemas,
+        cluster: &cluster,
+        replicator: None,
+        executor: &executor,
+        txn_service: &txn_service,
+        jet_service: &jet_service,
+    };
+
+    let assert_oom = |frames: Vec<Frame>, expected_corr: i64| {
+        let rep = dispatch(frames, 1, &ctx);
+        assert_eq!(rep.len(), 1);
+        assert_eq!(msg_type(&rep[0]), 0, "expected exception message");
+        assert_eq!(correlation_id(&rep[0]), expected_corr);
+        assert_eq!(read_i32_le(&rep[0][3].content, 0), 72);
+        assert_eq!(
+            String::from_utf8_lossy(&rep[0][4].content),
+            "java.lang.OutOfMemoryError"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&rep[0][5].content),
+            "Node memory limit exceeded"
+        );
+    };
+
+    // 1. MapPut, MapSet, MapPutIfAbsent, MapReplace
+    assert_oom(put_request("m", b"k1", b"val-0123456789", 101), 101);
+    assert_oom(set_request("m", b"k2", b"val-0123456789", 102), 102);
+
+    let mut pia = put_request("m", b"k3", b"val-0123456789", 103);
+    write_i32_le(&mut pia[0].content, 0, OP_MAP_PUT_IF_ABSENT);
+    assert_oom(pia, 103);
+
+    let mut rep_hdr = vec![0u8; 24];
+    write_i32_le(&mut rep_hdr, 0, OP_MAP_REPLACE);
+    let mut rep_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: rep_hdr,
+        },
+        protocol::primitives::string_frame("m"),
+        protocol::primitives::data_frame(b"existing"),
+        protocol::primitives::data_frame(&vec![b'x'; 256]),
+    ];
+    set_correlation_id(&mut rep_req, 104);
+    assert_oom(rep_req, 104);
+
+    // 2. CachePut & ReplicatedMapPut
+    let mut cp_hdr = vec![0u8; 24];
+    write_i32_le(&mut cp_hdr, 0, OP_CACHE_PUT);
+    let mut cp_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: cp_hdr,
+        },
+        protocol::primitives::string_frame("c"),
+        protocol::primitives::data_frame(b"ck"),
+        protocol::primitives::data_frame(b"cv-0123456789"),
+    ];
+    set_correlation_id(&mut cp_req, 105);
+    assert_oom(cp_req, 105);
+
+    let mut rp_hdr = vec![0u8; 24];
+    write_i32_le(&mut rp_hdr, 0, OP_REPLICATED_MAP_PUT);
+    let mut rp_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: rp_hdr,
+        },
+        protocol::primitives::string_frame("r"),
+        protocol::primitives::data_frame(b"rk"),
+        protocol::primitives::data_frame(b"rv-0123456789"),
+    ];
+    set_correlation_id(&mut rp_req, 106);
+    assert_oom(rp_req, 106);
+
+    // 3. Aux structures: SetAdd, ListAdd, QueueOffer, MultiMapPut, RingbufferAdd, PNCounterAdd, HllAdd
+    for (i, op) in [OP_SET_ADD, OP_LIST_ADD, OP_QUEUE_OFFER, OP_RINGBUFFER_ADD]
+        .into_iter()
+        .enumerate()
+    {
+        let mut h = vec![0u8; 24];
+        write_i32_le(&mut h, 0, op);
+        let mut req = vec![
+            Frame {
+                flags: UNFRAGMENTED,
+                content: h,
+            },
+            protocol::primitives::string_frame("aux_obj"),
+            protocol::primitives::data_frame(b"item-payload-123456"),
+        ];
+        let corr = 200 + i as i64;
+        set_correlation_id(&mut req, corr);
+        assert_oom(req, corr);
+    }
+
+    let mut mm_h = vec![0u8; 24];
+    write_i32_le(&mut mm_h, 0, OP_MULTIMAP_PUT);
+    let mut mm_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: mm_h,
+        },
+        protocol::primitives::string_frame("mm"),
+        protocol::primitives::data_frame(b"mk"),
+        protocol::primitives::data_frame(b"mv-123456"),
+    ];
+    set_correlation_id(&mut mm_req, 205);
+    assert_oom(mm_req, 205);
+
+    let mut pn_h = vec![0u8; 25];
+    write_i32_le(&mut pn_h, 0, OP_PN_COUNTER_ADD);
+    protocol::fixed::write_i64_le(&mut pn_h, 16, 1);
+    pn_h[24] = 0;
+    let mut pn_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: pn_h,
+        },
+        protocol::primitives::string_frame("pn_counter_oom"),
+    ];
+    set_correlation_id(&mut pn_req, 206);
+    assert_oom(pn_req, 206);
+
+    let mut hll_h = vec![0u8; 24];
+    write_i32_le(&mut hll_h, 0, OP_HLL_ADD);
+    protocol::fixed::write_i64_le(&mut hll_h, 16, 42);
+    let mut hll_req = vec![
+        Frame {
+            flags: UNFRAGMENTED,
+            content: hll_h,
+        },
+        protocol::primitives::string_frame("hll_oom"),
+    ];
+    set_correlation_id(&mut hll_req, 207);
+    assert_oom(hll_req, 207);
+
+    // 4. SQL INSERT
+    let create_sql = codecs::sql::encode_execute_request(
+        "CREATE MAPPING oom_tbl (id INT, name VARCHAR) TYPE IMap",
+        [9u8; 32],
+        208,
+    );
+    let create_rep = dispatch(create_sql, 1, &ctx);
+    assert_ne!(msg_type(&create_rep[0]), 0);
+    let ins_sql = codecs::sql::encode_execute_request(
+        "INSERT INTO oom_tbl VALUES (1, 'alice')",
+        [10u8; 32],
+        209,
+    );
+    assert_oom(ins_sql, 209);
+
+    // 5. Transaction commit
+    let txn_id = txn_service.try_begin().unwrap();
+    txn_service.buffer_put(txn_id, "m".into(), b"tk".to_vec(), b"tv".to_vec());
+    let mut tx_h = vec![0u8; 33];
+    write_i32_le(&mut tx_h, 0, OP_TXN_COMMIT);
+    protocol::fixed::write_uuid(&mut tx_h, 16, Some(txn_id));
+    let mut tx_req = vec![Frame {
+        flags: UNFRAGMENTED,
+        content: tx_h,
+    }];
+    set_correlation_id(&mut tx_req, 210);
+    assert_oom(tx_req, 210);
+
+    // None of the rejected writes emitted WAL or WAN records.
+    assert_eq!(wal.0.load(Ordering::Relaxed), 0);
+    assert_eq!(wan.0.load(Ordering::Relaxed), 0);
+}

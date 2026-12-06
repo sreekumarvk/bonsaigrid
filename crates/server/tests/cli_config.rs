@@ -123,6 +123,10 @@ fn bonsaigrid_and_server_help_and_version() {
         assert!(stdout.contains("--config"));
         assert!(stdout.contains("--peers"));
         assert!(stdout.contains("--discover-dns"));
+        assert!(stdout.contains("--max-memory"));
+        assert!(stdout.contains("--eviction-policy"));
+        assert!(stdout.contains("--log-format"));
+        assert!(stdout.contains("--log-level"));
 
         let ver = Command::new(bin).arg("--version").output().unwrap();
         assert!(ver.status.success(), "{bin} --version failed");
@@ -364,4 +368,584 @@ fn invalid_peer_hosts_fail_fast_with_exit_2() {
     }
 
     drop(occupied);
+}
+
+#[test]
+fn memory_and_eviction_and_logging_cli_env_toml_precedence_and_parsing() {
+    use server::config::{CliAction, GlobalEvictionPolicy, LogFormat, LogLevel};
+    use std::collections::HashMap;
+
+    let parse_with = |args: &[&str], envs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let mut argv = vec!["bonsaigrid"];
+        argv.extend_from_slice(args);
+        match ServerConfig::parse_cli_from(argv, |k| map.get(k).cloned()).unwrap() {
+            CliAction::Run(cfg) => cfg,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    };
+
+    // Units: 512M, 4G, 1024MiB, integer bytes in TOML
+    assert_eq!(
+        parse_with(&["--max-memory", "512M"], &[]).server.max_memory,
+        Some(512 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_with(&["--max-memory", "4G"], &[]).server.max_memory,
+        Some(4 * 1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_with(&["--max-memory", "1024MiB"], &[])
+            .server
+            .max_memory,
+        Some(1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_with(&[], &[("BONSAI_MAX_MEMORY", "65536")])
+            .server
+            .max_memory,
+        Some(65_536)
+    );
+    let toml_int = ServerConfig::from_toml_str("[server]\nmax_memory = 1048576\n").unwrap();
+    assert_eq!(toml_int.server.max_memory, Some(1_048_576));
+    assert_eq!(
+        toml_int.effective_eviction_policy(),
+        GlobalEvictionPolicy::Lru,
+        "default policy must be lru when max_memory is set without eviction_policy"
+    );
+
+    // Default when neither max_memory nor eviction_policy is set
+    let default_cfg = parse_with(&[], &[]);
+    assert_eq!(default_cfg.server.max_memory, None);
+    assert_eq!(
+        default_cfg.effective_eviction_policy(),
+        GlobalEvictionPolicy::None
+    );
+
+    // Eviction policy variants across CLI / env / TOML
+    for (raw, expected) in [
+        ("lru", GlobalEvictionPolicy::Lru),
+        ("LFU", GlobalEvictionPolicy::Lfu),
+        ("reject", GlobalEvictionPolicy::Reject),
+        ("none", GlobalEvictionPolicy::None),
+    ] {
+        assert_eq!(
+            parse_with(&["--eviction-policy", raw], &[]).effective_eviction_policy(),
+            expected
+        );
+        assert_eq!(
+            parse_with(&[], &[("BONSAI_EVICTION_POLICY", raw)]).effective_eviction_policy(),
+            expected
+        );
+        let t = ServerConfig::from_toml_str(&format!("[server]\neviction_policy = \"{raw}\"\n"))
+            .unwrap();
+        assert_eq!(t.effective_eviction_policy(), expected);
+    }
+
+    // Log format & level variants across CLI / env / TOML
+    for (raw, expected) in [("text", LogFormat::Text), ("JSON", LogFormat::Json)] {
+        assert_eq!(
+            parse_with(&["--log-format", raw], &[]).server.log_format,
+            expected
+        );
+        assert_eq!(
+            parse_with(&[], &[("BONSAI_LOG_FORMAT", raw)])
+                .server
+                .log_format,
+            expected
+        );
+        let t =
+            ServerConfig::from_toml_str(&format!("[server]\nlog_format = \"{raw}\"\n")).unwrap();
+        assert_eq!(t.server.log_format, expected);
+    }
+    for (raw, expected) in [
+        ("error", LogLevel::Error),
+        ("warn", LogLevel::Warn),
+        ("info", LogLevel::Info),
+        ("debug", LogLevel::Debug),
+        ("TRACE", LogLevel::Trace),
+    ] {
+        assert_eq!(
+            parse_with(&["--log-level", raw], &[]).server.log_level,
+            expected
+        );
+        assert_eq!(
+            parse_with(&[], &[("BONSAI_LOG_LEVEL", raw)])
+                .server
+                .log_level,
+            expected
+        );
+        let t = ServerConfig::from_toml_str(&format!("[server]\nlog_level = \"{raw}\"\n")).unwrap();
+        assert_eq!(t.server.log_level, expected);
+    }
+
+    // Precedence: CLI > env > TOML
+    let dir = std::env::temp_dir().join(format!("bonsai-mem-prec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("cfg.toml");
+    std::fs::write(
+        &toml_path,
+        "[server]\nmax_memory = \"128M\"\neviction_policy = \"none\"\nlog_format = \"text\"\nlog_level = \"warn\"\n",
+    )
+    .unwrap();
+    let from_env = parse_with(
+        &["--config", toml_path.to_str().unwrap()],
+        &[
+            ("BONSAI_MAX_MEMORY", "256M"),
+            ("BONSAI_EVICTION_POLICY", "lfu"),
+            ("BONSAI_LOG_FORMAT", "json"),
+            ("BONSAI_LOG_LEVEL", "debug"),
+        ],
+    );
+    assert_eq!(from_env.server.max_memory, Some(256 * 1024 * 1024));
+    assert_eq!(
+        from_env.effective_eviction_policy(),
+        GlobalEvictionPolicy::Lfu
+    );
+    assert_eq!(from_env.server.log_format, LogFormat::Json);
+    assert_eq!(from_env.server.log_level, LogLevel::Debug);
+
+    let from_cli = parse_with(
+        &[
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--max-memory",
+            "512MiB",
+            "--eviction-policy",
+            "reject",
+            "--log-format",
+            "text",
+            "--log-level",
+            "trace",
+        ],
+        &[
+            ("BONSAI_MAX_MEMORY", "256M"),
+            ("BONSAI_EVICTION_POLICY", "lfu"),
+            ("BONSAI_LOG_FORMAT", "json"),
+            ("BONSAI_LOG_LEVEL", "debug"),
+        ],
+    );
+    assert_eq!(from_cli.server.max_memory, Some(512 * 1024 * 1024));
+    assert_eq!(
+        from_cli.effective_eviction_policy(),
+        GlobalEvictionPolicy::Reject
+    );
+    assert_eq!(from_cli.server.log_format, LogFormat::Text);
+    assert_eq!(from_cli.server.log_level, LogLevel::Trace);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_memory_eviction_and_logging_values_exit_2_before_binding() {
+    let dir = std::env::temp_dir().join(format!("bonsai-fail-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    let zero_mem_toml = dir.join("zero_mem.toml");
+    std::fs::write(&zero_mem_toml, "[server]\nmax_memory = 0\n").unwrap();
+    let bad_evict_toml = dir.join("bad_evict.toml");
+    std::fs::write(&bad_evict_toml, "[server]\neviction_policy = \"fifo\"\n").unwrap();
+    let bad_log_fmt_toml = dir.join("bad_log_fmt.toml");
+    std::fs::write(&bad_log_fmt_toml, "[server]\nlog_format = \"xml\"\n").unwrap();
+    let bad_log_lvl_toml = dir.join("bad_log_lvl.toml");
+    std::fs::write(&bad_log_lvl_toml, "[server]\nlog_level = \"verbose\"\n").unwrap();
+
+    type EnvFailCase<'a> = (Vec<String>, Vec<(&'a str, &'a str)>);
+    let cases: Vec<EnvFailCase<'_>> = vec![
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--max-memory".into(),
+                "0".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--max-memory".into(),
+                "0M".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--max-memory".into(),
+                "128Z".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--max-memory".into(),
+                "-5M".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_MAX_MEMORY", "not-a-size")],
+        ),
+        (
+            vec!["--config".into(), zero_mem_toml.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--eviction-policy".into(),
+                "random-bogus".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_EVICTION_POLICY", "fifo")],
+        ),
+        (
+            vec!["--config".into(), bad_evict_toml.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--log-format".into(),
+                "yaml".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_LOG_FORMAT", "pretty")],
+        ),
+        (
+            vec!["--config".into(), bad_log_fmt_toml.to_str().unwrap().into()],
+            vec![],
+        ),
+        (
+            vec![
+                "--client-port".into(),
+                occupied_port.to_string(),
+                "--log-level".into(),
+                "loud".into(),
+            ],
+            vec![],
+        ),
+        (
+            vec!["--client-port".into(), occupied_port.to_string()],
+            vec![("BONSAI_LOG_LEVEL", "fatal")],
+        ),
+        (
+            vec!["--config".into(), bad_log_lvl_toml.to_str().unwrap().into()],
+            vec![],
+        ),
+    ];
+
+    for (args, envs) in cases {
+        let mut cmd = Command::new(BONSAI_BIN);
+        cmd.args(&args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for args={args:?}, got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "expected error diagnostic on stderr for args={args:?}"
+        );
+    }
+
+    drop(occupied);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn is_valid_utc_rfc3339_millis(ts: &str) -> bool {
+    // Expected: YYYY-MM-DDTHH:MM:SS(.sss)?Z
+    let b = ts.as_bytes();
+    if b.len() < 20 || !ts.ends_with('Z') {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_json_object_fields(line: &str) -> Result<Vec<(String, String)>, String> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    let parse_str = |p: &mut usize| -> Result<String, String> {
+        if bytes.get(*p) != Some(&b'"') {
+            return Err(format!("expected '\"' at {p}"));
+        }
+        *p += 1;
+        let mut s = String::new();
+        while *p < bytes.len() {
+            let b = bytes[*p];
+            if b == b'"' {
+                *p += 1;
+                return Ok(s);
+            }
+            if b == b'\\' {
+                *p += 1;
+                let esc = *bytes.get(*p).ok_or("dangling escape")?;
+                *p += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'b' => s.push('\x08'),
+                    b'f' => s.push('\x0c'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'u' => {
+                        let hex =
+                            std::str::from_utf8(bytes.get(*p..*p + 4).ok_or("short \\uXXXX")?)
+                                .map_err(|_| "bad utf8 in \\uXXXX")?;
+                        let code =
+                            u32::from_str_radix(hex, 16).map_err(|_| "bad hex in \\uXXXX")?;
+                        *p += 4;
+                        if let Some(c) = char::from_u32(code) {
+                            s.push(c);
+                        }
+                    }
+                    other => return Err(format!("invalid escape \\{}", other as char)),
+                }
+            } else if b < 0x20 {
+                return Err("unescaped control char".into());
+            } else {
+                let tail = std::str::from_utf8(&bytes[*p..]).map_err(|_| "invalid utf8")?;
+                let ch = tail.chars().next().ok_or("eof")?;
+                s.push(ch);
+                *p += ch.len_utf8();
+            }
+        }
+        Err("unterminated string".into())
+    };
+    let parse_val = |p: &mut usize| -> Result<String, String> {
+        skip_ws(p);
+        match bytes.get(*p) {
+            Some(b'"') => parse_str(p),
+            Some(b't') if bytes.get(*p..*p + 4) == Some(b"true") => {
+                *p += 4;
+                Ok("true".into())
+            }
+            Some(b'f') if bytes.get(*p..*p + 5) == Some(b"false") => {
+                *p += 5;
+                Ok("false".into())
+            }
+            Some(b'n') if bytes.get(*p..*p + 4) == Some(b"null") => {
+                *p += 4;
+                Ok("null".into())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = *p;
+                while *p < bytes.len()
+                    && matches!(bytes[*p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    *p += 1;
+                }
+                Ok(String::from_utf8_lossy(&bytes[start..*p]).into_owned())
+            }
+            other => Err(format!("unexpected token {other:?} at {p}")),
+        }
+    };
+
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err("expected '{'".into());
+    }
+    pos += 1;
+    let mut out = Vec::new();
+    skip_ws(&mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos != bytes.len() {
+            return Err("trailing bytes".into());
+        }
+        return Ok(out);
+    }
+    loop {
+        skip_ws(&mut pos);
+        let k = parse_str(&mut pos)?;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return Err("expected ':'".into());
+        }
+        pos += 1;
+        let v = parse_val(&mut pos)?;
+        out.push((k, v));
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                if pos != bytes.len() {
+                    return Err("trailing bytes".into());
+                }
+                return Ok(out);
+            }
+            _ => return Err("expected ',' or '}'".into()),
+        }
+    }
+}
+
+#[test]
+fn subprocess_logs_emit_valid_rfc3339_text_and_single_line_json() {
+    // 1. JSON format with debug level
+    let cport = free_port();
+    let mport = free_port();
+    let tpc = free_port();
+    let child = Command::new(BONSAI_BIN)
+        .args([
+            "--client-port",
+            &cport.to_string(),
+            "--member-port",
+            &mport.to_string(),
+            "--tpc-base-port",
+            &tpc.to_string(),
+            "--cores",
+            "1",
+            "--max-memory",
+            "32M",
+            "--log-format",
+            "json",
+            "--log-level",
+            "debug",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+    wait_ready(cport);
+    // Shut down via SIGTERM and inspect captured stderr.
+    let c = guard.0.take().unwrap();
+    unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) };
+    let out = c.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        !lines.is_empty(),
+        "expected structured JSON log lines on stderr"
+    );
+    let mut saw_listening = false;
+    for line in &lines {
+        let fields = parse_json_object_fields(line)
+            .unwrap_or_else(|e| panic!("invalid JSON log line {line:?}: {e}"));
+        let ts = fields
+            .iter()
+            .find(|(k, _)| k == "ts")
+            .map(|(_, v)| v.as_str())
+            .expect("JSON log missing ts");
+        assert!(
+            is_valid_utc_rfc3339_millis(ts),
+            "invalid RFC3339 timestamp {ts:?} in {line:?}"
+        );
+        let level = fields
+            .iter()
+            .find(|(k, _)| k == "level")
+            .map(|(_, v)| v.as_str())
+            .expect("JSON log missing level");
+        assert!(matches!(
+            level,
+            "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE"
+        ));
+        assert!(fields.iter().any(|(k, _)| k == "target"));
+        if let Some((_, msg)) = fields.iter().find(|(k, _)| k == "msg") {
+            if msg.contains("listening") {
+                saw_listening = true;
+            }
+        }
+    }
+    assert!(
+        saw_listening,
+        "expected listening message in JSON logs: {stderr}"
+    );
+
+    // 2. Text format with info level
+    let cport2 = free_port();
+    let mport2 = free_port();
+    let tpc2 = free_port();
+    let child2 = Command::new(BONSAI_BIN)
+        .args([
+            "--client-port",
+            &cport2.to_string(),
+            "--member-port",
+            &mport2.to_string(),
+            "--tpc-base-port",
+            &tpc2.to_string(),
+            "--cores",
+            "1",
+            "--log-format",
+            "text",
+            "--log-level",
+            "info",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard2 = ChildGuard(Some(child2));
+    wait_ready(cport2);
+    let c2 = guard2.0.take().unwrap();
+    unsafe { libc::kill(c2.id() as libc::pid_t, libc::SIGTERM) };
+    let out2 = c2.wait_with_output().unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let lines2: Vec<&str> = stderr2.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines2.is_empty(), "expected text log lines on stderr");
+    for line in &lines2 {
+        let mut parts = line.split_whitespace();
+        let ts = parts.next().expect("missing ts");
+        let lvl = parts.next().expect("missing level");
+        let target = parts.next().expect("missing target");
+        assert!(
+            is_valid_utc_rfc3339_millis(ts),
+            "invalid RFC3339 timestamp {ts:?} in text log {line:?}"
+        );
+        assert!(matches!(lvl, "ERROR" | "WARN" | "INFO"));
+        assert!(
+            target.starts_with('[') && target.ends_with(']'),
+            "expected [target] bracket in text log {line:?}"
+        );
+    }
 }

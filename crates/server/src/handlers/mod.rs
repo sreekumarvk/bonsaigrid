@@ -79,6 +79,18 @@ pub struct Cfg {
     pub verify_partition: bool,
     /// Per-node 16-byte secret token for `ClientTpcAuthentication (5632)`.
     pub tpc_token: [u8; 16],
+    /// Optional shared metrics registry.
+    pub metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
+    /// Configured node memory ceiling in bytes (`None` = unlimited).
+    pub max_memory: Option<u64>,
+    /// Global memory eviction policy when `max_memory` is reached.
+    pub eviction_policy: crate::config::GlobalEvictionPolicy,
+    /// Optional graceful-shutdown draining flag.
+    pub shutdown_flag: Option<crate::shutdown::ShutdownFlag>,
+    /// Optional graceful-shutdown trigger handle.
+    pub shutdown_handle: Option<crate::shutdown::ShutdownHandle>,
+    /// Shared Management Center runtime state.
+    pub mc_state: std::sync::Arc<crate::config::McRuntimeState>,
 }
 
 /// Borrowed server services and config needed by request dispatch.
@@ -283,6 +295,16 @@ pub(super) fn quorum_error_response(corr: i64) -> Vec<Frame> {
         42,
         "com.hazelcast.splitbrainprotection.SplitBrainProtectionException",
         "Cluster does not have the minimum quorum to accept writes",
+    );
+    set_correlation_id(&mut e, corr);
+    e
+}
+
+pub(super) fn oom_error_response(corr: i64) -> Vec<Frame> {
+    let mut e = error_response(
+        72,
+        "java.lang.OutOfMemoryError",
+        "Node memory limit exceeded",
     );
     set_correlation_id(&mut e, corr);
     e
@@ -621,11 +643,13 @@ fn dispatch_inner(
         .or_else(|| sql::handle_sql(mtype, &req, rctx))
         .or_else(|| cp::handle_cp(mtype, &req, conn_id, corr, ctx.replicator))
         .or_else(|| txn_exec::handle_txn_exec(mtype, &req, rctx))
-        .or_else(|| mc::handle_mc(mtype, ctx.cfg, ctx.cluster, ctx.store))
+        .or_else(|| mc::handle_mc(mtype, &req, rctx))
         .unwrap_or_else(|| {
-            eprintln!(
-                "UNKNOWN op type {mtype} (0x{mtype:06x}) -> empty ack {}",
-                mtype + 1
+            crate::logging::log_warn!(
+                "server::handlers",
+                "unknown op type -> empty ack",
+                msg_type = mtype,
+                ack_type = mtype + 1,
             );
             vec![empty_response(mtype + 1)]
         });

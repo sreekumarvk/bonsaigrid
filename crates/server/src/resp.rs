@@ -196,6 +196,9 @@ fn simple(out: &mut Vec<u8>, s: &str) {
 fn error(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(format!("-ERR {s}\r\n").as_bytes());
 }
+fn oom(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"-OOM command not allowed when used memory > 'maxmemory'.\r\n");
+}
 
 fn u64_arg(v: &[u8]) -> Option<u64> {
     std::str::from_utf8(v).ok()?.parse().ok()
@@ -434,56 +437,116 @@ fn set(store: &Store, args: &[Vec<u8>], out: &mut Vec<u8>) {
     }
     if keep_ttl {
         if nx {
-            let stored = store.mc_update(MAP, key, |cur| {
+            match store.try_mc_update(MAP, key, |cur| {
                 if cur.is_some() {
                     (McAction::Keep, false)
                 } else {
                     (McAction::Store(val.clone(), 0), true)
                 }
-            });
-            if stored {
-                simple(out, "OK");
-            } else {
-                out.extend_from_slice(b"$-1\r\n");
+            }) {
+                Ok(true) => simple(out, "OK"),
+                Ok(false) => out.extend_from_slice(b"$-1\r\n"),
+                Err(_) => oom(out),
             }
         } else if xx {
-            if store.replace(MAP, key.clone(), val.clone()).is_some() {
-                simple(out, "OK");
-            } else {
-                out.extend_from_slice(b"$-1\r\n");
+            match store.try_replace(MAP, key.clone(), val.clone()) {
+                Ok(Some(_)) => simple(out, "OK"),
+                Ok(None) => out.extend_from_slice(b"$-1\r\n"),
+                Err(_) => oom(out),
             }
         } else {
-            if store.replace(MAP, key.clone(), val.clone()).is_none()
-                && store
-                    .put_if_absent(MAP, key.clone(), val.clone(), 0)
-                    .is_some()
-                && store.replace(MAP, key.clone(), val.clone()).is_none()
-            {
-                store.put_ttl(MAP, key.clone(), val.clone(), 0);
+            let ok = match store.try_replace(MAP, key.clone(), val.clone()) {
+                Ok(Some(_)) => true,
+                Ok(None) => match store.try_put_if_absent(MAP, key.clone(), val.clone(), 0) {
+                    Ok(None) => true,
+                    Ok(Some(_)) => match store.try_replace(MAP, key.clone(), val.clone()) {
+                        Ok(Some(_)) => true,
+                        Ok(None) => store.try_put_ttl(MAP, key.clone(), val.clone(), 0).is_ok(),
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if ok {
+                simple(out, "OK");
+            } else {
+                oom(out);
             }
-            simple(out, "OK");
         }
         return;
     }
     if nx || xx {
-        let stored = store.mc_update(MAP, key, |cur| {
+        match store.try_mc_update(MAP, key, |cur| {
             let present = cur.is_some();
             if (nx && present) || (xx && !present) {
                 (McAction::Keep, false)
             } else {
                 (McAction::Store(val.clone(), ttl_ms), true)
             }
-        });
-        if stored {
-            simple(out, "OK");
-        } else {
-            out.extend_from_slice(b"$-1\r\n"); // nil: condition not met
+        }) {
+            Ok(true) => simple(out, "OK"),
+            Ok(false) => out.extend_from_slice(b"$-1\r\n"), // nil: condition not met
+            Err(_) => oom(out),
         }
     } else {
-        store.put_ttl(MAP, key.clone(), val.clone(), ttl_ms);
-        simple(out, "OK");
+        match store.try_put_ttl(MAP, key.clone(), val.clone(), ttl_ms) {
+            Ok(_) => simple(out, "OK"),
+            Err(_) => oom(out),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+    use store::GlobalEvictionPolicy;
+
+    #[test]
+    fn resp_set_variants_return_oom_at_memory_limit() {
+        let store = Store::with_shards_seed_and_limit(1, 0, None, GlobalEvictionPolicy::Reject);
+        let (seed, _) = execute(
+            &store,
+            &[b"SET".to_vec(), b"existing".to_vec(), b"a".to_vec()],
+        );
+        assert_eq!(seed, b"+OK\r\n");
+
+        let used = store.memory_stats().bytes_used;
+        store.set_memory_limit(Some(used), GlobalEvictionPolicy::Reject);
+
+        let big = vec![b'x'; 256];
+        for args in [
+            vec![b"SET".to_vec(), b"k".to_vec(), big.clone()],
+            vec![b"SET".to_vec(), b"k".to_vec(), big.clone(), b"NX".to_vec()],
+            vec![
+                b"SET".to_vec(),
+                b"existing".to_vec(),
+                big.clone(),
+                b"XX".to_vec(),
+            ],
+            vec![
+                b"SET".to_vec(),
+                b"k".to_vec(),
+                big.clone(),
+                b"KEEPTTL".to_vec(),
+            ],
+            vec![
+                b"SET".to_vec(),
+                b"existing".to_vec(),
+                big,
+                b"XX".to_vec(),
+                b"KEEPTTL".to_vec(),
+            ],
+        ] {
+            let (reply, close) = execute(&store, &args);
+            assert!(!close);
+            assert_eq!(
+                reply,
+                b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+            );
+        }
+    }
+}

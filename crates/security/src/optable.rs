@@ -244,8 +244,47 @@ pub const OP_CP_SESSION_CLOSE: i32 = 2032128;
 pub const OP_CP_SESSION_HEARTBEAT: i32 = 2032384;
 pub const OP_CP_SESSION_GENERATE_THREAD_ID: i32 = 2032640;
 
-// ManagementCenter (service 32)
-pub const OP_MC_GET_TIMED_MEMBER_STATE: i32 = 2099968;
+// ManagementCenter (service 32, ops 1..=40)
+pub const OP_MC_READ_METRICS: i32 = 2_097_408;
+pub const OP_MC_CHANGE_CLUSTER_STATE: i32 = 2_097_664;
+pub const OP_MC_GET_MAP_CONFIG: i32 = 2_097_920;
+pub const OP_MC_UPDATE_MAP_CONFIG: i32 = 2_098_176;
+pub const OP_MC_GET_MEMBER_CONFIG: i32 = 2_098_432;
+pub const OP_MC_RUN_GC: i32 = 2_098_688;
+pub const OP_MC_GET_THREAD_DUMP: i32 = 2_098_944;
+pub const OP_MC_SHUTDOWN_MEMBER: i32 = 2_099_200;
+pub const OP_MC_PROMOTE_LITE_MEMBER: i32 = 2_099_456;
+pub const OP_MC_GET_SYSTEM_PROPERTIES: i32 = 2_099_712;
+pub const OP_MC_GET_TIMED_MEMBER_STATE: i32 = 2_099_968;
+pub const OP_MC_MATCH_MC_CONFIG: i32 = 2_100_224;
+pub const OP_MC_APPLY_MC_CONFIG: i32 = 2_100_480;
+pub const OP_MC_GET_CLUSTER_METADATA: i32 = 2_100_736;
+pub const OP_MC_SHUTDOWN_CLUSTER: i32 = 2_100_992;
+pub const OP_MC_CHANGE_CLUSTER_VERSION: i32 = 2_101_248;
+pub const OP_MC_RUN_SCRIPT: i32 = 2_101_504;
+pub const OP_MC_RUN_CONSOLE_COMMAND: i32 = 2_101_760;
+pub const OP_MC_CHANGE_WAN_REPLICATION_STATE: i32 = 2_102_016;
+pub const OP_MC_CLEAR_WAN_QUEUES: i32 = 2_102_272;
+pub const OP_MC_ADD_WAN_BATCH_PUBLISHER_CONFIG: i32 = 2_102_528;
+pub const OP_MC_WAN_SYNC_MAP: i32 = 2_102_784;
+pub const OP_MC_CHECK_WAN_CONSISTENCY: i32 = 2_103_040;
+pub const OP_MC_POLL_MC_EVENTS: i32 = 2_103_296;
+pub const OP_MC_GET_CP_MEMBERS: i32 = 2_103_552;
+pub const OP_MC_PROMOTE_TO_CP_MEMBER: i32 = 2_103_808;
+pub const OP_MC_REMOVE_CP_MEMBER: i32 = 2_104_064;
+pub const OP_MC_RESET_CP_SUBSYSTEM: i32 = 2_104_320;
+pub const OP_MC_TRIGGER_PARTIAL_START: i32 = 2_104_576;
+pub const OP_MC_TRIGGER_FORCE_START: i32 = 2_104_832;
+pub const OP_MC_TRIGGER_HOT_RESTART_BACKUP: i32 = 2_105_088;
+pub const OP_MC_INTERRUPT_HOT_RESTART_BACKUP: i32 = 2_105_344;
+pub const OP_MC_RESET_QUEUE_AGE_STATISTICS: i32 = 2_105_600;
+pub const OP_MC_RELOAD_CONFIG: i32 = 2_105_856;
+pub const OP_MC_UPDATE_CONFIG: i32 = 2_106_112;
+pub const OP_MC_FORCE_CLOSE_CP_SESSION: i32 = 2_106_368;
+pub const OP_MC_DEMOTE_DATA_MEMBER: i32 = 2_106_624;
+pub const OP_MC_OP38_GET_STRING: i32 = 2_106_880;
+pub const OP_MC_UPDATE_DIAGNOSTICS_CONFIG: i32 = 2_107_136;
+pub const OP_MC_GET_DIAGNOSTICS_CONFIG: i32 = 2_107_392;
 
 // SQL (service 33)
 pub const OP_SQL_CLOSE: i32 = 2163456;
@@ -881,8 +920,51 @@ mod tests {
         assert_eq!(classify(999), Decision::Unknown);
         assert_eq!(classify(0), Decision::Unknown);
 
-        // Management Center is AdminOnly.
-        assert_eq!(classify(OP_MC_GET_TIMED_MEMBER_STATE), Decision::AdminOnly);
+        // All 40 Management Center operations are AdminOnly.
+        for op in [
+            OP_MC_READ_METRICS,
+            OP_MC_CHANGE_CLUSTER_STATE,
+            OP_MC_GET_MAP_CONFIG,
+            OP_MC_UPDATE_MAP_CONFIG,
+            OP_MC_GET_MEMBER_CONFIG,
+            OP_MC_RUN_GC,
+            OP_MC_GET_THREAD_DUMP,
+            OP_MC_SHUTDOWN_MEMBER,
+            OP_MC_PROMOTE_LITE_MEMBER,
+            OP_MC_GET_SYSTEM_PROPERTIES,
+            OP_MC_GET_TIMED_MEMBER_STATE,
+            OP_MC_MATCH_MC_CONFIG,
+            OP_MC_APPLY_MC_CONFIG,
+            OP_MC_GET_CLUSTER_METADATA,
+            OP_MC_SHUTDOWN_CLUSTER,
+            OP_MC_CHANGE_CLUSTER_VERSION,
+            OP_MC_RUN_SCRIPT,
+            OP_MC_RUN_CONSOLE_COMMAND,
+            OP_MC_CHANGE_WAN_REPLICATION_STATE,
+            OP_MC_CLEAR_WAN_QUEUES,
+            OP_MC_ADD_WAN_BATCH_PUBLISHER_CONFIG,
+            OP_MC_WAN_SYNC_MAP,
+            OP_MC_CHECK_WAN_CONSISTENCY,
+            OP_MC_POLL_MC_EVENTS,
+            OP_MC_GET_CP_MEMBERS,
+            OP_MC_PROMOTE_TO_CP_MEMBER,
+            OP_MC_REMOVE_CP_MEMBER,
+            OP_MC_RESET_CP_SUBSYSTEM,
+            OP_MC_TRIGGER_PARTIAL_START,
+            OP_MC_TRIGGER_FORCE_START,
+            OP_MC_TRIGGER_HOT_RESTART_BACKUP,
+            OP_MC_INTERRUPT_HOT_RESTART_BACKUP,
+            OP_MC_RESET_QUEUE_AGE_STATISTICS,
+            OP_MC_RELOAD_CONFIG,
+            OP_MC_UPDATE_CONFIG,
+            OP_MC_FORCE_CLOSE_CP_SESSION,
+            OP_MC_DEMOTE_DATA_MEMBER,
+            OP_MC_OP38_GET_STRING,
+            OP_MC_UPDATE_DIAGNOSTICS_CONFIG,
+            OP_MC_GET_DIAGNOSTICS_CONFIG,
+        ] {
+            assert_eq!(classify(op), Decision::AdminOnly);
+        }
     }
 
     #[test]
@@ -1125,7 +1207,46 @@ mod tests {
             OP_CP_SESSION_CLOSE,
             OP_CP_SESSION_HEARTBEAT,
             OP_CP_SESSION_GENERATE_THREAD_ID,
+            OP_MC_READ_METRICS,
+            OP_MC_CHANGE_CLUSTER_STATE,
+            OP_MC_GET_MAP_CONFIG,
+            OP_MC_UPDATE_MAP_CONFIG,
+            OP_MC_GET_MEMBER_CONFIG,
+            OP_MC_RUN_GC,
+            OP_MC_GET_THREAD_DUMP,
+            OP_MC_SHUTDOWN_MEMBER,
+            OP_MC_PROMOTE_LITE_MEMBER,
+            OP_MC_GET_SYSTEM_PROPERTIES,
             OP_MC_GET_TIMED_MEMBER_STATE,
+            OP_MC_MATCH_MC_CONFIG,
+            OP_MC_APPLY_MC_CONFIG,
+            OP_MC_GET_CLUSTER_METADATA,
+            OP_MC_SHUTDOWN_CLUSTER,
+            OP_MC_CHANGE_CLUSTER_VERSION,
+            OP_MC_RUN_SCRIPT,
+            OP_MC_RUN_CONSOLE_COMMAND,
+            OP_MC_CHANGE_WAN_REPLICATION_STATE,
+            OP_MC_CLEAR_WAN_QUEUES,
+            OP_MC_ADD_WAN_BATCH_PUBLISHER_CONFIG,
+            OP_MC_WAN_SYNC_MAP,
+            OP_MC_CHECK_WAN_CONSISTENCY,
+            OP_MC_POLL_MC_EVENTS,
+            OP_MC_GET_CP_MEMBERS,
+            OP_MC_PROMOTE_TO_CP_MEMBER,
+            OP_MC_REMOVE_CP_MEMBER,
+            OP_MC_RESET_CP_SUBSYSTEM,
+            OP_MC_TRIGGER_PARTIAL_START,
+            OP_MC_TRIGGER_FORCE_START,
+            OP_MC_TRIGGER_HOT_RESTART_BACKUP,
+            OP_MC_INTERRUPT_HOT_RESTART_BACKUP,
+            OP_MC_RESET_QUEUE_AGE_STATISTICS,
+            OP_MC_RELOAD_CONFIG,
+            OP_MC_UPDATE_CONFIG,
+            OP_MC_FORCE_CLOSE_CP_SESSION,
+            OP_MC_DEMOTE_DATA_MEMBER,
+            OP_MC_OP38_GET_STRING,
+            OP_MC_UPDATE_DIAGNOSTICS_CONFIG,
+            OP_MC_GET_DIAGNOSTICS_CONFIG,
             OP_SQL_CLOSE,
             OP_SQL_EXECUTE,
             OP_SQL_FETCH,

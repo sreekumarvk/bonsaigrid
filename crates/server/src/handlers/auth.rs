@@ -106,6 +106,12 @@ impl Cfg {
             sync_persister: None,
             verify_partition: std::env::var_os("BONSAI_VERIFY_PARTITION").is_some(),
             tpc_token: generate_tpc_token(),
+            metrics: None,
+            max_memory: None,
+            eviction_policy: crate::config::GlobalEvictionPolicy::None,
+            shutdown_flag: None,
+            shutdown_handle: None,
+            mc_state: Arc::new(crate::config::McRuntimeState::default()),
         }
     }
 

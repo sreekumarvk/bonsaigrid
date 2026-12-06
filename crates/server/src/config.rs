@@ -11,11 +11,11 @@ use clap::{parser::ValueSource, Arg, ArgAction, Command};
 use persistence::Durability;
 use security::tls::{self, MemberTls, TlsAcceptor, TlsMode};
 use security::SecurityContext;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CLIENT_PORT: u16 = 5701;
@@ -95,6 +95,213 @@ pub struct ResolvedPeer {
     pub member_port: u16,
 }
 
+/// Global store memory eviction policy when `max_memory` is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlobalEvictionPolicy {
+    #[default]
+    None,
+    Lru,
+    Lfu,
+    Reject,
+}
+
+impl GlobalEvictionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Lru => "lru",
+            Self::Lfu => "lfu",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// Structured log output format (`--log-format` / `BONSAI_LOG_FORMAT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Structured log verbosity level (`--log-level` / `BONSAI_LOG_LEVEL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord)]
+pub enum LogLevel {
+    Error = 0,
+    Warn = 1,
+    #[default]
+    Info = 2,
+    Debug = 3,
+    Trace = 4,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+            Self::Trace => "TRACE",
+        }
+    }
+}
+
+const MAX_MC_EVENTS: usize = 1024;
+
+/// Runtime diagnostics configuration managed via Management Center `MC*` ops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McDiagnosticsConfig {
+    pub enabled: bool,
+    pub include_epoch_time: bool,
+    pub max_rolled_file_size_in_mb: f32,
+    pub max_rolled_file_count: i32,
+    pub auto_off_duration_in_minutes: i32,
+    pub output_type: String,
+    pub file_name_prefix: String,
+    pub directory: String,
+    pub properties: Vec<(String, String)>,
+}
+
+impl Default for McDiagnosticsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_epoch_time: true,
+            max_rolled_file_size_in_mb: 50.0,
+            max_rolled_file_count: 10,
+            auto_off_duration_in_minutes: -1,
+            output_type: "FILE".to_string(),
+            file_name_prefix: "diagnostics".to_string(),
+            directory: ".".to_string(),
+            properties: Vec::new(),
+        }
+    }
+}
+
+/// Event entry queued for `MCPollMCEvents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McEventRecord {
+    pub timestamp: i64,
+    pub event_type: i32,
+    pub data_json: String,
+}
+
+/// Mutable state shared across Management Center `MC*` handlers and `/ui`.
+#[derive(Debug, Clone, Default)]
+pub struct McRuntimeInner {
+    pub cluster_state: u8,
+    pub mc_config_etag: Option<String>,
+    pub mc_bw_list_mode: i32,
+    pub mc_bw_list_entries: Vec<String>,
+    pub diagnostics: McDiagnosticsConfig,
+    pub mc_events: VecDeque<McEventRecord>,
+}
+
+/// Thread-safe Management Center runtime state shared across `Cfg` and handlers.
+#[derive(Debug, Default)]
+pub struct McRuntimeState {
+    inner: Mutex<McRuntimeInner>,
+}
+
+impl McRuntimeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cluster_state(&self) -> u8 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cluster_state
+    }
+
+    pub fn cluster_state_name(&self) -> &'static str {
+        match self.cluster_state() {
+            0 => "ACTIVE",
+            1 => "NO_MIGRATION",
+            2 => "FROZEN",
+            3 => "PASSIVE",
+            4 => "IN_TRANSITION",
+            _ => "ACTIVE",
+        }
+    }
+
+    /// Update cluster state (`0=ACTIVE`, `1=NO_MIGRATION`, `2=FROZEN`, `3=PASSIVE`).
+    pub fn set_cluster_state(&self, state: u8) -> Result<(), u8> {
+        if state > 3 {
+            return Err(state);
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.cluster_state = state;
+        Ok(())
+    }
+
+    pub fn mc_config_etag(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mc_config_etag
+            .clone()
+    }
+
+    pub fn matches_mc_config(&self, etag: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mc_config_etag
+            .as_deref()
+            == Some(etag)
+    }
+
+    pub fn apply_mc_config(&self, etag: String, bw_list_mode: i32, bw_list_entries: Vec<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.mc_config_etag = Some(etag);
+        g.mc_bw_list_mode = bw_list_mode;
+        g.mc_bw_list_entries = bw_list_entries;
+    }
+
+    pub fn push_event(&self, event: McEventRecord) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.mc_events.len() >= MAX_MC_EVENTS {
+            g.mc_events.pop_front();
+        }
+        g.mc_events.push_back(event);
+    }
+
+    pub fn poll_events(&self) -> Vec<McEventRecord> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.mc_events.drain(..).collect()
+    }
+
+    pub fn diagnostics_config(&self) -> McDiagnosticsConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .diagnostics
+            .clone()
+    }
+
+    pub fn update_diagnostics_config(&self, cfg: McDiagnosticsConfig) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.diagnostics = cfg;
+    }
+
+    pub fn with_inner<R>(&self, f: impl FnOnce(&mut McRuntimeInner) -> R) -> R {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerSection {
     pub bind_host: String,
@@ -106,6 +313,10 @@ pub struct ServerSection {
     pub shutdown_drain_ms: u64,
     pub shutdown_wan_timeout_ms: u64,
     pub verify_partition: bool,
+    pub max_memory: Option<u64>,
+    pub eviction_policy: Option<GlobalEvictionPolicy>,
+    pub log_format: LogFormat,
+    pub log_level: LogLevel,
 }
 
 impl Default for ServerSection {
@@ -120,6 +331,10 @@ impl Default for ServerSection {
             shutdown_drain_ms: DEFAULT_SHUTDOWN_DRAIN_MS,
             shutdown_wan_timeout_ms: DEFAULT_SHUTDOWN_WAN_TIMEOUT_MS,
             verify_partition: false,
+            max_memory: None,
+            eviction_policy: None,
+            log_format: LogFormat::Text,
+            log_level: LogLevel::Info,
         }
     }
 }
@@ -374,6 +589,16 @@ impl ServerConfig {
 
     pub fn is_multi_node(&self) -> bool {
         self.cluster_mode() != ClusterMode::SingleNode
+    }
+
+    pub fn effective_eviction_policy(&self) -> GlobalEvictionPolicy {
+        if let Some(p) = self.server.eviction_policy {
+            p
+        } else if self.server.max_memory.is_some() {
+            GlobalEvictionPolicy::Lru
+        } else {
+            GlobalEvictionPolicy::None
+        }
     }
 
     pub fn effective_advertise_host(&self) -> String {
@@ -904,6 +1129,9 @@ impl ServerConfig {
                 "server.shutdown_wan_timeout_ms must be >= 1",
             ));
         }
+        if self.server.max_memory == Some(0) {
+            return Err(ConfigError::new("server.max_memory must be >= 1 byte"));
+        }
 
         if self.cluster.name.trim().is_empty() {
             return Err(ConfigError::new("cluster.name must be non-empty"));
@@ -1108,6 +1336,44 @@ impl ServerConfig {
             ("server", "verify_partition") => {
                 self.server.verify_partition = entry.value.into_bool(line, sec, key)?;
             }
+            ("server", "max_memory") => match entry.value {
+                TomlValue::Str(s) => {
+                    self.server.max_memory = Some(
+                        parse_memory_bytes(&s, "[server] max_memory")
+                            .map_err(|e| ConfigError::at_line(line, e.message))?,
+                    );
+                }
+                TomlValue::Int(v) => {
+                    let bytes = TomlValue::Int(v).into_u64(line, sec, key)?;
+                    self.server.max_memory = Some(bytes);
+                }
+                other => {
+                    return Err(ConfigError::at_line(
+                        line,
+                        format!(
+                            "type mismatch for [{sec}] {key}: expected size string or non-negative integer, got {}",
+                            other.type_name()
+                        ),
+                    ));
+                }
+            },
+            ("server", "eviction_policy") => {
+                let s = entry.value.into_string(line, sec, key)?;
+                self.server.eviction_policy = Some(
+                    parse_global_eviction_policy(&s)
+                        .map_err(|e| ConfigError::at_line(line, e.message))?,
+                );
+            }
+            ("server", "log_format") => {
+                let s = entry.value.into_string(line, sec, key)?;
+                self.server.log_format =
+                    parse_log_format(&s).map_err(|e| ConfigError::at_line(line, e.message))?;
+            }
+            ("server", "log_level") => {
+                let s = entry.value.into_string(line, sec, key)?;
+                self.server.log_level =
+                    parse_log_level(&s).map_err(|e| ConfigError::at_line(line, e.message))?;
+            }
 
             ("cluster", "name") => {
                 self.cluster.name = entry.value.into_string(line, sec, key)?;
@@ -1310,6 +1576,18 @@ impl ServerConfig {
         if let Some(v) = non_empty_env(env, "BONSAI_VERIFY_PARTITION") {
             self.server.verify_partition = parse_bool(&v, "BONSAI_VERIFY_PARTITION")?;
         }
+        if let Some(v) = non_empty_env(env, "BONSAI_MAX_MEMORY") {
+            self.server.max_memory = Some(parse_memory_bytes(&v, "BONSAI_MAX_MEMORY")?);
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_EVICTION_POLICY") {
+            self.server.eviction_policy = Some(parse_global_eviction_policy(&v)?);
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_LOG_FORMAT") {
+            self.server.log_format = parse_log_format(&v)?;
+        }
+        if let Some(v) = non_empty_env(env, "BONSAI_LOG_LEVEL") {
+            self.server.log_level = parse_log_level(&v)?;
+        }
 
         if let Some(v) = env("BONSAI_CLUSTER") {
             if v.trim().is_empty() {
@@ -1483,6 +1761,18 @@ impl ServerConfig {
             && matches.get_flag("verify-partition")
         {
             self.server.verify_partition = true;
+        }
+        if let Some(v) = cli_val("max-memory") {
+            self.server.max_memory = Some(parse_memory_bytes(v, "--max-memory")?);
+        }
+        if let Some(v) = cli_val("eviction-policy") {
+            self.server.eviction_policy = Some(parse_global_eviction_policy(v)?);
+        }
+        if let Some(v) = cli_val("log-format") {
+            self.server.log_format = parse_log_format(v)?;
+        }
+        if let Some(v) = cli_val("log-level") {
+            self.server.log_level = parse_log_level(v)?;
         }
 
         if let Some(v) = cli_val("cluster-name") {
@@ -1785,6 +2075,26 @@ fn build_cli_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Verify partition ownership on MapPut (BONSAI_VERIFY_PARTITION)"),
         )
+        .arg(opt(
+            "max-memory",
+            "SIZE",
+            "Global store memory cap, e.g. 512M, 4G, 1024MiB (BONSAI_MAX_MEMORY)",
+        ))
+        .arg(opt(
+            "eviction-policy",
+            "POLICY",
+            "Global eviction policy: lru|lfu|reject|none (BONSAI_EVICTION_POLICY)",
+        ))
+        .arg(opt(
+            "log-format",
+            "FORMAT",
+            "Structured log format: text|json (BONSAI_LOG_FORMAT)",
+        ))
+        .arg(opt(
+            "log-level",
+            "LEVEL",
+            "Structured log level: error|warn|info|debug|trace (BONSAI_LOG_LEVEL)",
+        ))
         .arg(opt("cluster-name", "NAME", "Cluster name (BONSAI_CLUSTER)"))
         .arg(opt(
             "members",
@@ -2056,6 +2366,84 @@ fn parse_backpressure(s: &str) -> Result<Backpressure, ConfigError> {
         "drop-oldest" => Ok(Backpressure::DropOldest),
         _ => Err(ConfigError::new(format!(
             "invalid wan backpressure {s:?}: expected throw or drop-oldest"
+        ))),
+    }
+}
+
+/// Parse a human-readable memory size (e.g. `"512M"`, `"4G"`, `"1024MiB"`,
+/// `"1048576"`) into bytes using checked multiplication.
+pub fn parse_memory_bytes(raw: &str, name: &str) -> Result<u64, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::new(format!("{name} must not be empty")));
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, rest) = trimmed.split_at(split_idx);
+    if digits.is_empty() {
+        return Err(ConfigError::new(format!(
+            "invalid memory size for {name}: {raw:?}"
+        )));
+    }
+    let base = digits
+        .parse::<u64>()
+        .map_err(|_| ConfigError::new(format!("memory size overflow for {name}: {raw:?}")))?;
+    let suffix = rest.trim().to_ascii_uppercase();
+    let mult: u64 = match suffix.as_str() {
+        "" | "B" => 1,
+        "K" | "KIB" => 1024,
+        "KB" => 1000,
+        "M" | "MIB" => 1_048_576,
+        "MB" => 1_000_000,
+        "G" | "GIB" => 1_073_741_824,
+        "GB" => 1_000_000_000,
+        "T" | "TIB" => 1_099_511_627_776,
+        "TB" => 1_000_000_000_000,
+        _ => {
+            return Err(ConfigError::new(format!(
+                "invalid memory size unit for {name}: {raw:?} (expected B, K/KiB/KB, M/MiB/MB, G/GiB/GB, or T/TiB/TB)"
+            )));
+        }
+    };
+    base.checked_mul(mult)
+        .ok_or_else(|| ConfigError::new(format!("memory size overflow for {name}: {raw:?}")))
+}
+
+/// Parse a global memory eviction policy (`lru`, `lfu`, `reject`, or `none`).
+pub fn parse_global_eviction_policy(raw: &str) -> Result<GlobalEvictionPolicy, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(GlobalEvictionPolicy::None),
+        "lru" => Ok(GlobalEvictionPolicy::Lru),
+        "lfu" => Ok(GlobalEvictionPolicy::Lfu),
+        "reject" => Ok(GlobalEvictionPolicy::Reject),
+        _ => Err(ConfigError::new(format!(
+            "invalid eviction_policy {raw:?}: expected lru, lfu, reject, or none"
+        ))),
+    }
+}
+
+/// Parse a structured log format (`text` or `json`).
+pub fn parse_log_format(raw: &str) -> Result<LogFormat, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(LogFormat::Text),
+        "json" => Ok(LogFormat::Json),
+        _ => Err(ConfigError::new(format!(
+            "invalid log_format {raw:?}: expected text or json"
+        ))),
+    }
+}
+
+/// Parse a structured log level (`error`, `warn`, `info`, `debug`, or `trace`).
+pub fn parse_log_level(raw: &str) -> Result<LogLevel, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "error" => Ok(LogLevel::Error),
+        "warn" => Ok(LogLevel::Warn),
+        "info" => Ok(LogLevel::Info),
+        "debug" => Ok(LogLevel::Debug),
+        "trace" => Ok(LogLevel::Trace),
+        _ => Err(ConfigError::new(format!(
+            "invalid log_level {raw:?}: expected error, warn, info, debug, or trace"
         ))),
     }
 }
@@ -3373,5 +3761,178 @@ peers = [
         .unwrap();
         assert_eq!(cfg.cluster.name, "esc-\"cluster\"-\\-A");
         assert_eq!(cfg.cluster.peers.len(), 2);
+    }
+
+    #[test]
+    fn memory_size_and_eviction_policy_parsing_and_defaults() {
+        assert_eq!(parse_memory_bytes("1024", "test").unwrap(), 1024);
+        assert_eq!(parse_memory_bytes(" 512b ", "test").unwrap(), 512);
+        assert_eq!(parse_memory_bytes("4K", "test").unwrap(), 4 * 1024);
+        assert_eq!(parse_memory_bytes("4KiB", "test").unwrap(), 4 * 1024);
+        assert_eq!(parse_memory_bytes("4KB", "test").unwrap(), 4_000);
+        assert_eq!(parse_memory_bytes("512M", "test").unwrap(), 512 * 1_048_576);
+        assert_eq!(
+            parse_memory_bytes("512MiB", "test").unwrap(),
+            512 * 1_048_576
+        );
+        assert_eq!(parse_memory_bytes("512MB", "test").unwrap(), 512_000_000);
+        assert_eq!(parse_memory_bytes("4G", "test").unwrap(), 4 * 1_073_741_824);
+        assert_eq!(
+            parse_memory_bytes("4GiB", "test").unwrap(),
+            4 * 1_073_741_824
+        );
+        assert_eq!(parse_memory_bytes("4GB", "test").unwrap(), 4_000_000_000);
+        assert_eq!(parse_memory_bytes("1T", "test").unwrap(), 1_099_511_627_776);
+        assert_eq!(
+            parse_memory_bytes("1TiB", "test").unwrap(),
+            1_099_511_627_776
+        );
+        assert_eq!(
+            parse_memory_bytes("1TB", "test").unwrap(),
+            1_000_000_000_000
+        );
+
+        assert!(parse_memory_bytes("", "test").is_err());
+        assert!(parse_memory_bytes("   ", "test").is_err());
+        assert!(parse_memory_bytes("-512M", "test").is_err());
+        assert!(parse_memory_bytes("1.5G", "test").is_err());
+        assert!(parse_memory_bytes("512X", "test").is_err());
+        assert!(parse_memory_bytes("999999999T", "test").is_err());
+
+        assert_eq!(
+            parse_global_eviction_policy("LRU").unwrap(),
+            GlobalEvictionPolicy::Lru
+        );
+        assert_eq!(
+            parse_global_eviction_policy("lfu").unwrap(),
+            GlobalEvictionPolicy::Lfu
+        );
+        assert_eq!(
+            parse_global_eviction_policy("Reject").unwrap(),
+            GlobalEvictionPolicy::Reject
+        );
+        assert_eq!(
+            parse_global_eviction_policy("none").unwrap(),
+            GlobalEvictionPolicy::None
+        );
+        assert!(parse_global_eviction_policy("fifo").is_err());
+
+        // Default effective policy: None when unlimited, Lru when max_memory is set.
+        let default_cfg = ServerConfig::default();
+        assert_eq!(
+            default_cfg.effective_eviction_policy(),
+            GlobalEvictionPolicy::None
+        );
+
+        let bounded_toml =
+            ServerConfig::from_toml_str("[server]\nmax_memory = \"512M\"\n").unwrap();
+        assert_eq!(bounded_toml.server.max_memory, Some(512 * 1_048_576));
+        assert_eq!(
+            bounded_toml.effective_eviction_policy(),
+            GlobalEvictionPolicy::Lru
+        );
+
+        let bounded_int = ServerConfig::from_toml_str(
+            "[server]\nmax_memory = 1048576\neviction_policy = \"reject\"\n",
+        )
+        .unwrap();
+        assert_eq!(bounded_int.server.max_memory, Some(1_048_576));
+        assert_eq!(
+            bounded_int.effective_eviction_policy(),
+            GlobalEvictionPolicy::Reject
+        );
+
+        // Zero max_memory must fail validation.
+        assert!(ServerConfig::from_toml_str("[server]\nmax_memory = 0\n").is_err());
+        assert!(ServerConfig::from_toml_str("[server]\nmax_memory = \"0M\"\n").is_err());
+        assert!(ServerConfig::from_toml_str("[server]\nmax_memory = true\n").is_err());
+    }
+
+    #[test]
+    fn log_format_and_level_precedence_and_validation() {
+        let CliAction::Run(cfg) = ServerConfig::parse_cli_from(
+            [
+                "bonsaigrid",
+                "--max-memory",
+                "256MiB",
+                "--eviction-policy",
+                "lfu",
+                "--log-format",
+                "json",
+                "--log-level",
+                "debug",
+            ],
+            map_env(&[
+                ("BONSAI_MAX_MEMORY", "128M"),
+                ("BONSAI_EVICTION_POLICY", "reject"),
+                ("BONSAI_LOG_FORMAT", "text"),
+                ("BONSAI_LOG_LEVEL", "warn"),
+            ]),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.server.max_memory, Some(256 * 1_048_576));
+        assert_eq!(cfg.effective_eviction_policy(), GlobalEvictionPolicy::Lfu);
+        assert_eq!(cfg.server.log_format, LogFormat::Json);
+        assert_eq!(cfg.server.log_level, LogLevel::Debug);
+
+        let CliAction::Run(env_cfg) = ServerConfig::parse_cli_from(
+            ["bonsaigrid"],
+            map_env(&[("BONSAI_LOG_FORMAT", "JSON"), ("BONSAI_LOG_LEVEL", "Trace")]),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_cfg.server.log_format, LogFormat::Json);
+        assert_eq!(env_cfg.server.log_level, LogLevel::Trace);
+
+        assert!(
+            ServerConfig::parse_cli_from(["bonsaigrid", "--log-format", "xml"], no_env).is_err()
+        );
+        assert!(
+            ServerConfig::parse_cli_from(["bonsaigrid", "--log-level", "verbose"], no_env).is_err()
+        );
+        assert!(ServerConfig::parse_cli_from(
+            ["bonsaigrid"],
+            map_env(&[("BONSAI_LOG_FORMAT", "yaml")]),
+        )
+        .is_err());
+        assert!(ServerConfig::parse_cli_from(
+            ["bonsaigrid"],
+            map_env(&[("BONSAI_LOG_LEVEL", "fatal")]),
+        )
+        .is_err());
+        assert!(ServerConfig::from_toml_str("[server]\nlog_format = \"xml\"").is_err());
+        assert!(ServerConfig::from_toml_str("[server]\nlog_level = \"fatal\"").is_err());
+    }
+
+    #[test]
+    fn mc_runtime_state_tracks_cluster_config_events_and_diagnostics() {
+        let mc = McRuntimeState::new();
+        assert_eq!(mc.cluster_state(), 0);
+        assert_eq!(mc.cluster_state_name(), "ACTIVE");
+        assert!(mc.set_cluster_state(2).is_ok());
+        assert_eq!(mc.cluster_state_name(), "FROZEN");
+        assert!(mc.set_cluster_state(9).is_err());
+
+        assert!(!mc.matches_mc_config("etag-1"));
+        mc.apply_mc_config("etag-1".into(), 1, vec!["m1".into()]);
+        assert!(mc.matches_mc_config("etag-1"));
+        assert!(!mc.matches_mc_config("etag-2"));
+
+        mc.push_event(McEventRecord {
+            timestamp: 100,
+            event_type: 1,
+            data_json: "{}".into(),
+        });
+        assert_eq!(mc.poll_events().len(), 1);
+        assert!(mc.poll_events().is_empty());
+
+        let mut diag = mc.diagnostics_config();
+        diag.enabled = true;
+        diag.max_rolled_file_count = 20;
+        mc.update_diagnostics_config(diag.clone());
+        assert_eq!(mc.diagnostics_config(), diag);
     }
 }

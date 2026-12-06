@@ -38,7 +38,11 @@ pub fn spawn(job: Job) {
         return;
     }
     let Some(store) = store() else {
-        eprintln!("JOB {}: no store available", job.name);
+        crate::logging::log_error!(
+            "server::jobs",
+            "job skipped: no store available",
+            job = job.name
+        );
         return;
     };
     std::thread::spawn(move || run(job, store));
@@ -47,7 +51,7 @@ pub fn spawn(job: Job) {
 fn run(job: Job, store: Arc<Store>) {
     let select = &job.select;
     let Some(join) = select.join.clone() else {
-        eprintln!("JOB {}: needs a JOIN", job.name);
+        crate::logging::log_error!("server::jobs", "job requires a JOIN", job = job.name);
         return;
     };
     let (Some(src), Some(sink_m), Some(right)) = (
@@ -55,7 +59,11 @@ fn run(job: Job, store: Arc<Store>) {
         crate::catalog::get_mapping(&job.sink),
         crate::catalog::get_mapping(&join.right),
     ) else {
-        eprintln!("JOB {}: missing source/sink/right mapping", job.name);
+        crate::logging::log_error!(
+            "server::jobs",
+            "job missing source/sink/right mapping",
+            job = job.name,
+        );
         return;
     };
     let src_brokers = src
@@ -75,27 +83,48 @@ fn run(job: Job, store: Arc<Store>) {
     let mut source = match KafkaSource::new(&src_brokers, &select.map) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("JOB {}: source {}: {e}", job.name, select.map);
+            crate::logging::log_error!(
+                "server::jobs",
+                "failed to open Kafka source",
+                job = job.name,
+                source = select.map,
+                err = %e,
+            );
             return;
         }
     };
     let sink = match KafkaSink::new(&sink_brokers, &job.sink) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("JOB {}: sink {}: {e}", job.name, job.sink);
+            crate::logging::log_error!(
+                "server::jobs",
+                "failed to open Kafka sink",
+                job = job.name,
+                sink = job.sink,
+                err = %e,
+            );
             return;
         }
     };
-    eprintln!(
-        "JOB {} started: {} JOIN {} -> {}",
-        job.name, select.map, join.right, job.sink
+    crate::logging::log_info!(
+        "server::jobs",
+        "job started",
+        job = job.name,
+        source = select.map,
+        right = join.right,
+        sink = job.sink,
     );
 
     loop {
         let records = match source.poll(500) {
             Ok(recs) => recs,
             Err(e) => {
-                eprintln!("JOB {}: kafka poll error: {e}", job.name);
+                crate::logging::log_warn!(
+                    "server::jobs",
+                    "kafka poll error",
+                    job = job.name,
+                    err = %e,
+                );
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
@@ -122,7 +151,12 @@ fn run(job: Job, store: Arc<Store>) {
             if let Some(row) = query::sql::project_row(select, &combined) {
                 let out = query::json::json_object(&row);
                 if let Err(e) = sink.send(out.into_bytes()) {
-                    eprintln!("JOB {}: sink send: {e}", job.name);
+                    crate::logging::log_warn!(
+                        "server::jobs",
+                        "kafka sink send error",
+                        job = job.name,
+                        err = %e,
+                    );
                 }
             }
         }

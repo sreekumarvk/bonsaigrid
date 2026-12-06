@@ -1,5 +1,6 @@
 use crate::handlers::{
-    error_response, invalid_arg_response, quorum_error_response, BackupItem, ReplicationCtx,
+    error_response, invalid_arg_response, oom_error_response, quorum_error_response, BackupItem,
+    ReplicationCtx,
 };
 use codecs::map;
 use protocol::frame::Frame;
@@ -234,8 +235,16 @@ pub(super) fn handle_sql(
                         let has_backups = rctx.replicator().is_some_and(|r| r.has_backups());
                         for row in &ins.rows {
                             if let Some((key, value)) = sql_insert_entry(&m, row) {
-                                let old =
-                                    store.put_ttl(&ins.mapping, key.clone(), value.clone(), 0);
+                                let Ok(old) =
+                                    store.try_put_ttl(&ins.mapping, key.clone(), value.clone(), 0)
+                                else {
+                                    if backup_items.is_empty() {
+                                        return Some(vec![oom_error_response(corr)]);
+                                    }
+                                    return Some(
+                                        rctx.finish_batch(oom_error_response(corr), backup_items),
+                                    );
+                                };
                                 if has_stream {
                                     crate::sql_stream::on_map_put(
                                         &ins.mapping,

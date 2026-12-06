@@ -188,6 +188,30 @@ impl Slab {
         }
     }
 
+    /// Return the memory footprint (in bytes) of an allocated handle.
+    /// Must be called BEFORE `Slab::free(h)` so `OVERFLOW` `Vec::capacity()`
+    /// is observed prior to being replaced with `Vec::new()`.
+    pub fn slot_bytes(&self, h: Handle, payload_len: usize) -> usize {
+        if h.class == OVERFLOW {
+            self.overflow
+                .get(h.slot as usize)
+                .map_or(payload_len, |v| v.capacity().max(payload_len))
+        } else {
+            CLASSES
+                .get(h.class as usize)
+                .copied()
+                .unwrap_or(payload_len)
+        }
+    }
+
+    /// Predict the slab slot footprint (in bytes) for a payload of `payload_len`.
+    pub fn predicted_slot_bytes(payload_len: usize) -> usize {
+        match Self::class_for(payload_len) {
+            Some(ci) => CLASSES[ci],
+            None => payload_len,
+        }
+    }
+
     /// Reclaim the slot in O(1). Returns `false` (and ignores) on double-free
     /// or out-of-range handles.
     pub fn free(&mut self, h: Handle) -> bool {
@@ -272,5 +296,22 @@ mod tests {
             cap: u32::MAX,
         };
         assert_eq!(sc.try_alloc(), None);
+    }
+
+    #[test]
+    fn slot_bytes_accounts_class_and_overflow_before_free() {
+        let mut s = Slab::new();
+        let h_small = s.put_two(b"abc", b"de"); // len 5 -> class 8
+        assert_eq!(s.slot_bytes(h_small, 5), 8);
+        assert_eq!(Slab::predicted_slot_bytes(5), 8);
+        assert!(s.free(h_small));
+
+        let big = vec![9u8; 10_000];
+        let h_big = s.put_two(&big, &[]);
+        assert_eq!(h_big.class, OVERFLOW);
+        assert!(s.slot_bytes(h_big, 10_000) >= 10_000);
+        assert_eq!(Slab::predicted_slot_bytes(10_000), 10_000);
+        assert!(s.free(h_big));
+        assert_eq!(s.overflow[h_big.slot as usize].capacity(), 0);
     }
 }

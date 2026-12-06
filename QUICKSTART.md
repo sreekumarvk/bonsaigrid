@@ -39,6 +39,8 @@ cd bonsaigrid
 
 # 2. Build and run the `bonsaigrid` server in release mode for maximum performance
 cargo run --release -p server
+# Or set a memory ceiling, eviction policy, and structured JSON logging:
+# cargo run --release -p server -- --max-memory 512M --eviction-policy lru --log-format json --log-level info
 # Or load a strict TOML config file:
 # cargo run --release -p server -- --config bonsaigrid.example.toml
 ```
@@ -47,6 +49,13 @@ cargo run --release -p server
 
 You should see output indicating the server is listening on `127.0.0.1:5701`. Leave
 this terminal open.
+
+Once running, you can open the built-in status dashboard at **`http://127.0.0.1:5701/ui`**
+(or query `/ui/api/status`, `/metrics`, and `/hazelcast/health`). Memory guardrails
+support `--max-memory` (`BONSAI_MAX_MEMORY`, e.g. `512M`, `4G`, `1024MiB`) with
+`--eviction-policy` (`lru`, `lfu`, `reject`, `none`; defaults to `lru` when
+`--max-memory` is set), and structured logging supports `--log-format text|json`
+and `--log-level error|warn|info|debug|trace`.
 
 ### 2b. Try `bonsai-cli` (optional, no JVM required)
 
@@ -193,11 +202,13 @@ docker compose ps
 ./target/release/bonsai-cli get demo k1 --addr 127.0.0.1:5702
 ```
 
-To also start Prometheus (`http://localhost:9090`) scraping all three nodes' `/metrics`, enable the opt-in `observability` profile:
+To also start **Prometheus** (`http://localhost:9090`, scraping all three nodes' `/metrics`) and **Grafana** (`http://localhost:3000`, anonymous Viewer access with the pre-provisioned `BonsaiGrid Overview` dashboard), enable the opt-in `observability` profile:
 
 ```bash
 docker compose --profile observability up -d
 ```
+
+Each node also exposes its built-in web dashboard on `http://localhost:5701/ui` (and `:5702/ui`, `:5703/ui`).
 
 Stop the cluster cleanly (`SIGTERM` drains requests, broadcasts `Msg::Leave`, and flushes WAL/snapshots):
 

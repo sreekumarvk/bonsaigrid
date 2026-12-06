@@ -130,6 +130,19 @@ pub fn spawn_with_opts(
     rx: MemberJobRx,
     events: spsc::Producer<ClusterEvent>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_with_opts_and_metrics(opts, store, broker, rx, events, None)
+}
+
+/// Spawn the member thread using explicit [`MemberSpawnOpts`], [`MemberJobRx`],
+/// and an optional [`Metrics`] registry for updating CP Raft group snapshots.
+pub fn spawn_with_opts_and_metrics(
+    opts: MemberSpawnOpts,
+    store: Arc<Store>,
+    broker: Arc<EventBroker>,
+    rx: MemberJobRx,
+    events: spsc::Producer<ClusterEvent>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+) -> std::thread::JoinHandle<()> {
     let MemberSpawnOpts {
         self_index,
         member_ports,
@@ -164,9 +177,11 @@ pub fn spawn_with_opts(
             match Transport::bind_with_host(self_index, bind_host_eff.as_deref(), &member_ports) {
                 Ok(t) => t.with_tls(member_tls),
                 Err(e) => {
-                    eprintln!(
-                        "member transport bind failed on port {}: {e}",
-                        member_ports.get(self_index).copied().unwrap_or(0)
+                    crate::logging::log_error!(
+                        "server::member_thread",
+                        "member transport bind failed",
+                        port = member_ports.get(self_index).copied().unwrap_or(0),
+                        err = %e,
                     );
                     return;
                 }
@@ -192,6 +207,7 @@ pub fn spawn_with_opts(
             spawn_dns_resolver: true,
         });
         handler.set_transport_self_index(self_idx_handle);
+        handler.set_metrics(metrics);
         if cp_enabled {
             let subset_size = cp_group_size
                 .unwrap_or(cluster_size)
@@ -207,9 +223,11 @@ pub fn spawn_with_opts(
                         match raft::RaftLog::open_durable(&gdir) {
                             Ok(l) => l,
                             Err(e) => {
-                                eprintln!(
-                                    "BonsaiGrid CP: durable RaftLog open failed at {}: {e}",
-                                    gdir.display()
+                                crate::logging::log_error!(
+                                    "server::member_thread",
+                                    "durable RaftLog open failed",
+                                    dir = %gdir.display(),
+                                    err = %e,
                                 );
                                 return;
                             }
@@ -230,7 +248,12 @@ pub fn spawn_with_opts(
                 subset_size,
                 resolved_cp_dir,
             );
-            eprintln!("BonsaiGrid CP: enabled (group_size={subset_size}/{cluster_size}; named subsets on demand)");
+            crate::logging::log_info!(
+                "server::member_thread",
+                "CP subsystem enabled",
+                group_size = subset_size,
+                cluster_size = cluster_size,
+            );
         }
         let _ = transport.run(handler);
     })

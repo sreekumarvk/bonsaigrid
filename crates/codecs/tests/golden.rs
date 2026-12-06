@@ -346,3 +346,573 @@ fn txn_golden_requests_and_responses() {
         message_of_type(919041),
     );
 }
+
+#[test]
+fn mc_all_40_ops_golden_requests_and_responses() {
+    use codecs::mc::*;
+    const A_UUID: (i64, i64) = (123_456_789, 987_654_321);
+    const AN_INT: i32 = 25;
+    const A_FLOAT: f32 = f32::from_bits(0x4048_f5c3); // 3.14f32 in ReferenceObjects
+
+    let wan_ref = McWanReplicationRef {
+        name: A_STRING.into(),
+        merge_policy_class_name: A_STRING.into(),
+        filters: Some(vec![A_STRING.into()]),
+        republishing_enabled: true,
+    };
+
+    // 1. MCReadMetrics
+    let req1 = message_of_type(MC_READ_METRICS_REQ);
+    assert_eq!(
+        decode_read_metrics_request(&req1),
+        Some((Some(A_UUID), A_LONG))
+    );
+    assert_same_message(encode_read_metrics_request(Some(A_UUID), A_LONG), req1);
+    let resp1 = message_of_type(MC_READ_METRICS_RESP);
+    let elems1 = vec![(A_LONG, vec![A_BYTE])];
+    assert_eq!(
+        decode_read_metrics_response(&resp1),
+        Some((elems1.clone(), A_LONG))
+    );
+    assert_same_message(encode_read_metrics_response(&elems1, A_LONG), resp1);
+
+    // 2. MCChangeClusterState
+    let req2 = message_of_type(MC_CHANGE_CLUSTER_STATE_REQ);
+    assert_eq!(decode_change_cluster_state_request(&req2), Some(AN_INT));
+    assert_same_message(encode_change_cluster_state_request(AN_INT), req2);
+    assert_same_message(
+        encode_change_cluster_state_response(),
+        message_of_type(MC_CHANGE_CLUSTER_STATE_RESP),
+    );
+
+    // 3. MCGetMapConfig
+    let req3 = message_of_type(MC_GET_MAP_CONFIG_REQ);
+    assert_eq!(
+        decode_get_map_config_request(&req3).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_get_map_config_request(A_STRING), req3);
+    let resp3 = message_of_type(MC_GET_MAP_CONFIG_RESP);
+    let cap = McCapacity {
+        value: -A_LONG,
+        unit: 3,
+    };
+    let expected_map_cfg = McMapConfigResponse {
+        in_memory_format: AN_INT,
+        backup_count: AN_INT,
+        async_backup_count: AN_INT,
+        time_to_live_seconds: AN_INT,
+        max_idle_seconds: AN_INT,
+        max_size: AN_INT,
+        max_size_policy: AN_INT,
+        read_backup_data: true,
+        eviction_policy: AN_INT,
+        merge_policy: A_STRING.into(),
+        global_indexes: Some(vec![McIndexConfig {
+            name: Some(A_STRING.into()),
+            index_type: 1,
+            attributes: vec![A_STRING.into()],
+            bitmap_index_options: Some(McBitmapIndexOptions {
+                unique_key: A_STRING.into(),
+                unique_key_transformation: 1,
+            }),
+            btree_index_config: Some(McBTreeIndexConfig {
+                page_size: cap.clone(),
+                memory_tier_config: McMemoryTierConfig { capacity: cap },
+            }),
+        }]),
+        wan_replication_ref: Some(wan_ref.clone()),
+    };
+    assert_eq!(
+        decode_get_map_config_response(&resp3),
+        Some(expected_map_cfg.clone())
+    );
+    assert_same_message(encode_get_map_config_response(&expected_map_cfg), resp3);
+
+    // 4. MCUpdateMapConfig
+    let req4 = message_of_type(MC_UPDATE_MAP_CONFIG_REQ);
+    let expected_upd_map = McUpdateMapConfigRequest {
+        map_name: A_STRING.into(),
+        time_to_live_seconds: AN_INT,
+        max_idle_seconds: AN_INT,
+        eviction_policy: AN_INT,
+        read_backup_data: true,
+        max_size: AN_INT,
+        max_size_policy: AN_INT,
+        wan_replication_ref: Some(wan_ref),
+    };
+    assert_eq!(
+        decode_update_map_config_request(&req4),
+        Some(expected_upd_map.clone())
+    );
+    assert_same_message(encode_update_map_config_request(&expected_upd_map), req4);
+    assert_same_message(
+        encode_update_map_config_response(),
+        message_of_type(MC_UPDATE_MAP_CONFIG_RESP),
+    );
+
+    // 5. MCGetMemberConfig
+    let req5 = message_of_type(MC_GET_MEMBER_CONFIG_REQ);
+    assert_eq!(decode_get_member_config_request(&req5), Some(()));
+    assert_same_message(encode_get_member_config_request(), req5);
+    let resp5 = message_of_type(MC_GET_MEMBER_CONFIG_RESP);
+    assert_eq!(
+        decode_get_member_config_response(&resp5).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_get_member_config_response(A_STRING), resp5);
+
+    // 6. MCRunGc
+    let req6 = message_of_type(MC_RUN_GC_REQ);
+    assert_eq!(decode_run_gc_request(&req6), Some(()));
+    assert_same_message(encode_run_gc_request(), req6);
+    assert_same_message(encode_run_gc_response(), message_of_type(MC_RUN_GC_RESP));
+
+    // 7. MCGetThreadDump
+    let req7 = message_of_type(MC_GET_THREAD_DUMP_REQ);
+    assert_eq!(decode_get_thread_dump_request(&req7), Some(true));
+    assert_same_message(encode_get_thread_dump_request(true), req7);
+    let resp7 = message_of_type(MC_GET_THREAD_DUMP_RESP);
+    assert_eq!(
+        decode_get_thread_dump_response(&resp7).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_get_thread_dump_response(A_STRING), resp7);
+
+    // 8. MCShutdownMember
+    let req8 = message_of_type(MC_SHUTDOWN_MEMBER_REQ);
+    assert_eq!(decode_shutdown_member_request(&req8), Some(()));
+    assert_same_message(encode_shutdown_member_request(), req8);
+    assert_same_message(
+        encode_shutdown_member_response(),
+        message_of_type(MC_SHUTDOWN_MEMBER_RESP),
+    );
+
+    // 9. MCPromoteLiteMember
+    let req9 = message_of_type(MC_PROMOTE_LITE_MEMBER_REQ);
+    assert_eq!(decode_promote_lite_member_request(&req9), Some(()));
+    assert_same_message(encode_promote_lite_member_request(), req9);
+    assert_same_message(
+        encode_promote_lite_member_response(),
+        message_of_type(MC_PROMOTE_LITE_MEMBER_RESP),
+    );
+
+    // 10. MCGetSystemProperties
+    let req10 = message_of_type(MC_GET_SYSTEM_PROPERTIES_REQ);
+    assert_eq!(decode_get_system_properties_request(&req10), Some(()));
+    assert_same_message(encode_get_system_properties_request(), req10);
+    let resp10 = message_of_type(MC_GET_SYSTEM_PROPERTIES_RESP);
+    let props10 = vec![(A_STRING.to_string(), A_STRING.to_string())];
+    assert_eq!(
+        decode_get_system_properties_response(&resp10),
+        Some(props10.clone())
+    );
+    assert_same_message(encode_get_system_properties_response(&props10), resp10);
+
+    // 11. MCGetTimedMemberState
+    let req11 = message_of_type(MC_GET_TIMED_MEMBER_STATE_REQ);
+    assert_eq!(decode_get_timed_member_state_request(&req11), Some(()));
+    assert_same_message(encode_get_timed_member_state_request(), req11);
+    let resp11 = message_of_type(MC_GET_TIMED_MEMBER_STATE_RESP);
+    assert_eq!(
+        decode_get_timed_member_state_response(&resp11).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_get_timed_member_state_response(A_STRING), resp11);
+
+    // 12. MCMatchMCConfig
+    let req12 = message_of_type(MC_MATCH_MC_CONFIG_REQ);
+    assert_eq!(
+        decode_match_mc_config_request(&req12).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_match_mc_config_request(A_STRING), req12);
+    let resp12 = message_of_type(MC_MATCH_MC_CONFIG_RESP);
+    assert_eq!(decode_match_mc_config_response(&resp12), Some(true));
+    assert_same_message(encode_match_mc_config_response(true), resp12);
+
+    // 13. MCApplyMCConfig
+    let req13 = message_of_type(MC_APPLY_MC_CONFIG_REQ);
+    let expected_apply = McApplyMcConfigRequest {
+        e_tag: A_STRING.into(),
+        client_bw_list_mode: AN_INT,
+        client_bw_list_entries: vec![McClientBwListEntry {
+            entry_type: 1,
+            value: A_STRING.into(),
+        }],
+    };
+    assert_eq!(
+        decode_apply_mc_config_request(&req13),
+        Some(expected_apply.clone())
+    );
+    assert_same_message(encode_apply_mc_config_request(&expected_apply), req13);
+    assert_same_message(
+        encode_apply_mc_config_response(),
+        message_of_type(MC_APPLY_MC_CONFIG_RESP),
+    );
+
+    // 14. MCGetClusterMetadata
+    let req14 = message_of_type(MC_GET_CLUSTER_METADATA_REQ);
+    assert_eq!(decode_get_cluster_metadata_request(&req14), Some(()));
+    assert_same_message(encode_get_cluster_metadata_request(), req14);
+    let resp14 = message_of_type(MC_GET_CLUSTER_METADATA_RESP);
+    let expected_meta = McClusterMetadataResponse {
+        current_state: A_BYTE,
+        member_version: A_STRING.into(),
+        jet_version: Some(A_STRING.into()),
+        cluster_time: A_LONG,
+        cluster_id: Some(A_UUID),
+    };
+    assert_eq!(
+        decode_get_cluster_metadata_response(&resp14),
+        Some(expected_meta.clone())
+    );
+    assert_same_message(encode_get_cluster_metadata_response(&expected_meta), resp14);
+
+    // 15. MCShutdownCluster
+    let req15 = message_of_type(MC_SHUTDOWN_CLUSTER_REQ);
+    assert_eq!(decode_shutdown_cluster_request(&req15), Some(()));
+    assert_same_message(encode_shutdown_cluster_request(), req15);
+    assert_same_message(
+        encode_shutdown_cluster_response(),
+        message_of_type(MC_SHUTDOWN_CLUSTER_RESP),
+    );
+
+    // 16. MCChangeClusterVersion
+    let req16 = message_of_type(MC_CHANGE_CLUSTER_VERSION_REQ);
+    assert_eq!(
+        decode_change_cluster_version_request(&req16),
+        Some((A_BYTE, A_BYTE))
+    );
+    assert_same_message(encode_change_cluster_version_request(A_BYTE, A_BYTE), req16);
+    assert_same_message(
+        encode_change_cluster_version_response(),
+        message_of_type(MC_CHANGE_CLUSTER_VERSION_RESP),
+    );
+
+    // 17. MCRunScript
+    let req17 = message_of_type(MC_RUN_SCRIPT_REQ);
+    assert_eq!(
+        decode_run_script_request(&req17),
+        Some((A_STRING.into(), A_STRING.into()))
+    );
+    assert_same_message(encode_run_script_request(A_STRING, A_STRING), req17);
+    let resp17 = message_of_type(MC_RUN_SCRIPT_RESP);
+    assert_eq!(
+        decode_run_script_response(&resp17),
+        Some(Some(A_STRING.into()))
+    );
+    assert_same_message(encode_run_script_response(Some(A_STRING)), resp17);
+
+    // 18. MCRunConsoleCommand
+    let req18 = message_of_type(MC_RUN_CONSOLE_COMMAND_REQ);
+    assert_eq!(
+        decode_run_console_command_request(&req18),
+        Some((Some(A_STRING.into()), A_STRING.into()))
+    );
+    assert_same_message(
+        encode_run_console_command_request(Some(A_STRING), A_STRING),
+        req18,
+    );
+    let resp18 = message_of_type(MC_RUN_CONSOLE_COMMAND_RESP);
+    assert_eq!(
+        decode_run_console_command_response(&resp18),
+        Some(Some(A_STRING.into()))
+    );
+    assert_same_message(encode_run_console_command_response(Some(A_STRING)), resp18);
+
+    // 19. MCChangeWanReplicationState
+    let req19 = message_of_type(MC_CHANGE_WAN_REPLICATION_STATE_REQ);
+    assert_eq!(
+        decode_change_wan_replication_state_request(&req19),
+        Some((A_STRING.into(), A_STRING.into(), A_BYTE))
+    );
+    assert_same_message(
+        encode_change_wan_replication_state_request(A_STRING, A_STRING, A_BYTE),
+        req19,
+    );
+    assert_same_message(
+        encode_change_wan_replication_state_response(),
+        message_of_type(MC_CHANGE_WAN_REPLICATION_STATE_RESP),
+    );
+
+    // 20. MCClearWanQueues
+    let req20 = message_of_type(MC_CLEAR_WAN_QUEUES_REQ);
+    assert_eq!(
+        decode_clear_wan_queues_request(&req20),
+        Some((A_STRING.into(), A_STRING.into()))
+    );
+    assert_same_message(encode_clear_wan_queues_request(A_STRING, A_STRING), req20);
+    assert_same_message(
+        encode_clear_wan_queues_response(),
+        message_of_type(MC_CLEAR_WAN_QUEUES_RESP),
+    );
+
+    // 21. MCAddWanBatchPublisherConfig
+    let req21 = message_of_type(MC_ADD_WAN_BATCH_PUBLISHER_CONFIG_REQ);
+    let expected_wan_pub = McAddWanBatchPublisherConfigRequest {
+        name: A_STRING.into(),
+        target_cluster: A_STRING.into(),
+        publisher_id: Some(A_STRING.into()),
+        endpoints: A_STRING.into(),
+        queue_capacity: AN_INT,
+        batch_size: AN_INT,
+        batch_max_delay_millis: AN_INT,
+        response_timeout_millis: AN_INT,
+        ack_type: AN_INT,
+        queue_full_behavior: AN_INT,
+        consistency_check_strategy: Some(A_BYTE),
+    };
+    assert_eq!(
+        decode_add_wan_batch_publisher_config_request(&req21),
+        Some(expected_wan_pub.clone())
+    );
+    assert_same_message(
+        encode_add_wan_batch_publisher_config_request(&expected_wan_pub),
+        req21,
+    );
+    let resp21 = message_of_type(MC_ADD_WAN_BATCH_PUBLISHER_CONFIG_RESP);
+    let s_list = vec![A_STRING.to_string()];
+    assert_eq!(
+        decode_add_wan_batch_publisher_config_response(&resp21),
+        Some((s_list.clone(), s_list.clone()))
+    );
+    assert_same_message(
+        encode_add_wan_batch_publisher_config_response(&s_list, &s_list),
+        resp21,
+    );
+
+    // 22. MCWanSyncMap
+    let req22 = message_of_type(MC_WAN_SYNC_MAP_REQ);
+    assert_eq!(
+        decode_wan_sync_map_request(&req22),
+        Some((
+            A_STRING.into(),
+            A_STRING.into(),
+            AN_INT,
+            Some(A_STRING.into())
+        ))
+    );
+    assert_same_message(
+        encode_wan_sync_map_request(A_STRING, A_STRING, AN_INT, Some(A_STRING)),
+        req22,
+    );
+    let resp22 = message_of_type(MC_WAN_SYNC_MAP_RESP);
+    assert_eq!(decode_wan_sync_map_response(&resp22), Some(Some(A_UUID)));
+    assert_same_message(encode_wan_sync_map_response(Some(A_UUID)), resp22);
+
+    // 23. MCCheckWanConsistency
+    let req23 = message_of_type(MC_CHECK_WAN_CONSISTENCY_REQ);
+    assert_eq!(
+        decode_check_wan_consistency_request(&req23),
+        Some((A_STRING.into(), A_STRING.into(), A_STRING.into()))
+    );
+    assert_same_message(
+        encode_check_wan_consistency_request(A_STRING, A_STRING, A_STRING),
+        req23,
+    );
+    let resp23 = message_of_type(MC_CHECK_WAN_CONSISTENCY_RESP);
+    assert_eq!(
+        decode_check_wan_consistency_response(&resp23),
+        Some(Some(A_UUID))
+    );
+    assert_same_message(encode_check_wan_consistency_response(Some(A_UUID)), resp23);
+
+    // 24. MCPollMCEvents
+    let req24 = message_of_type(MC_POLL_MC_EVENTS_REQ);
+    assert_eq!(decode_poll_mc_events_request(&req24), Some(()));
+    assert_same_message(encode_poll_mc_events_request(), req24);
+    let resp24 = message_of_type(MC_POLL_MC_EVENTS_RESP);
+    let events24 = vec![McEvent {
+        timestamp: A_LONG,
+        event_type: AN_INT,
+        data_json: A_STRING.into(),
+    }];
+    assert_eq!(
+        decode_poll_mc_events_response(&resp24),
+        Some(events24.clone())
+    );
+    assert_same_message(encode_poll_mc_events_response(&events24), resp24);
+
+    // 25. MCGetCPMembers
+    let req25 = message_of_type(MC_GET_CP_MEMBERS_REQ);
+    assert_eq!(decode_get_cp_members_request(&req25), Some(()));
+    assert_same_message(encode_get_cp_members_request(), req25);
+    let resp25 = message_of_type(MC_GET_CP_MEMBERS_RESP);
+    let pairs25 = vec![(Some(A_UUID), Some(A_UUID))];
+    assert_eq!(
+        decode_get_cp_members_response(&resp25),
+        Some(pairs25.clone())
+    );
+    assert_same_message(encode_get_cp_members_response(&pairs25), resp25);
+
+    // 26. MCPromoteToCPMember
+    let req26 = message_of_type(MC_PROMOTE_TO_CP_MEMBER_REQ);
+    assert_eq!(decode_promote_to_cp_member_request(&req26), Some(()));
+    assert_same_message(encode_promote_to_cp_member_request(), req26);
+    assert_same_message(
+        encode_promote_to_cp_member_response(),
+        message_of_type(MC_PROMOTE_TO_CP_MEMBER_RESP),
+    );
+
+    // 27. MCRemoveCPMember
+    let req27 = message_of_type(MC_REMOVE_CP_MEMBER_REQ);
+    assert_eq!(decode_remove_cp_member_request(&req27), Some(Some(A_UUID)));
+    assert_same_message(encode_remove_cp_member_request(Some(A_UUID)), req27);
+    assert_same_message(
+        encode_remove_cp_member_response(),
+        message_of_type(MC_REMOVE_CP_MEMBER_RESP),
+    );
+
+    // 28. MCResetCPSubsystem
+    let req28 = message_of_type(MC_RESET_CP_SUBSYSTEM_REQ);
+    assert_eq!(decode_reset_cp_subsystem_request(&req28), Some(()));
+    assert_same_message(encode_reset_cp_subsystem_request(), req28);
+    assert_same_message(
+        encode_reset_cp_subsystem_response(),
+        message_of_type(MC_RESET_CP_SUBSYSTEM_RESP),
+    );
+
+    // 29. MCTriggerPartialStart
+    let req29 = message_of_type(MC_TRIGGER_PARTIAL_START_REQ);
+    assert_eq!(decode_trigger_partial_start_request(&req29), Some(()));
+    assert_same_message(encode_trigger_partial_start_request(), req29);
+    let resp29 = message_of_type(MC_TRIGGER_PARTIAL_START_RESP);
+    assert_eq!(decode_trigger_partial_start_response(&resp29), Some(true));
+    assert_same_message(encode_trigger_partial_start_response(true), resp29);
+
+    // 30. MCTriggerForceStart
+    let req30 = message_of_type(MC_TRIGGER_FORCE_START_REQ);
+    assert_eq!(decode_trigger_force_start_request(&req30), Some(()));
+    assert_same_message(encode_trigger_force_start_request(), req30);
+    let resp30 = message_of_type(MC_TRIGGER_FORCE_START_RESP);
+    assert_eq!(decode_trigger_force_start_response(&resp30), Some(true));
+    assert_same_message(encode_trigger_force_start_response(true), resp30);
+
+    // 31. MCTriggerHotRestartBackup
+    let req31 = message_of_type(MC_TRIGGER_HOT_RESTART_BACKUP_REQ);
+    assert_eq!(decode_trigger_hot_restart_backup_request(&req31), Some(()));
+    assert_same_message(encode_trigger_hot_restart_backup_request(), req31);
+    assert_same_message(
+        encode_trigger_hot_restart_backup_response(),
+        message_of_type(MC_TRIGGER_HOT_RESTART_BACKUP_RESP),
+    );
+
+    // 32. MCInterruptHotRestartBackup
+    let req32 = message_of_type(MC_INTERRUPT_HOT_RESTART_BACKUP_REQ);
+    assert_eq!(
+        decode_interrupt_hot_restart_backup_request(&req32),
+        Some(())
+    );
+    assert_same_message(encode_interrupt_hot_restart_backup_request(), req32);
+    assert_same_message(
+        encode_interrupt_hot_restart_backup_response(),
+        message_of_type(MC_INTERRUPT_HOT_RESTART_BACKUP_RESP),
+    );
+
+    // 33. MCResetQueueAgeStatistics
+    let req33 = message_of_type(MC_RESET_QUEUE_AGE_STATISTICS_REQ);
+    assert_eq!(
+        decode_reset_queue_age_statistics_request(&req33).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_reset_queue_age_statistics_request(A_STRING), req33);
+    assert_same_message(
+        encode_reset_queue_age_statistics_response(),
+        message_of_type(MC_RESET_QUEUE_AGE_STATISTICS_RESP),
+    );
+
+    // 34. MCReloadConfig
+    let req34 = message_of_type(MC_RELOAD_CONFIG_REQ);
+    assert_eq!(decode_reload_config_request(&req34), Some(()));
+    assert_same_message(encode_reload_config_request(), req34);
+    let resp34 = message_of_type(MC_RELOAD_CONFIG_RESP);
+    assert_eq!(decode_reload_config_response(&resp34), Some(Some(A_UUID)));
+    assert_same_message(encode_reload_config_response(Some(A_UUID)), resp34);
+
+    // 35. MCUpdateConfig
+    let req35 = message_of_type(MC_UPDATE_CONFIG_REQ);
+    assert_eq!(
+        decode_update_config_request(&req35).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_update_config_request(A_STRING), req35);
+    let resp35 = message_of_type(MC_UPDATE_CONFIG_RESP);
+    assert_eq!(decode_update_config_response(&resp35), Some(Some(A_UUID)));
+    assert_same_message(encode_update_config_response(Some(A_UUID)), resp35);
+
+    // 36. MCForceCloseCPSession
+    let req36 = message_of_type(MC_FORCE_CLOSE_CP_SESSION_REQ);
+    assert_eq!(
+        decode_force_close_cp_session_request(&req36),
+        Some((A_STRING.into(), A_LONG))
+    );
+    assert_same_message(
+        encode_force_close_cp_session_request(A_STRING, A_LONG),
+        req36,
+    );
+    let resp36 = message_of_type(MC_FORCE_CLOSE_CP_SESSION_RESP);
+    assert_eq!(decode_force_close_cp_session_response(&resp36), Some(true));
+    assert_same_message(encode_force_close_cp_session_response(true), resp36);
+
+    // 37. MCDemoteDataMember
+    let req37 = message_of_type(MC_DEMOTE_DATA_MEMBER_REQ);
+    assert_eq!(decode_demote_data_member_request(&req37), Some(()));
+    assert_same_message(encode_demote_data_member_request(), req37);
+    assert_same_message(
+        encode_demote_data_member_response(),
+        message_of_type(MC_DEMOTE_DATA_MEMBER_RESP),
+    );
+
+    // 38. MCOp38GetClusterName
+    let req38 = message_of_type(MC_OP38_GET_CLUSTER_NAME_REQ);
+    assert_eq!(decode_op38_get_cluster_name_request(&req38), Some(()));
+    assert_same_message(encode_op38_get_cluster_name_request(), req38);
+    let resp38 = message_of_type(MC_OP38_GET_CLUSTER_NAME_RESP);
+    assert_eq!(
+        decode_op38_get_cluster_name_response(&resp38).as_deref(),
+        Some(A_STRING)
+    );
+    assert_same_message(encode_op38_get_cluster_name_response(A_STRING), resp38);
+
+    // 39. MCUpdateDiagnosticsConfig
+    let diag_cfg = McDiagnosticsConfig {
+        enabled: true,
+        include_epoch_time: true,
+        max_rolled_file_size_mb: A_FLOAT,
+        max_rolled_file_count: AN_INT,
+        auto_off_duration_minutes: AN_INT,
+        file_name_prefix: Some(A_STRING.into()),
+        output_type: A_STRING.into(),
+        log_directory: Some(A_STRING.into()),
+        properties: vec![(A_STRING.into(), A_STRING.into())],
+    };
+    let req39 = message_of_type(MC_UPDATE_DIAGNOSTICS_CONFIG_REQ);
+    assert_eq!(
+        decode_update_diagnostics_config_request(&req39),
+        Some(diag_cfg.clone())
+    );
+    assert_same_message(encode_update_diagnostics_config_request(&diag_cfg), req39);
+    assert_same_message(
+        encode_update_diagnostics_config_response(),
+        message_of_type(MC_UPDATE_DIAGNOSTICS_CONFIG_RESP),
+    );
+
+    // 40. MCGetDiagnosticsConfig
+    let req40 = message_of_type(MC_GET_DIAGNOSTICS_CONFIG_REQ);
+    assert_eq!(decode_get_diagnostics_config_request(&req40), Some(()));
+    assert_same_message(encode_get_diagnostics_config_request(), req40);
+    let resp40 = message_of_type(MC_GET_DIAGNOSTICS_CONFIG_RESP);
+    let expected_diag_resp = McDiagnosticsConfigResponse {
+        config: diag_cfg,
+        is_configured: true,
+    };
+    assert_eq!(
+        decode_get_diagnostics_config_response(&resp40),
+        Some(expected_diag_resp.clone())
+    );
+    assert_same_message(
+        encode_get_diagnostics_config_response(&expected_diag_resp),
+        resp40,
+    );
+}

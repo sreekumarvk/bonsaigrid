@@ -426,16 +426,32 @@ fn inbound_loop(
     tls: Option<MemberTls>,
     token: Option<String>,
     stop: Arc<AtomicBool>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 ) {
     let l = match TcpListener::bind(("0.0.0.0", listen)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("WAN inbound bind :{listen} failed: {e}");
+            if let Some(ref m) = metrics {
+                m.inc_wan_errors();
+            }
+            crate::logging::log_error!(
+                "server::wan",
+                "WAN inbound bind failed",
+                port = listen,
+                err = %e,
+            );
             return;
         }
     };
     if let Err(e) = l.set_nonblocking(true) {
-        eprintln!("WAN inbound set_nonblocking failed: {e}");
+        if let Some(ref m) = metrics {
+            m.inc_wan_errors();
+        }
+        crate::logging::log_error!(
+            "server::wan",
+            "WAN inbound set_nonblocking failed",
+            err = %e,
+        );
         return;
     }
     let active = Arc::new(AtomicUsize::new(0));
@@ -566,6 +582,7 @@ fn drain_rx_into_queue(
     rx: &mut spsc::MpscConsumer<WanRecord>,
     q: &mut WanQueue,
     cfg: &WanConfig,
+    metrics: Option<&crate::metrics::Metrics>,
 ) -> bool {
     let mut appended = false;
     while let Some(r) = rx.pop() {
@@ -574,24 +591,52 @@ fn drain_rx_into_queue(
                 Backpressure::Throw => break,
                 Backpressure::DropOldest => {
                     if let Err(e) = q.drop_oldest_for_limit(cfg.queue_bytes) {
-                        eprintln!("WAN drop_oldest failed: {e}");
+                        if let Some(m) = metrics {
+                            m.inc_wan_errors();
+                        }
+                        crate::logging::log_error!(
+                            "server::wan",
+                            "WAN drop_oldest failed",
+                            err = %e,
+                        );
                         break;
                     }
                 }
             }
         }
         if let Err(e) = q.append_buffered(&r) {
-            eprintln!("WAN append failed: {e}");
+            if let Some(m) = metrics {
+                m.inc_wan_errors();
+            }
+            crate::logging::log_error!("server::wan", "WAN append failed", err = %e);
             break;
         }
         appended = true;
     }
     if appended {
         if let Err(e) = q.sync() {
-            eprintln!("WAN sync failed: {e}");
+            if let Some(m) = metrics {
+                m.inc_wan_errors();
+            }
+            crate::logging::log_error!("server::wan", "WAN sync failed", err = %e);
         }
     }
     appended
+}
+
+fn publish_wan_metrics(
+    metrics: Option<&crate::metrics::Metrics>,
+    q: &WanQueue,
+    targets: &[String],
+) {
+    let Some(m) = metrics else {
+        return;
+    };
+    let mut lag = Vec::with_capacity(targets.len());
+    for t in targets {
+        lag.push((t.clone(), q.target_lag(t) as u64));
+    }
+    m.update_wan(q.len() as u64, q.bytes(), lag);
 }
 
 /// Spawn the WAN threads (inbound listener + outbound drain/ship). Owns all WAN
@@ -609,9 +654,22 @@ pub fn spawn_wan(
 pub fn spawn_wan_with_shutdown(
     dir: PathBuf,
     store: Arc<Store>,
+    rx: spsc::MpscConsumer<WanRecord>,
+    cfg: WanConfig,
+    shutdown_timeout_ms: u64,
+) -> (std::thread::JoinHandle<()>, WanShutdownHandle) {
+    spawn_wan_with_metrics(dir, store, rx, cfg, shutdown_timeout_ms, None)
+}
+
+/// Spawn the WAN threads with a [`WanShutdownHandle`] and optional [`Metrics`]
+/// registry recording queued records/bytes, per-target lag, shipped batches, and errors.
+pub fn spawn_wan_with_metrics(
+    dir: PathBuf,
+    store: Arc<Store>,
     mut rx: spsc::MpscConsumer<WanRecord>,
     cfg: WanConfig,
     shutdown_timeout_ms: u64,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 ) -> (std::thread::JoinHandle<()>, WanShutdownHandle) {
     let stop = Arc::new(AtomicBool::new(false));
     let in_store = store.clone();
@@ -619,8 +677,10 @@ pub fn spawn_wan_with_shutdown(
     let in_tls = cfg.tls.clone();
     let in_token = cfg.token.clone();
     let in_stop = stop.clone();
-    let inbound_jh =
-        std::thread::spawn(move || inbound_loop(listen, in_store, in_tls, in_token, in_stop));
+    let in_metrics = metrics.clone();
+    let inbound_jh = std::thread::spawn(move || {
+        inbound_loop(listen, in_store, in_tls, in_token, in_stop, in_metrics);
+    });
     let handle = WanShutdownHandle {
         stop: stop.clone(),
         inbound_handle: Arc::new(Mutex::new(Some(inbound_jh))),
@@ -629,23 +689,40 @@ pub fn spawn_wan_with_shutdown(
     // Outbound drain + ship loop.
     let outbound_jh = std::thread::spawn(move || {
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("WAN dir create {} failed: {e}", dir.display());
+            if let Some(ref m) = metrics {
+                m.inc_wan_errors();
+            }
+            crate::logging::log_error!(
+                "server::wan",
+                "WAN dir create failed",
+                dir = %dir.display(),
+                err = %e,
+            );
             return;
         }
         let mut q = match WanQueue::open(&dir) {
             Ok(q) => q,
             Err(e) => {
-                eprintln!("WAN queue open {} failed: {e}", dir.display());
+                if let Some(ref m) = metrics {
+                    m.inc_wan_errors();
+                }
+                crate::logging::log_error!(
+                    "server::wan",
+                    "WAN queue open failed",
+                    dir = %dir.display(),
+                    err = %e,
+                );
                 return;
             }
         };
         // Register active targets and prune removed targets.
         q.set_targets(&cfg.targets);
+        publish_wan_metrics(metrics.as_deref(), &q, &cfg.targets);
         let mut conns: HashMap<String, WanStream> = HashMap::new();
 
         loop {
             // Drain captured records into the durable queue, batching fsync per tick.
-            drain_rx_into_queue(&mut rx, &mut q, &cfg);
+            drain_rx_into_queue(&mut rx, &mut q, &cfg, metrics.as_deref());
 
             // Ship each target its own unacked tail over persistent pooled connections.
             let batch_limit = cfg.batch.max(1);
@@ -658,19 +735,30 @@ pub fn spawn_wan_with_shutdown(
                             Ok(s) => {
                                 conns.insert(t.clone(), s);
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                if let Some(ref m) = metrics {
+                                    m.inc_wan_errors();
+                                }
+                                break;
+                            }
                         }
                     }
                     let stream = conns.get_mut(t).unwrap();
                     match ship_batch_on(stream, &wire_bytes) {
                         Ok(acked_seq) => {
                             let _ = q.ack_target(t, acked_seq);
+                            if let Some(ref m) = metrics {
+                                m.inc_wan_shipped_batches();
+                            }
                             sent_up_to = sent_up_to.max(up_to);
                             if acked_seq < up_to {
                                 break;
                             }
                         }
                         Err(_) => {
+                            if let Some(ref m) = metrics {
+                                m.inc_wan_errors();
+                            }
                             conns.remove(t);
                             break;
                         }
@@ -686,13 +774,17 @@ pub fn spawn_wan_with_shutdown(
 
             // Compact records confirmed by every target out of memory + the log.
             if let Err(e) = q.reclaim() {
-                eprintln!("WAN reclaim failed: {e}");
+                if let Some(ref m) = metrics {
+                    m.inc_wan_errors();
+                }
+                crate::logging::log_error!("server::wan", "WAN reclaim failed", err = %e);
             }
+            publish_wan_metrics(metrics.as_deref(), &q, &cfg.targets);
 
             if stop.load(Ordering::Acquire) {
                 let deadline = Instant::now() + Duration::from_millis(shutdown_timeout_ms.max(1));
                 loop {
-                    let appended = drain_rx_into_queue(&mut rx, &mut q, &cfg);
+                    let appended = drain_rx_into_queue(&mut rx, &mut q, &cfg, metrics.as_deref());
                     let mut any_progress = false;
                     for t in &cfg.targets {
                         let now = Instant::now();
@@ -721,7 +813,12 @@ pub fn spawn_wan_with_shutdown(
                                     Ok(s) => {
                                         conns.insert(t.clone(), s);
                                     }
-                                    Err(_) => break,
+                                    Err(_) => {
+                                        if let Some(ref m) = metrics {
+                                            m.inc_wan_errors();
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                             let stream = conns.get_mut(t).unwrap();
@@ -730,6 +827,9 @@ pub fn spawn_wan_with_shutdown(
                             match ship_batch_on(stream, &wire_bytes) {
                                 Ok(acked_seq) => {
                                     let _ = q.ack_target(t, acked_seq);
+                                    if let Some(ref m) = metrics {
+                                        m.inc_wan_shipped_batches();
+                                    }
                                     sent_up_to = sent_up_to.max(up_to);
                                     any_progress = true;
                                     if acked_seq < up_to {
@@ -737,6 +837,9 @@ pub fn spawn_wan_with_shutdown(
                                     }
                                 }
                                 Err(_) => {
+                                    if let Some(ref m) = metrics {
+                                        m.inc_wan_errors();
+                                    }
                                     conns.remove(t);
                                     break;
                                 }
@@ -744,8 +847,12 @@ pub fn spawn_wan_with_shutdown(
                         }
                     }
                     if let Err(e) = q.reclaim() {
-                        eprintln!("WAN reclaim failed: {e}");
+                        if let Some(ref m) = metrics {
+                            m.inc_wan_errors();
+                        }
+                        crate::logging::log_error!("server::wan", "WAN reclaim failed", err = %e);
                     }
+                    publish_wan_metrics(metrics.as_deref(), &q, &cfg.targets);
                     if !appended && q.is_empty() {
                         return;
                     }
@@ -1048,6 +1155,73 @@ mod tests {
 
         let q = WanQueue::open(&dir).unwrap();
         assert_eq!(q.unacked_for(&format!("127.0.0.1:{dead_port}")).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_with_metrics_tracks_shipped_batches_and_target_lag() {
+        let dir =
+            std::env::temp_dir().join(format!("bonsai-wan-unit-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pa = free_port();
+        let pb = free_port();
+
+        let store_b = Arc::new(Store::new());
+        let (_pub_b, rx_b) = wan::WanPublisher::channel(1024);
+        let (out_b, handle_b) = spawn_wan_with_shutdown(
+            dir.join("b"),
+            store_b,
+            rx_b,
+            WanConfig {
+                targets: Vec::new(),
+                listen: pb,
+                batch: 64,
+                queue_bytes: 16 * 1024 * 1024,
+                backpressure: Backpressure::Throw,
+                poll_ms: 20,
+                tls: None,
+                token: None,
+            },
+            2000,
+        );
+        std::thread::sleep(Duration::from_millis(80));
+
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+        let store_a = Arc::new(Store::new());
+        let (pub_a, rx_a) = wan::WanPublisher::channel(1024);
+        store_a.set_wan_sink(Arc::new(pub_a));
+        let target = format!("127.0.0.1:{pb}");
+        let (out_a, handle_a) = spawn_wan_with_metrics(
+            dir.join("a"),
+            store_a.clone(),
+            rx_a,
+            WanConfig {
+                targets: vec![target.clone()],
+                listen: pa,
+                batch: 64,
+                queue_bytes: 16 * 1024 * 1024,
+                backpressure: Backpressure::Throw,
+                poll_ms: 20,
+                tls: None,
+                token: None,
+            },
+            3000,
+            Some(metrics.clone()),
+        );
+
+        store_a.put("m", b"k1".to_vec(), b"v1".to_vec());
+        handle_a.request_shutdown();
+        out_a.join().unwrap();
+        handle_a.join_inbound();
+
+        let ws = metrics.wan_snapshot();
+        assert!(ws.shipped_batches_total >= 1);
+        assert_eq!(ws.queued_records, 0);
+        assert_eq!(ws.target_ack_lag, vec![(target, 0)]);
+
+        handle_b.request_shutdown();
+        out_b.join().unwrap();
+        handle_b.join_inbound();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

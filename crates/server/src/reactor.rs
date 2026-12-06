@@ -202,6 +202,8 @@ pub trait AuthOffload {
     fn drain_completions(&mut self, on_done: &mut dyn FnMut(u64, Vec<u8>));
 }
 
+pub type HttpBodyHandler = dyn Fn(&str, &str, Option<&str>, &[u8]) -> (u16, &'static str, String);
+
 /// Configuration for [`run_ex`]. Construct via [`ReactorConfig::new`] so
 /// closure lifetimes infer cleanly, then attach optional TLS, broker, and auth offload.
 pub struct ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick> {
@@ -218,6 +220,8 @@ pub struct ReactorConfig<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick> {
     pub shutdown_flag: Option<Arc<AtomicBool>>,
     pub inflight_deferred: Option<Arc<AtomicUsize>>,
     pub shutdown_drain_ms: u64,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    pub http_body: Option<Box<HttpBodyHandler>>,
 }
 
 impl<FDisp, FHttp, FMc, FResp, FDrain, FClose, FTick>
@@ -254,6 +258,8 @@ where
             shutdown_flag: None,
             inflight_deferred: None,
             shutdown_drain_ms: 5000,
+            metrics: None,
+            http_body: None,
         }
     }
 
@@ -284,6 +290,19 @@ where
 
     pub fn with_shutdown_drain_ms(mut self, drain_ms: u64) -> Self {
         self.shutdown_drain_ms = drain_ms.max(1);
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Option<Arc<crate::metrics::Metrics>>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    pub fn with_http_body<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str, &str, Option<&str>, &[u8]) -> (u16, &'static str, String) + 'static,
+    {
+        self.http_body = Some(Box::new(handler));
         self
     }
 }
@@ -422,6 +441,7 @@ pub fn run(
 struct DispatchHooks<'a, FDisp, FHttp, FMc, FResp, FDrain> {
     dispatch: &'a mut FDisp,
     http: &'a FHttp,
+    http_body: Option<&'a HttpBodyHandler>,
     memcache: &'a mut FMc,
     resp: &'a mut FResp,
     drain_events: &'a FDrain,
@@ -556,6 +576,9 @@ where
                     if let Some(c) = slot.take() {
                         conn_slots.remove(&c.conn_id);
                         (cfg.on_close)(c.conn_id);
+                        if let Some(m) = cfg.metrics.as_ref() {
+                            m.conn_closed();
+                        }
                         unsafe { libc::close(c.fd) };
                         retired_conns.push(c);
                     }
@@ -666,6 +689,9 @@ where
                                     }
                                 };
                                 conn_slots.insert(cid, id);
+                                if let Some(m) = cfg.metrics.as_ref() {
+                                    m.conn_accepted();
+                                }
                                 arm_recv(&mut conns, id, &mut pending);
                             }
                             Err(_) => {
@@ -684,9 +710,17 @@ where
                 continue;
             }
 
+            let metrics_ref = cfg.metrics.as_deref();
             match op {
                 OP_CANCEL => {
-                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        metrics_ref,
+                        id,
+                    );
                 }
                 OP_SEND => {
                     {
@@ -694,13 +728,21 @@ where
                         c.inflight_send = c.inflight_send.saturating_sub(1);
                     }
                     if conns[id].as_ref().unwrap().closing {
-                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                        maybe_reap(
+                            &mut conns,
+                            &mut conn_slots,
+                            &mut free,
+                            &cfg.on_close,
+                            metrics_ref,
+                            id,
+                        );
                         continue;
                     }
                     if on_send(&mut conns, id, res, &mut pending) {
                         let mut hooks = DispatchHooks {
                             dispatch: &mut cfg.dispatch,
                             http: &cfg.http,
+                            http_body: cfg.http_body.as_deref(),
                             memcache: &mut cfg.memcache,
                             resp: &mut cfg.resp,
                             drain_events: &cfg.drain_events,
@@ -710,7 +752,14 @@ where
                         };
                         process_acc(&mut conns, id, &mut pending, &mut hooks);
                     }
-                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        metrics_ref,
+                        id,
+                    );
                 }
                 OP_RECV => {
                     {
@@ -718,12 +767,20 @@ where
                         c.inflight_recv = c.inflight_recv.saturating_sub(1);
                     }
                     if conns[id].as_ref().unwrap().closing {
-                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                        maybe_reap(
+                            &mut conns,
+                            &mut conn_slots,
+                            &mut free,
+                            &cfg.on_close,
+                            metrics_ref,
+                            id,
+                        );
                         continue;
                     }
                     let mut hooks = DispatchHooks {
                         dispatch: &mut cfg.dispatch,
                         http: &cfg.http,
+                        http_body: cfg.http_body.as_deref(),
                         memcache: &mut cfg.memcache,
                         resp: &mut cfg.resp,
                         drain_events: &cfg.drain_events,
@@ -732,7 +789,14 @@ where
                         auth_offload: &mut cfg.auth_offload,
                     };
                     on_recv(&mut conns, id, res, &mut pending, &mut hooks);
-                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        metrics_ref,
+                        id,
+                    );
                 }
                 _ => {}
             }
@@ -769,6 +833,7 @@ where
                                 let mut hooks = DispatchHooks {
                                     dispatch: &mut cfg.dispatch,
                                     http: &cfg.http,
+                                    http_body: cfg.http_body.as_deref(),
                                     memcache: &mut cfg.memcache,
                                     resp: &mut cfg.resp,
                                     drain_events: &cfg.drain_events,
@@ -780,7 +845,14 @@ where
                             }
                         }
                     }
-                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        cfg.metrics.as_deref(),
+                        id,
+                    );
                 }
             }
         }
@@ -811,7 +883,14 @@ where
                 };
                 if failed {
                     start_close(&mut conns, id, &mut pending);
-                    maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                    maybe_reap(
+                        &mut conns,
+                        &mut conn_slots,
+                        &mut free,
+                        &cfg.on_close,
+                        cfg.metrics.as_deref(),
+                        id,
+                    );
                 } else {
                     maybe_arm_send(&mut conns, id, &mut pending);
                 }
@@ -836,7 +915,14 @@ where
                     });
                     if idle {
                         start_close(&mut conns, id, &mut pending);
-                        maybe_reap(&mut conns, &mut conn_slots, &mut free, &cfg.on_close, id);
+                        maybe_reap(
+                            &mut conns,
+                            &mut conn_slots,
+                            &mut free,
+                            &cfg.on_close,
+                            cfg.metrics.as_deref(),
+                            id,
+                        );
                     }
                 }
             }
@@ -852,6 +938,9 @@ where
                     if let Some(c) = slot.take() {
                         conn_slots.remove(&c.conn_id);
                         (cfg.on_close)(c.conn_id);
+                        if let Some(m) = cfg.metrics.as_ref() {
+                            m.conn_closed();
+                        }
                         unsafe { libc::close(c.fd) };
                         retired_conns.push(c);
                     }
@@ -935,6 +1024,7 @@ fn maybe_reap(
     conn_slots: &mut HashMap<u64, usize>,
     free: &mut Vec<usize>,
     on_close: &impl Fn(u64),
+    metrics: Option<&crate::metrics::Metrics>,
     id: usize,
 ) {
     let ready = conns
@@ -945,6 +1035,9 @@ fn maybe_reap(
         if let Some(c) = conns[id].take() {
             conn_slots.remove(&c.conn_id);
             on_close(c.conn_id);
+            if let Some(m) = metrics {
+                m.conn_closed();
+            }
             unsafe { libc::close(c.fd) };
         }
         free.push(id);
@@ -1071,17 +1164,50 @@ fn process_acc<FDisp, FHttp, FMc, FResp, FDrain>(
                     }
                     return;
                 }
-                let (method, path, auth_header) = parse_http_request(&c.acc[..pos]);
-                let (status, ctype, body) = (hooks.http)(&method, &path, auth_header.as_deref());
-                write_http_response(c.reply_buf(), status, ctype, &body);
-                c.acc.clear();
-                c.http_scan_pos = 0;
-                shrink_if_needed(&mut c.acc);
-                c.close_after_flush = true; // HTTP/1.0-style: one request per connection
-                if !c.seal_plain_out() || c.out_exceeded() {
-                    start_close(conns, id, pending);
-                } else {
-                    maybe_arm_send(conns, id, pending);
+                match parse_http_request_headers(&c.acc[..pos]) {
+                    Err((status, msg)) => {
+                        write_http_response(c.reply_buf(), status, "text/plain", msg);
+                        c.acc.clear();
+                        c.http_scan_pos = 0;
+                        shrink_if_needed(&mut c.acc);
+                        c.close_after_flush = true;
+                        if !c.seal_plain_out() || c.out_exceeded() {
+                            start_close(conns, id, pending);
+                        } else {
+                            maybe_arm_send(conns, id, pending);
+                        }
+                    }
+                    Ok(req_hdr) => {
+                        let total_len = pos + 4 + req_hdr.content_length;
+                        if c.acc.len() < total_len {
+                            // Keep scan cursor at `pos` so subsequent recv finds `\r\n\r\n`
+                            // instead of overflowing into 431.
+                            c.http_scan_pos = pos;
+                            arm_recv(conns, id, pending);
+                            return;
+                        }
+                        let req_body = &c.acc[pos + 4..total_len];
+                        let (status, ctype, body) = if let Some(hb) = hooks.http_body {
+                            (hb)(
+                                &req_hdr.method,
+                                &req_hdr.path,
+                                req_hdr.auth.as_deref(),
+                                req_body,
+                            )
+                        } else {
+                            (hooks.http)(&req_hdr.method, &req_hdr.path, req_hdr.auth.as_deref())
+                        };
+                        write_http_response(c.reply_buf(), status, ctype, &body);
+                        c.acc.clear();
+                        c.http_scan_pos = 0;
+                        shrink_if_needed(&mut c.acc);
+                        c.close_after_flush = true; // HTTP/1.0-style: one request per connection
+                        if !c.seal_plain_out() || c.out_exceeded() {
+                            start_close(conns, id, pending);
+                        } else {
+                            maybe_arm_send(conns, id, pending);
+                        }
+                    }
                 }
             } else if c.acc.len() > MAX_HTTP_BUF {
                 write_http_response(
@@ -1474,8 +1600,16 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Extract `(method, request_target, authorization_header)` from HTTP headers.
-fn parse_http_request(headers: &[u8]) -> (String, String, Option<String>) {
+struct HttpParsedHeaders {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    content_length: usize,
+}
+
+/// Extract `(method, request_target, authorization_header, content_length)` from HTTP headers.
+/// Rejects invalid/conflicting `Content-Length`, `Transfer-Encoding: chunked`, and oversized payloads.
+fn parse_http_request_headers(headers: &[u8]) -> Result<HttpParsedHeaders, (u16, &'static str)> {
     let mut lines = headers.split(|&b| b == b'\n');
     let first = lines.next().unwrap_or(&[]);
     let first = first.strip_suffix(b"\r").unwrap_or(first);
@@ -1490,20 +1624,83 @@ fn parse_http_request(headers: &[u8]) -> (String, String, Option<String>) {
         .unwrap_or_default();
 
     let mut auth = None;
+    let mut content_length: Option<u128> = None;
+    let mut overflow_len = false;
+    let mut chunked = false;
+
     for raw_line in lines {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            let name = std::str::from_utf8(&line[..colon]).unwrap_or("").trim();
-            if name.eq_ignore_ascii_case("authorization") {
-                let val = std::str::from_utf8(&line[colon + 1..]).unwrap_or("").trim();
-                if !val.is_empty() {
-                    auth = Some(val.to_string());
-                }
-                break;
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err((400, "Bad Request"));
+        };
+        let name = std::str::from_utf8(&line[..colon])
+            .map_err(|_| (400, "Bad Request"))?
+            .trim();
+        let val = std::str::from_utf8(&line[colon + 1..])
+            .map_err(|_| (400, "Bad Request"))?
+            .trim();
+
+        if name.eq_ignore_ascii_case("authorization") {
+            if auth.is_none() && !val.is_empty() {
+                auth = Some(val.to_string());
             }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "Invalid Content-Length"));
+            }
+            match val.parse::<u128>() {
+                Ok(n) => {
+                    if overflow_len {
+                        return Err((400, "Conflicting Content-Length"));
+                    }
+                    if let Some(prev) = content_length {
+                        if prev != n {
+                            return Err((400, "Conflicting Content-Length"));
+                        }
+                    } else {
+                        content_length = Some(n);
+                    }
+                }
+                Err(_) => {
+                    if content_length.is_some() {
+                        return Err((400, "Conflicting Content-Length"));
+                    }
+                    overflow_len = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
         }
     }
-    (method, path, auth)
+
+    if chunked {
+        if content_length.is_none() && !overflow_len {
+            return Err((411, "Length Required"));
+        }
+        return Err((400, "Conflicting Transfer-Encoding and Content-Length"));
+    }
+    if overflow_len {
+        return Err((413, "Payload Too Large"));
+    }
+    let cl = match content_length {
+        Some(n) if n > MAX_HTTP_BUF as u128 => return Err((413, "Payload Too Large")),
+        Some(n) => n as usize,
+        None => 0,
+    };
+
+    Ok(HttpParsedHeaders {
+        method,
+        path,
+        auth,
+        content_length: cl,
+    })
 }
 
 fn write_http_response(out: &mut Vec<u8>, status: u16, ctype: &str, body: &str) {
@@ -1514,6 +1711,8 @@ fn write_http_response(out: &mut Vec<u8>, status: u16, ctype: &str, body: &str) 
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -2116,5 +2315,171 @@ mod tests {
 
         jh.join().unwrap().unwrap();
         assert_eq!(inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn http_header_parser_validates_content_length_and_transfer_encoding() {
+        let ok = parse_http_request_headers(
+            b"POST /ui/api/sql HTTP/1.1\r\nHost: localhost\r\ncontent-length: 17\r\nAuthorization: Bearer tok",
+        )
+        .unwrap();
+        assert_eq!(ok.method, "POST");
+        assert_eq!(ok.path, "/ui/api/sql");
+        assert_eq!(ok.auth.as_deref(), Some("Bearer tok"));
+        assert_eq!(ok.content_length, 17);
+
+        // Identical duplicate Content-Length is permitted per RFC 9110.
+        let dup_same = parse_http_request_headers(
+            b"POST /ui/api/sql HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5",
+        )
+        .unwrap();
+        assert_eq!(dup_same.content_length, 5);
+
+        // Conflicting Content-Length -> 400.
+        assert_eq!(
+            parse_http_request_headers(
+                b"POST /ui/api/sql HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6",
+            )
+            .err(),
+            Some((400, "Conflicting Content-Length"))
+        );
+
+        // Negative or non-numeric Content-Length -> 400.
+        assert_eq!(
+            parse_http_request_headers(b"POST / HTTP/1.1\r\nContent-Length: -1").err(),
+            Some((400, "Invalid Content-Length"))
+        );
+        assert_eq!(
+            parse_http_request_headers(b"POST / HTTP/1.1\r\nContent-Length: abc").err(),
+            Some((400, "Invalid Content-Length"))
+        );
+
+        // Transfer-Encoding: chunked without Content-Length -> 411.
+        assert_eq!(
+            parse_http_request_headers(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked").err(),
+            Some((411, "Length Required"))
+        );
+
+        // Content-Length > MAX_HTTP_BUF -> 413.
+        let huge = format!("POST / HTTP/1.1\r\nContent-Length: {}", MAX_HTTP_BUF + 1);
+        assert_eq!(
+            parse_http_request_headers(huge.as_bytes()).err(),
+            Some((413, "Payload Too Large"))
+        );
+    }
+
+    #[test]
+    fn http_post_body_split_across_reads_and_conn_metrics_tracked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = Arc::new(EventBroker::new((1, 1)));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+
+        let b_srv = broker.clone();
+        let sf_srv = shutdown_flag.clone();
+        let m_srv = metrics.clone();
+        let jh = std::thread::spawn(move || {
+            run_ex(
+                vec![listener],
+                ReactorConfig::new(
+                    |_msg, _cid, _pc, _out| {},
+                    |_m, _p, _a| (404, "text/plain", "fallback".into()),
+                    |_cmd, _cid, _pc, _out| false,
+                    |_cmd, _cid, _pc, _out| false,
+                    |_cid, _out| {},
+                    |_cid| {},
+                    || {},
+                )
+                .with_broker(Some(b_srv))
+                .with_shutdown(Some(sf_srv))
+                .with_metrics(Some(m_srv))
+                .with_http_body(|method, path, auth, body| {
+                    let text = String::from_utf8_lossy(body);
+                    (
+                        200,
+                        "application/json",
+                        format!(
+                            "{{\"method\":\"{method}\",\"path\":\"{path}\",\"auth\":\"{}\",\"len\":{},\"body\":\"{text}\"}}",
+                            auth.unwrap_or("")
+                            ,
+                            body.len()
+                        ),
+                    )
+                })
+                .with_shutdown_drain_ms(500),
+            )
+        });
+
+        // Send HTTP headers first, then sleep briefly, then send body in two chunks.
+        let payload = "{\"sql\":\"SELECT * FROM users\"}";
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hdr = format!(
+            "POST /ui/api/sql HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        sock.write_all(hdr.as_bytes()).unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let mid = payload.len() / 2;
+        sock.write_all(&payload.as_bytes()[..mid]).unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        sock.write_all(&payload.as_bytes()[mid..]).unwrap();
+        sock.flush().unwrap();
+
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"method\":\"POST\""));
+        assert!(resp.contains("\"path\":\"/ui/api/sql\""));
+        assert!(resp.contains("\"auth\":\"Bearer abc\""));
+        assert!(resp.contains(&format!("\"len\":{}", payload.len())));
+
+        // Verify 413 response formatting for oversized Content-Length.
+        let mut sock2 = TcpStream::connect(addr).unwrap();
+        sock2
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req413 = format!(
+            "POST /ui/api/sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BUF + 10
+        );
+        sock2.write_all(req413.as_bytes()).unwrap();
+        sock2.flush().unwrap();
+        let mut resp413 = String::new();
+        sock2.read_to_string(&mut resp413).unwrap();
+        assert!(resp413.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        // Verify 411 response formatting for chunked encoding without Content-Length.
+        let mut sock3 = TcpStream::connect(addr).unwrap();
+        sock3
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        sock3
+            .write_all(b"POST /ui/api/sql HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            .unwrap();
+        sock3.flush().unwrap();
+        let mut resp411 = String::new();
+        sock3.read_to_string(&mut resp411).unwrap();
+        assert!(resp411.starts_with("HTTP/1.1 411 Length Required\r\n"));
+
+        // Leave an open incomplete HTTP request to test drain-deadline forced close metrics.
+        let mut stuck = TcpStream::connect(addr).unwrap();
+        stuck
+            .write_all(b"POST /ui/api/sql HTTP/1.1\r\nContent-Length: 100\r\n\r\npart")
+            .unwrap();
+        stuck.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        shutdown_flag.store(true, Ordering::Release);
+        broker.wake_reactors();
+        jh.join().unwrap().unwrap();
+
+        let snap = metrics.connections_snapshot();
+        assert_eq!(snap.accepted_total, 4);
+        assert_eq!(snap.closed_total, 4);
+        assert_eq!(snap.active, 0);
     }
 }

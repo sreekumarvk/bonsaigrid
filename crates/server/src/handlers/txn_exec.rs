@@ -1,4 +1,4 @@
-use crate::handlers::{invalid_arg_response, BackupItem, ReplicationCtx};
+use crate::handlers::{invalid_arg_response, oom_error_response, BackupItem, ReplicationCtx};
 use crate::txn::AppliedMutation;
 use codecs::map;
 use protocol::frame::Frame;
@@ -54,7 +54,16 @@ pub(super) fn handle_txn_exec(
                 return Some(invalid_arg_response("Invalid TransactionCommit request"));
             };
             let mut backup_items = Vec::new();
-            if let Some(applied) = txn_service.commit_returning(uuid, store) {
+            let (applied_opt, oom) = match txn_service.try_commit_returning_partial(uuid, store) {
+                Ok(applied_opt) => (applied_opt, false),
+                Err((_, partial)) => {
+                    if partial.is_empty() {
+                        return Some(vec![oom_error_response(rctx.corr)]);
+                    }
+                    (Some(partial), true)
+                }
+            };
+            if let Some(applied) = applied_opt {
                 let has_stream = crate::sql_stream::has_active();
                 let has_backups = rctx.replicator().is_some_and(|r| r.has_backups());
                 for m in applied {
@@ -122,6 +131,9 @@ pub(super) fn handle_txn_exec(
                         }
                     }
                 }
+            }
+            if oom {
+                return Some(rctx.finish_batch(oom_error_response(rctx.corr), backup_items));
             }
             Some(rctx.finish_batch(
                 codecs::txn::encode_transaction_commit_response(),

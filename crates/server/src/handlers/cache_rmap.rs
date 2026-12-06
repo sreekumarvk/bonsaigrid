@@ -1,5 +1,6 @@
 use crate::handlers::{
-    empty_response, invalid_arg_response, BackupItem, ReplicationCtx, PARTITION_COUNT,
+    empty_response, invalid_arg_response, oom_error_response, BackupItem, ReplicationCtx,
+    PARTITION_COUNT,
 };
 use codecs::{cache, map};
 use member::wire::Msg;
@@ -32,7 +33,9 @@ pub(super) fn handle_cache_rmap(
             let Some((name, key, value, get)) = cache::decode_cache_put(req) else {
                 return Some(invalid_arg_response("Invalid CachePut request"));
             };
-            let old = store.put(&name, key.clone(), value.clone());
+            let Ok(old) = store.try_put(&name, key.clone(), value.clone()) else {
+                return Some(vec![oom_error_response(rctx.corr)]);
+            };
             if crate::sql_stream::has_active() {
                 crate::sql_stream::on_map_put(&name, &key, &value, schemas);
             }
@@ -71,13 +74,16 @@ pub(super) fn handle_cache_rmap(
                 return Some(invalid_arg_response("Invalid CacheRemove request"));
             };
             let (removed, old) = if let Some(expected_val) = current_val {
-                store.execute_on_key(&name, &key, |cur| {
+                match store.try_execute_on_key(&name, &key, |cur| {
                     if cur == Some(expected_val.as_slice()) {
                         (McAction::Remove, (true, cur.map(|b| b.to_vec())))
                     } else {
                         (McAction::Keep, (false, None))
                     }
-                })
+                }) {
+                    Ok(res) => res,
+                    Err(_) => return Some(vec![oom_error_response(rctx.corr)]),
+                }
             } else {
                 let old = store.remove(&name, &key);
                 (old.is_some(), old)
@@ -122,7 +128,9 @@ pub(super) fn handle_cache_rmap(
             let key = k_f.content.clone();
             let val = v_f.content.clone();
             let r = repl(&name);
-            let old = store.put(&r, key.clone(), val.clone());
+            let Ok(old) = store.try_put(&r, key.clone(), val.clone()) else {
+                return Some(vec![oom_error_response(rctx.corr)]);
+            };
             if broker.has_listeners(&r) {
                 let etype = if old.is_some() {
                     map::UPDATED

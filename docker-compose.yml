@@ -91,6 +91,25 @@ services:
     networks:
       - bonsaigrid
 
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: bonsai-grafana
+    profiles:
+      - observability
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/bonsaigrid-overview.json"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - bonsaigrid
+
 networks:
   bonsaigrid:
     driver: bridge

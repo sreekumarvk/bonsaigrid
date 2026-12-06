@@ -176,9 +176,12 @@ impl CpState {
                         match raft::RaftLog::open_durable(&gdir) {
                             Ok(l) => l,
                             Err(e) => {
-                                eprintln!(
-                                    "CP: durable RaftLog open failed for {name} at {}: {e}",
-                                    gdir.display()
+                                crate::logging::log_error!(
+                                    "server::cp_driver",
+                                    "durable RaftLog open failed",
+                                    group = name,
+                                    dir = %gdir.display(),
+                                    err = %e,
                                 );
                                 return None;
                             }
@@ -405,6 +408,27 @@ impl CpState {
                 out.push((conn, build_response(resp_type, kind, &comp.reply, corr)));
             }
         }
+        out
+    }
+
+    pub(super) fn metrics_snapshot(&self) -> Vec<crate::metrics::CpGroupMetric> {
+        let mut out: Vec<crate::metrics::CpGroupMetric> = self
+            .groups
+            .iter()
+            .map(|(name, g)| {
+                let r = g.raft();
+                let is_leader = r.is_leader();
+                crate::metrics::CpGroupMetric {
+                    group: name.clone(),
+                    term: r.term(),
+                    role: if is_leader { "LEADER" } else { "FOLLOWER" },
+                    is_leader,
+                    commit_index: r.commit_index(),
+                    last_applied: r.last_applied(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.group.cmp(&b.group));
         out
     }
 }

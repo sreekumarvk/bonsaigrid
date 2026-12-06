@@ -3,7 +3,7 @@ use crate::entry::{
 };
 use crate::slab::Slab;
 use serialization::compact::FieldExtractor;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(crate) const MAX_SHARD_TOMBSTONES: usize = 8_192;
 
@@ -19,11 +19,14 @@ pub(crate) struct Inner {
     pub(crate) slab: Slab,
     pub(crate) table: Vec<Entry>,
     mask: usize,
-    len: usize,
+    pub(crate) len: usize,
     tombstones: usize,
     map_ids: HashMap<String, u32>,
     map_names: Vec<String>,
     counts: Vec<usize>, // live entries per map_id
+    evictable: Vec<bool>,
+    pub(crate) bytes: usize,
+    pub(crate) evictions: u64,
     index_configs: HashMap<String, Vec<query::index::IndexConfig>>,
     indexes: HashMap<String, HashMap<String, query::index::Index>>,
     pub(crate) configs: HashMap<String, ShardMapConfig>,
@@ -45,6 +48,9 @@ impl Inner {
             map_ids: HashMap::new(),
             map_names: Vec::new(),
             counts: Vec::new(),
+            evictable: Vec::new(),
+            bytes: 0,
+            evictions: 0,
             index_configs: HashMap::new(),
             indexes: HashMap::new(),
             configs: HashMap::new(),
@@ -65,6 +71,33 @@ impl Inner {
         self.delete_stamps.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn recompute_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for e in &self.table {
+            if e.occupied() {
+                let slot_bytes = self
+                    .slab
+                    .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+                let map = &self.map_names[e.map_id as usize];
+                let idx_attrs = self.index_attr_count(map);
+                total += slot_bytes
+                    + std::mem::size_of::<Entry>()
+                    + (e.key_len as usize + 32) * idx_attrs;
+            }
+        }
+        for (_, k) in self.delete_stamps.keys() {
+            total += k.len();
+        }
+        total
+    }
+
+    fn index_attr_count(&self, map: &str) -> usize {
+        self.index_configs
+            .get(map)
+            .map_or(0, |cs| cs.iter().map(|c| c.attributes.len()).sum())
+    }
+
     fn intern(&mut self, map: &str) -> u32 {
         if let Some(&id) = self.map_ids.get(map) {
             return id;
@@ -73,6 +106,7 @@ impl Inner {
         self.map_names.push(map.to_string());
         self.map_ids.insert(map.to_string(), id);
         self.counts.push(0);
+        self.evictable.push(!map.starts_with("\u{1}lock:"));
         id
     }
 
@@ -95,10 +129,12 @@ impl Inner {
                     .delete_stamps
                     .get(&old_k)
                     .is_some_and(|&(_, s)| s == old_seq)
+                    && self.delete_stamps.remove(&old_k).is_some()
                 {
-                    self.delete_stamps.remove(&old_k);
+                    self.bytes -= old_k.1.len();
                 }
             }
+            self.bytes += k.1.len();
             self.delete_stamps.insert(k.clone(), (stamp, seq));
             self.delete_order.push_back((k, seq));
         }
@@ -110,7 +146,9 @@ impl Inner {
     }
 
     fn clear_tombstone(&mut self, map_id: u32, key: &[u8]) {
-        self.delete_stamps.remove(&(map_id, key.to_vec()));
+        if self.delete_stamps.remove(&(map_id, key.to_vec())).is_some() {
+            self.bytes -= key.len();
+        }
     }
 
     fn tombstone_stamp(&self, map_id: u32, key: &[u8]) -> u64 {
@@ -128,8 +166,15 @@ impl Inner {
         if stamp > *entry {
             *entry = stamp;
         }
-        self.delete_stamps
-            .retain(|(mid, _), (s, _)| *mid != map_id || *s > stamp);
+        let mut removed_bytes = 0usize;
+        self.delete_stamps.retain(|(mid, k), (s, _)| {
+            let keep = *mid != map_id || *s > stamp;
+            if !keep {
+                removed_bytes += k.len();
+            }
+            keep
+        });
+        self.bytes -= removed_bytes;
     }
 
     fn update_indexes(
@@ -172,30 +217,62 @@ impl Inner {
         config: query::index::IndexConfig,
         schemas: &serialization::schema::SchemaService,
     ) {
-        let configs = self.index_configs.entry(map.to_string()).or_default();
-        if configs.iter().any(|c| c.attributes == config.attributes) {
-            return;
+        {
+            let configs = self.index_configs.entry(map.to_string()).or_default();
+            if configs.iter().any(|c| c.attributes == config.attributes) {
+                return;
+            }
         }
-        configs.push(config.clone());
+        let added_attrs = config.attributes.len();
+        if let Some(&map_id) = self.map_ids.get(map) {
+            let now = now_ms();
+            let old_attr_count = self.index_attr_count(map);
+            for idx in 0..self.table.len() {
+                let e = self.table[idx];
+                if e.occupied() && e.map_id == map_id && self.is_expired(map_id, &e, now) {
+                    if old_attr_count > 0 {
+                        let key = self.key_bytes(&e).to_vec();
+                        let old = self.val_bytes(&e);
+                        self.update_indexes(map, &key, Some(&old), None, schemas);
+                    }
+                    let slot_bytes = self
+                        .slab
+                        .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+                    let entry_bytes = slot_bytes
+                        + std::mem::size_of::<Entry>()
+                        + (e.key_len as usize + 32) * old_attr_count;
+                    self.slab.free(e.handle);
+                    self.table[idx].hash = TOMBSTONE;
+                    self.len -= 1;
+                    self.tombstones += 1;
+                    self.counts[map_id as usize] -= 1;
+                    self.bytes -= entry_bytes;
+                }
+            }
+        }
+        self.index_configs
+            .get_mut(map)
+            .unwrap()
+            .push(config.clone());
 
-        let map_id = match self.map_ids.get(map) {
-            Some(&id) => id,
-            None => return,
+        let Some(&map_id) = self.map_ids.get(map) else {
+            return;
         };
 
-        for attr in &config.attributes {
-            for idx in 0..self.table.len() {
-                let e = &self.table[idx];
-                if e.occupied() && e.map_id == map_id && !self.is_expired(map_id, e, now_ms()) {
-                    let key_vec = self.key_bytes(e).to_vec();
-                    let val_vec = self.val_bytes(e);
+        for idx in 0..self.table.len() {
+            let e = self.table[idx];
+            if e.occupied() && e.map_id == map_id {
+                self.bytes += (e.key_len as usize + 32) * added_attrs;
+                let key_vec = self.key_bytes(&e).to_vec();
+                let val_vec = self.val_bytes(&e);
+                for attr in &config.attributes {
                     let fv = serialization::compact::AutoExtractor.extract(&val_vec, schemas, attr);
                     if fv != serialization::compact::FieldValue::Null {
                         let map_indexes = self.indexes.entry(map.to_string()).or_default();
                         let index = map_indexes
                             .entry(attr.clone())
                             .or_insert_with(|| query::index::Index::new(config.ty));
-                        index.insert(fv, key_vec);
+                        index.insert(fv, key_vec.clone());
                     }
                 }
             }
@@ -286,15 +363,128 @@ impl Inner {
         };
         if let Some(idx) = candidate_idx {
             let e = self.table[idx];
-            let key = self.key_bytes(&e).to_vec();
-            let old = self.val_bytes(&e);
-            self.update_indexes(map, &key, Some(&old), None, schemas);
+            if self.index_configs.contains_key(map) {
+                let key = self.key_bytes(&e).to_vec();
+                let old = self.val_bytes(&e);
+                self.update_indexes(map, &key, Some(&old), None, schemas);
+            }
+            let idx_attrs = self.index_attr_count(map);
+            let slot_bytes = self
+                .slab
+                .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+            let entry_bytes =
+                slot_bytes + std::mem::size_of::<Entry>() + (e.key_len as usize + 32) * idx_attrs;
             self.slab.free(e.handle);
             self.table[idx].hash = TOMBSTONE;
             self.len -= 1;
             self.tombstones += 1;
             self.counts[map_id as usize] -= 1;
+            self.bytes -= entry_bytes;
+            self.evictions += 1;
         }
+    }
+
+    /// Evict one evictable entry from this shard under global `Lru` or `Lfu`
+    /// policy, skipping internal `\u{1}lock:*` entries and `protected_slot`.
+    /// Returns `true` if an entry was removed.
+    pub(crate) fn evict_global_one(
+        &mut self,
+        policy: crate::GlobalEvictionPolicy,
+        protected_slot: Option<usize>,
+        schemas: &serialization::schema::SchemaService,
+    ) -> bool {
+        let evictable_count: usize = self
+            .counts
+            .iter()
+            .enumerate()
+            .filter(|(mid, _)| self.evictable[*mid])
+            .map(|(_, &cnt)| cnt)
+            .sum();
+        let protected_is_evictable = protected_slot.is_some_and(|s| {
+            let e = self.table[s];
+            e.occupied() && self.evictable[e.map_id as usize]
+        });
+        if evictable_count <= usize::from(protected_is_evictable) {
+            return false;
+        }
+
+        let sample_size = 5;
+        let table_len = self.table.len();
+        let candidate_idx = match policy {
+            crate::GlobalEvictionPolicy::Lru => {
+                let mut best_idx = None;
+                let mut min_access = u64::MAX;
+                for _ in 0..sample_size {
+                    let start = rand_idx(table_len);
+                    for i in 0..table_len {
+                        let idx = (start + i) & self.mask;
+                        if protected_slot == Some(idx) {
+                            continue;
+                        }
+                        let e = self.table[idx];
+                        if e.occupied() && self.evictable[e.map_id as usize] {
+                            if e.last_access_ms < min_access {
+                                min_access = e.last_access_ms;
+                                best_idx = Some(idx);
+                            }
+                            break;
+                        }
+                    }
+                }
+                best_idx
+            }
+            crate::GlobalEvictionPolicy::Lfu => {
+                let mut best_idx = None;
+                let mut min_hits = u32::MAX;
+                for _ in 0..sample_size {
+                    let start = rand_idx(table_len);
+                    for i in 0..table_len {
+                        let idx = (start + i) & self.mask;
+                        if protected_slot == Some(idx) {
+                            continue;
+                        }
+                        let e = self.table[idx];
+                        if e.occupied() && self.evictable[e.map_id as usize] {
+                            if e.hits < min_hits {
+                                min_hits = e.hits;
+                                best_idx = Some(idx);
+                            }
+                            break;
+                        }
+                    }
+                }
+                best_idx
+            }
+            crate::GlobalEvictionPolicy::None | crate::GlobalEvictionPolicy::Reject => None,
+        };
+
+        let Some(idx) = candidate_idx else {
+            return false;
+        };
+        let e = self.table[idx];
+        let map = self.map_names[e.map_id as usize].clone();
+        let expired = self.is_expired(e.map_id, &e, now_ms());
+        if self.index_configs.contains_key(&map) {
+            let key = self.key_bytes(&e).to_vec();
+            let old = self.val_bytes(&e);
+            self.update_indexes(&map, &key, Some(&old), None, schemas);
+        }
+        let idx_attrs = self.index_attr_count(&map);
+        let slot_bytes = self
+            .slab
+            .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+        let entry_bytes =
+            slot_bytes + std::mem::size_of::<Entry>() + (e.key_len as usize + 32) * idx_attrs;
+        self.slab.free(e.handle);
+        self.table[idx].hash = TOMBSTONE;
+        self.len -= 1;
+        self.tombstones += 1;
+        self.counts[e.map_id as usize] -= 1;
+        self.bytes -= entry_bytes;
+        if !expired {
+            self.evictions += 1;
+        }
+        true
     }
 
     fn key_bytes(&self, e: &Entry) -> &[u8] {
@@ -365,6 +555,10 @@ impl Inner {
                     self.tombstones -= 1;
                 }
                 let handle = self.slab.put_two(key, val);
+                let new_slot_bytes = self.slab.slot_bytes(handle, key.len() + val.len());
+                let idx_attrs = self.index_attr_count(map);
+                let entry_bytes =
+                    new_slot_bytes + std::mem::size_of::<Entry>() + (key.len() + 32) * idx_attrs;
                 self.table[slot] = Entry {
                     hash: h,
                     map_id,
@@ -378,6 +572,7 @@ impl Inner {
                 };
                 self.len += 1;
                 self.counts[map_id as usize] += 1;
+                self.bytes += entry_bytes;
 
                 self.update_indexes(map, key, None, Some(val), schemas);
 
@@ -405,8 +600,13 @@ impl Inner {
                 } else {
                     None
                 };
+                let old_slot_bytes = self
+                    .slab
+                    .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
                 self.slab.free(e.handle);
                 let handle = self.slab.put_two(key, val);
+                let new_slot_bytes = self.slab.slot_bytes(handle, key.len() + val.len());
+                self.bytes = self.bytes - old_slot_bytes + new_slot_bytes;
                 self.table[i] = Entry {
                     hash: h,
                     map_id,
@@ -435,6 +635,16 @@ impl Inner {
         key: &[u8],
         schemas: &serialization::schema::SchemaService,
     ) -> Option<usize> {
+        self.find_slot_inner(map, key, schemas, true)
+    }
+
+    fn find_slot_inner(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        schemas: &serialization::schema::SchemaService,
+        touch: bool,
+    ) -> Option<usize> {
         let map_id = *self.map_ids.get(map)?;
         let h = hash(map_id, key);
         let now = now_ms();
@@ -454,19 +664,82 @@ impl Inner {
                         let old = self.val_bytes(&e);
                         self.update_indexes(map, key, Some(&old), None, schemas);
                     }
+                    let idx_attrs = self.index_attr_count(map);
+                    let slot_bytes = self
+                        .slab
+                        .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+                    let entry_bytes = slot_bytes
+                        + std::mem::size_of::<Entry>()
+                        + (e.key_len as usize + 32) * idx_attrs;
                     self.slab.free(e.handle);
                     self.table[i].hash = TOMBSTONE;
                     self.len -= 1;
                     self.tombstones += 1;
                     self.counts[map_id as usize] -= 1;
+                    self.bytes -= entry_bytes;
                     return None;
                 }
-                self.table[i].last_access_ms = now;
-                self.table[i].hits = self.table[i].hits.saturating_add(1);
+                if touch {
+                    self.table[i].last_access_ms = now;
+                    self.table[i].hits = self.table[i].hits.saturating_add(1);
+                }
                 return Some(i);
             }
             i = (i + 1) & self.mask;
         }
+    }
+
+    pub(crate) fn estimate_put_delta(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        val_len: usize,
+        schemas: &serialization::schema::SchemaService,
+    ) -> (isize, Option<usize>) {
+        let payload_len = key.len().saturating_add(val_len);
+        let new_slot_bytes = Slab::predicted_slot_bytes(payload_len);
+        let idx_attrs = self.index_attr_count(map);
+        let idx_bytes = (key.len() + 32) * idx_attrs;
+
+        let Some(&map_id) = self.map_ids.get(map) else {
+            let new_bytes = new_slot_bytes + std::mem::size_of::<Entry>() + idx_bytes;
+            return (new_bytes as isize, None);
+        };
+
+        if let Some(slot) = self.find_slot_inner(map, key, schemas, false) {
+            let e = self.table[slot];
+            let old_slot_bytes = self
+                .slab
+                .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+            (
+                new_slot_bytes as isize - old_slot_bytes as isize,
+                Some(slot),
+            )
+        } else {
+            let tomb_saved = if self.delete_stamps.contains_key(&(map_id, key.to_vec())) {
+                key.len()
+            } else {
+                0
+            };
+            let new_bytes = new_slot_bytes + std::mem::size_of::<Entry>() + idx_bytes;
+            (new_bytes as isize - tomb_saved as isize, None)
+        }
+    }
+
+    pub(crate) fn estimate_replace_delta(
+        &mut self,
+        map: &str,
+        key: &[u8],
+        val_len: usize,
+        schemas: &serialization::schema::SchemaService,
+    ) -> Option<(isize, usize)> {
+        let slot = self.find_slot_inner(map, key, schemas, false)?;
+        let e = self.table[slot];
+        let old_slot_bytes = self
+            .slab
+            .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+        let new_slot_bytes = Slab::predicted_slot_bytes(key.len().saturating_add(val_len));
+        Some((new_slot_bytes as isize - old_slot_bytes as isize, slot))
     }
 
     pub(crate) fn get(
@@ -506,11 +779,18 @@ impl Inner {
             }
             let old = self.val_bytes(&e);
             self.update_indexes(map, key, Some(&old), None, schemas);
+            let idx_attrs = self.index_attr_count(map);
+            let slot_bytes = self
+                .slab
+                .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+            let entry_bytes =
+                slot_bytes + std::mem::size_of::<Entry>() + (e.key_len as usize + 32) * idx_attrs;
             self.slab.free(e.handle);
             self.table[i].hash = TOMBSTONE;
             self.len -= 1;
             self.tombstones += 1;
             self.counts[e.map_id as usize] -= 1;
+            self.bytes -= entry_bytes;
             self.record_tombstone(map_id, key, stamp);
             return (true, Some(old));
         }
@@ -616,8 +896,13 @@ impl Inner {
 
         self.update_indexes(map, key, Some(&old), Some(val), schemas);
 
+        let old_slot_bytes = self
+            .slab
+            .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
         self.slab.free(e.handle);
         let handle = self.slab.put_two(key, val);
+        let new_slot_bytes = self.slab.slot_bytes(handle, key.len() + val.len());
+        self.bytes = self.bytes - old_slot_bytes + new_slot_bytes;
         self.table[i] = Entry {
             handle,
             key_len,
@@ -639,18 +924,37 @@ impl Inner {
 
     pub(crate) fn clear(&mut self, map: &str, stamp: u64) {
         let map_id = self.intern(map);
+        let idx_attrs = self.index_attr_count(map);
         for i in 0..self.table.len() {
             let e = self.table[i];
             if e.occupied() && e.map_id == map_id {
+                let slot_bytes = self
+                    .slab
+                    .slot_bytes(e.handle, e.key_len as usize + e.val_len as usize);
+                let entry_bytes = slot_bytes
+                    + std::mem::size_of::<Entry>()
+                    + (e.key_len as usize + 32) * idx_attrs;
                 self.slab.free(e.handle);
                 self.table[i].hash = TOMBSTONE;
                 self.tombstones += 1;
                 self.len -= 1;
+                self.bytes -= entry_bytes;
             }
         }
         self.counts[map_id as usize] = 0;
         self.indexes.remove(map);
         self.record_clear_stamp(map_id, stamp);
+    }
+
+    pub(crate) fn collect_map_counts(&self, out: &mut BTreeMap<String, usize>) {
+        for (mid, &cnt) in self.counts.iter().enumerate() {
+            if cnt > 0 {
+                let name = &self.map_names[mid];
+                if !name.starts_with('\u{1}') {
+                    *out.entry(name.clone()).or_insert(0) += cnt;
+                }
+            }
+        }
     }
 
     pub(crate) fn collect_entries(&self, map: &str, out: &mut Vec<(Vec<u8>, Vec<u8>)>) {

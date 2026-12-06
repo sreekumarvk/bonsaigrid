@@ -250,6 +250,13 @@ impl WanQueue {
         self.cursors.get(target).copied().unwrap_or(0)
     }
 
+    /// Count of records not yet confirmed by `target` (zero-alloc).
+    pub fn target_lag(&self, target: &str) -> usize {
+        let c = self.target_acked(target);
+        let start = self.records.partition_point(|(s, _)| *s <= c);
+        self.records.len() - start
+    }
+
     /// Lowest cursor across all known targets — records at or below it are confirmed
     /// everywhere (reclaimable). 0 if no target is registered.
     pub fn min_acked(&self) -> u64 {
@@ -466,5 +473,45 @@ fn read_base_meta(path: &Path) -> io::Result<(u64, Option<(u64, u32)>)> {
         Ok(_) => Ok((0, None)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((0, None)),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::{WanOp, WanRecord};
+
+    #[test]
+    fn target_lag_tracks_per_target_unacked_count() {
+        let dir = std::env::temp_dir().join(format!("bonsai-wan-lag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut q = WanQueue::open(&dir).unwrap();
+        let targets = vec!["dr-a:7801".to_string(), "dr-b:7801".to_string()];
+        q.set_targets(&targets);
+        assert_eq!(q.target_lag("dr-a:7801"), 0);
+        assert_eq!(q.target_lag("dr-b:7801"), 0);
+
+        let rec = WanRecord {
+            op: WanOp::Put,
+            stamp: 1,
+            ttl_ms: 0,
+            map: "m".into(),
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        };
+        let s1 = q.append(&rec).unwrap();
+        let s2 = q.append(&rec).unwrap();
+        assert_eq!(q.target_lag("dr-a:7801"), 2);
+        assert_eq!(q.target_lag("dr-b:7801"), 2);
+
+        q.ack_target("dr-a:7801", s1).unwrap();
+        assert_eq!(q.target_lag("dr-a:7801"), 1);
+        assert_eq!(q.target_lag("dr-b:7801"), 2);
+
+        q.ack_target("dr-a:7801", s2).unwrap();
+        assert_eq!(q.target_lag("dr-a:7801"), 0);
+        assert_eq!(q.target_lag("dr-b:7801"), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
 use crate::handlers::{
-    empty_response, frame_at, invalid_arg_response, BackupItem, ReplicationCtx, PARTITION_COUNT,
+    empty_response, frame_at, invalid_arg_response, oom_error_response, BackupItem, ReplicationCtx,
+    PARTITION_COUNT,
 };
 use codecs::map;
 use member::wire::Msg;
@@ -83,20 +84,26 @@ pub(super) fn handle_map(
                 let n = cfg.members.len().max(1) as i32;
                 let computed = serialization::partition_id(&r.key, PARTITION_COUNT);
                 let owner = computed % n;
-                eprintln!(
-                    "PARTITION {} computed={computed} owner={owner} self={}",
-                    if owner == cfg.self_index as i32 {
-                        "OK"
-                    } else {
-                        "MISMATCH"
-                    },
-                    cfg.self_index
+                let status = if owner == cfg.self_index as i32 {
+                    "OK"
+                } else {
+                    "MISMATCH"
+                };
+                crate::logging::log_debug!(
+                    "server::handlers::map",
+                    "partition verification",
+                    status = status,
+                    computed = computed,
+                    owner = owner,
+                    self_index = cfg.self_index,
                 );
             }
             let ttl = if r.ttl > 0 { r.ttl as u64 } else { 0 };
             let el = broker.has_listeners(&r.name);
             let nc = broker.has_near_cache(&r.name);
-            let old = store.put_ttl(&r.name, r.key.clone(), r.value.clone(), ttl);
+            let Ok(old) = store.try_put_ttl(&r.name, r.key.clone(), r.value.clone(), ttl) else {
+                return Some(vec![oom_error_response(rctx.corr)]);
+            };
             if crate::sql_stream::has_active() {
                 crate::sql_stream::on_map_put(&r.name, &r.key, &r.value, schemas);
             }
@@ -246,7 +253,11 @@ pub(super) fn handle_map(
                 return Some(invalid_arg_response("Invalid MapPutIfAbsent request"));
             };
             let ttl = if r.ttl > 0 { r.ttl as u64 } else { 0 };
-            let existing = store.put_if_absent(&r.name, r.key.clone(), r.value.clone(), ttl);
+            let Ok(existing) =
+                store.try_put_if_absent(&r.name, r.key.clone(), r.value.clone(), ttl)
+            else {
+                return Some(vec![oom_error_response(rctx.corr)]);
+            };
             let resp = map::data_response(OP_MAP_PUT_IF_ABSENT + 1, existing.as_deref());
             if existing.is_none() {
                 if crate::sql_stream::has_active() {
@@ -283,7 +294,9 @@ pub(super) fn handle_map(
             let Some(r) = map::decode_replace(req) else {
                 return Some(invalid_arg_response("Invalid MapReplace request"));
             };
-            let old = store.replace(&r.name, r.key.clone(), r.value.clone());
+            let Ok(old) = store.try_replace(&r.name, r.key.clone(), r.value.clone()) else {
+                return Some(vec![oom_error_response(rctx.corr)]);
+            };
             let resp = map::data_response(OP_MAP_REPLACE + 1, old.as_deref());
             if old.is_some() {
                 if crate::sql_stream::has_active() {
@@ -378,7 +391,12 @@ pub(super) fn handle_map(
                 Vec::new()
             };
             for (k, v) in entries {
-                let old = store.put(&name, k.clone(), v.clone());
+                let Ok(old) = store.try_put(&name, k.clone(), v.clone()) else {
+                    if backup_items.is_empty() {
+                        return Some(vec![oom_error_response(rctx.corr)]);
+                    }
+                    return Some(rctx.finish_batch(oom_error_response(rctx.corr), backup_items));
+                };
                 if has_stream {
                     crate::sql_stream::on_map_put(&name, &k, &v, schemas);
                 }

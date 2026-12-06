@@ -31,8 +31,68 @@ use aux::Ring;
 use entry::{shard_of, ShardMapConfig};
 use lock::LockState;
 use shard::{Inner, MergeSpec};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlobalEvictionPolicy {
+    #[default]
+    None,
+    Lru,
+    Lfu,
+    Reject,
+}
+
+impl GlobalEvictionPolicy {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Lru => 1,
+            Self::Lfu => 2,
+            Self::Reject => 3,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Lru,
+            2 => Self::Lfu,
+            3 => Self::Reject,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryLimitExceeded;
+
+impl std::fmt::Display for MemoryLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Node memory limit exceeded")
+    }
+}
+
+impl std::error::Error for MemoryLimitExceeded {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreMemoryStats {
+    pub bytes_used: u64,
+    pub bytes_limit: u64,
+    pub entries_total: u64,
+    pub maps_total: u64,
+    pub evictions_total: u64,
+    pub oom_rejections_total: u64,
+    pub hits_total: u64,
+    pub misses_total: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitMode {
+    Enforce,
+    EvictOnly,
+    Bypass,
+}
 
 pub type EntryWithTtl = (String, Vec<u8>, Vec<u8>, u64, u64);
 type MultiMapTable = HashMap<String, HashMap<Vec<u8>, Vec<Vec<u8>>>>;
@@ -131,6 +191,14 @@ pub struct Store {
     /// map mutation emits a WAL record. `None` = no persistence (lock-free check).
     pub(crate) wal_sink: std::sync::OnceLock<std::sync::Arc<dyn WalSink>>,
     pub(crate) wan_sink: std::sync::OnceLock<std::sync::Arc<dyn WalSink>>,
+    bytes_used: AtomicU64,
+    bytes_limit: AtomicU64,
+    has_limit: AtomicBool,
+    global_eviction_policy: AtomicU8,
+    evictions_total: AtomicU64,
+    oom_rejections_total: AtomicU64,
+    hits_total: AtomicU64,
+    misses_total: AtomicU64,
 }
 
 /// Durability seam: the store emits a record for every map mutation, capturing
@@ -182,6 +250,262 @@ impl Store {
             map_stores: Mutex::new(HashMap::new()),
             wal_sink: std::sync::OnceLock::new(),
             wan_sink: std::sync::OnceLock::new(),
+            bytes_used: AtomicU64::new(0),
+            bytes_limit: AtomicU64::new(0),
+            has_limit: AtomicBool::new(false),
+            global_eviction_policy: AtomicU8::new(GlobalEvictionPolicy::None.as_u8()),
+            evictions_total: AtomicU64::new(0),
+            oom_rejections_total: AtomicU64::new(0),
+            hits_total: AtomicU64::new(0),
+            misses_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_shards_seed_and_limit(
+        n: usize,
+        member_id: u64,
+        max_memory: Option<u64>,
+        policy: GlobalEvictionPolicy,
+    ) -> Store {
+        let s = Self::with_shards_seed(n, member_id);
+        s.set_memory_limit(max_memory, policy);
+        s
+    }
+
+    pub fn set_memory_limit(&self, max_memory: Option<u64>, policy: GlobalEvictionPolicy) {
+        match max_memory {
+            Some(limit) => {
+                self.bytes_limit.store(limit, Ordering::Release);
+                self.has_limit.store(true, Ordering::Release);
+            }
+            None => {
+                self.bytes_limit.store(0, Ordering::Release);
+                self.has_limit.store(false, Ordering::Release);
+            }
+        }
+        self.global_eviction_policy
+            .store(policy.as_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn memory_policy(&self) -> (bool, u64, GlobalEvictionPolicy) {
+        if !self.has_limit.load(Ordering::Acquire) {
+            return (false, 0, GlobalEvictionPolicy::None);
+        }
+        let limit = self.bytes_limit.load(Ordering::Acquire);
+        let policy =
+            GlobalEvictionPolicy::from_u8(self.global_eviction_policy.load(Ordering::Acquire));
+        (true, limit, policy)
+    }
+
+    #[inline]
+    pub(crate) fn bytes_used_raw(&self) -> u64 {
+        self.bytes_used.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn record_oom_rejection(&self) {
+        self.oom_rejections_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn apply_bytes_delta(&self, delta: isize) {
+        if delta > 0 {
+            self.bytes_used.fetch_add(delta as u64, Ordering::Relaxed);
+        } else if delta < 0 {
+            let sub = (-delta) as u64;
+            let _ = self
+                .bytes_used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(sub))
+                });
+        }
+    }
+
+    #[inline]
+    fn sync_shard_after(&self, inner: &Inner, bytes_before: usize, ev_before: u64) {
+        if inner.bytes != bytes_before {
+            self.apply_bytes_delta(inner.bytes as isize - bytes_before as isize);
+        }
+        if inner.evictions != ev_before {
+            self.evictions_total
+                .fetch_add(inner.evictions - ev_before, Ordering::Relaxed);
+        }
+    }
+
+    fn ensure_capacity_on_shard(
+        &self,
+        target_idx: usize,
+        inner: &mut Inner,
+        delta: isize,
+        protected_slot: Option<usize>,
+        mode: LimitMode,
+        schemas: &serialization::schema::SchemaService,
+    ) -> Result<(), MemoryLimitExceeded> {
+        if delta <= 0 || mode == LimitMode::Bypass {
+            return Ok(());
+        }
+        let (has_limit, limit, policy) = self.memory_policy();
+        if !has_limit || policy == GlobalEvictionPolicy::None {
+            return Ok(());
+        }
+        let needed = delta as u64;
+        if self
+            .bytes_used
+            .load(Ordering::Relaxed)
+            .saturating_add(needed)
+            <= limit
+        {
+            return Ok(());
+        }
+        if policy == GlobalEvictionPolicy::Reject {
+            if mode == LimitMode::Enforce {
+                self.record_oom_rejection();
+                return Err(MemoryLimitExceeded);
+            }
+            return Ok(());
+        }
+        while self
+            .bytes_used
+            .load(Ordering::Relaxed)
+            .saturating_add(needed)
+            > limit
+        {
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            if !inner.evict_global_one(policy, protected_slot, schemas) {
+                break;
+            }
+            self.sync_shard_after(inner, b_before, ev_before);
+        }
+        for _pass in 0..2 {
+            if self
+                .bytes_used
+                .load(Ordering::Relaxed)
+                .saturating_add(needed)
+                <= limit
+            {
+                break;
+            }
+            let mut made_progress = false;
+            for (s_idx, shard) in self.shards.iter().enumerate() {
+                if s_idx == target_idx {
+                    continue;
+                }
+                if self
+                    .bytes_used
+                    .load(Ordering::Relaxed)
+                    .saturating_add(needed)
+                    <= limit
+                {
+                    break;
+                }
+                if let Ok(mut peer) = shard.try_lock() {
+                    while self
+                        .bytes_used
+                        .load(Ordering::Relaxed)
+                        .saturating_add(needed)
+                        > limit
+                    {
+                        let b_before = peer.bytes;
+                        let ev_before = peer.evictions;
+                        if !peer.evict_global_one(policy, None, schemas) {
+                            break;
+                        }
+                        self.sync_shard_after(&peer, b_before, ev_before);
+                        made_progress = true;
+                    }
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+        if mode == LimitMode::Enforce
+            && self
+                .bytes_used
+                .load(Ordering::Relaxed)
+                .saturating_add(needed)
+                > limit
+        {
+            self.record_oom_rejection();
+            return Err(MemoryLimitExceeded);
+        }
+        Ok(())
+    }
+
+    /// Evict shard map entries when caller holds NO shard or aux mutex.
+    pub(crate) fn evict_shards_when_unlocked(&self, needed: u64) -> bool {
+        let (has_limit, limit, policy) = self.memory_policy();
+        if !has_limit
+            || !matches!(
+                policy,
+                GlobalEvictionPolicy::Lru | GlobalEvictionPolicy::Lfu
+            )
+        {
+            return !has_limit
+                || self
+                    .bytes_used
+                    .load(Ordering::Relaxed)
+                    .saturating_add(needed)
+                    <= limit;
+        }
+        let schemas = self.schemas();
+        for shard in &self.shards {
+            if self
+                .bytes_used
+                .load(Ordering::Relaxed)
+                .saturating_add(needed)
+                <= limit
+            {
+                return true;
+            }
+            let mut inner = shard.lock().unwrap();
+            while self
+                .bytes_used
+                .load(Ordering::Relaxed)
+                .saturating_add(needed)
+                > limit
+            {
+                let b_before = inner.bytes;
+                let ev_before = inner.evictions;
+                if !inner.evict_global_one(policy, None, schemas) {
+                    break;
+                }
+                self.sync_shard_after(&inner, b_before, ev_before);
+            }
+        }
+        self.bytes_used
+            .load(Ordering::Relaxed)
+            .saturating_add(needed)
+            <= limit
+    }
+
+    pub fn map_entry_counts(&self) -> Vec<(String, usize)> {
+        let mut counts = BTreeMap::new();
+        for s in &self.shards {
+            s.lock().unwrap().collect_map_counts(&mut counts);
+        }
+        counts.into_iter().collect()
+    }
+
+    pub fn memory_stats(&self) -> StoreMemoryStats {
+        let mut counts = BTreeMap::new();
+        let mut entries_total = 0u64;
+        for s in &self.shards {
+            let inner = s.lock().unwrap();
+            entries_total += inner.len as u64;
+            inner.collect_map_counts(&mut counts);
+        }
+        let (has_limit, limit, _) = self.memory_policy();
+        StoreMemoryStats {
+            bytes_used: self.bytes_used.load(Ordering::Relaxed),
+            bytes_limit: if has_limit { limit } else { 0 },
+            entries_total,
+            maps_total: counts.len() as u64,
+            evictions_total: self.evictions_total.load(Ordering::Relaxed),
+            oom_rejections_total: self.oom_rejections_total.load(Ordering::Relaxed),
+            hits_total: self.hits_total.load(Ordering::Relaxed),
+            misses_total: self.misses_total.load(Ordering::Relaxed),
         }
     }
 
@@ -244,12 +568,19 @@ impl Store {
         }
     }
 
-    fn put_internal(&self, op: PutOp<'_>) -> (bool, Option<Vec<u8>>) {
+    fn put_internal(
+        &self,
+        op: PutOp<'_>,
+        mode: LimitMode,
+    ) -> Result<(bool, Option<Vec<u8>>), MemoryLimitExceeded> {
         let schemas = self.schemas();
+        let s_idx = shard_of(op.map, op.key, self.shards.len());
         let (applied, old) = {
-            let mut inner = self.shard(op.map, op.key).lock().unwrap();
+            let mut inner = self.shards[s_idx].lock().unwrap();
             if op.flags.check_lww_stamp {
-                inner.put_merge_ttl(
+                let b_before = inner.bytes;
+                let ev_before = inner.evictions;
+                let res = inner.put_merge_ttl(
                     op.map,
                     op.key,
                     op.val,
@@ -259,18 +590,39 @@ impl Store {
                         latest_update: op.latest_update,
                     },
                     schemas,
-                )
+                );
+                self.sync_shard_after(&inner, b_before, ev_before);
+                res
             } else {
-                (
-                    true,
-                    inner.put(op.map, op.key, op.val, op.ttl_ms, op.stamp, schemas),
-                )
+                if mode != LimitMode::Bypass {
+                    let (has_limit, _, policy) = self.memory_policy();
+                    if has_limit && policy != GlobalEvictionPolicy::None {
+                        let b_before = inner.bytes;
+                        let ev_before = inner.evictions;
+                        let (delta, protected_slot) =
+                            inner.estimate_put_delta(op.map, op.key, op.val.len(), schemas);
+                        self.sync_shard_after(&inner, b_before, ev_before);
+                        self.ensure_capacity_on_shard(
+                            s_idx,
+                            &mut inner,
+                            delta,
+                            protected_slot,
+                            mode,
+                            schemas,
+                        )?;
+                    }
+                }
+                let b_before = inner.bytes;
+                let ev_before = inner.evictions;
+                let old = inner.put(op.map, op.key, op.val, op.ttl_ms, op.stamp, schemas);
+                self.sync_shard_after(&inner, b_before, ev_before);
+                (true, old)
             }
         };
         if applied {
             self.emit_map_put(op.flags, op.stamp, op.ttl_ms, op.map, op.key, op.val);
         }
-        (applied, old)
+        Ok((applied, old))
     }
 
     fn remove_internal(
@@ -281,13 +633,14 @@ impl Store {
         flags: WriteFlags,
     ) -> (bool, Option<Vec<u8>>) {
         let schemas = self.schemas();
-        let (applied, old) = self.shard(map, key).lock().unwrap().remove_merge(
-            map,
-            key,
-            stamp,
-            flags.check_lww_stamp,
-            schemas,
-        );
+        let (applied, old) = {
+            let mut inner = self.shard(map, key).lock().unwrap();
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            let res = inner.remove_merge(map, key, stamp, flags.check_lww_stamp, schemas);
+            self.sync_shard_after(&inner, b_before, ev_before);
+            res
+        };
         if applied {
             self.emit_map_remove(flags, stamp, map, key);
         }
@@ -296,7 +649,11 @@ impl Store {
 
     fn clear_internal(&self, map: &str, stamp: u64, flags: WriteFlags) {
         for s in &self.shards {
-            s.lock().unwrap().clear(map, stamp);
+            let mut inner = s.lock().unwrap();
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            inner.clear(map, stamp);
+            self.sync_shard_after(&inner, b_before, ev_before);
         }
         if flags.emit_wal {
             if let Some(s) = self.wal_sink.get() {
@@ -310,7 +667,14 @@ impl Store {
         }
     }
 
-    fn execute_on_key_internal<F, R>(&self, map: &str, key: &[u8], flags: WriteFlags, f: F) -> R
+    fn execute_on_key_internal<F, R>(
+        &self,
+        map: &str,
+        key: &[u8],
+        flags: WriteFlags,
+        mode: LimitMode,
+        f: F,
+    ) -> Result<R, MemoryLimitExceeded>
     where
         F: FnOnce(Option<&[u8]>) -> (McAction, R),
     {
@@ -321,17 +685,45 @@ impl Store {
             Remove,
             None,
         }
+        let s_idx = shard_of(map, key, self.shards.len());
         let (pending, r) = {
-            let mut inner = self.shard(map, key).lock().unwrap();
+            let mut inner = self.shards[s_idx].lock().unwrap();
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
             let cur = inner.get(map, key, schemas);
+            self.sync_shard_after(&inner, b_before, ev_before);
             let (action, r) = f(cur.as_deref());
             let pending = match action {
                 McAction::Store(val, ttl_ms) => {
+                    if mode != LimitMode::Bypass {
+                        let (has_limit, _, policy) = self.memory_policy();
+                        if has_limit && policy != GlobalEvictionPolicy::None {
+                            let b_before = inner.bytes;
+                            let ev_before = inner.evictions;
+                            let (delta, protected_slot) =
+                                inner.estimate_put_delta(map, key, val.len(), schemas);
+                            self.sync_shard_after(&inner, b_before, ev_before);
+                            self.ensure_capacity_on_shard(
+                                s_idx,
+                                &mut inner,
+                                delta,
+                                protected_slot,
+                                mode,
+                                schemas,
+                            )?;
+                        }
+                    }
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
                     inner.put(map, key, &val, ttl_ms, stamp, schemas);
+                    self.sync_shard_after(&inner, b_before, ev_before);
                     PendingEmit::Put(val, ttl_ms)
                 }
                 McAction::Remove => {
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
                     inner.remove_merge(map, key, stamp, false, schemas);
+                    self.sync_shard_after(&inner, b_before, ev_before);
                     PendingEmit::Remove
                 }
                 McAction::Keep => PendingEmit::None,
@@ -347,7 +739,7 @@ impl Store {
             }
             PendingEmit::None => {}
         }
-        r
+        Ok(r)
     }
 
     /// Apply an inbound WAN record with the HLC merge, WITHOUT re-publishing it to
@@ -364,15 +756,18 @@ impl Store {
     ) {
         self.observe_stamp(stamp);
         if op_is_put {
-            self.put_internal(PutOp {
-                map,
-                key,
-                val: value,
-                ttl_ms,
-                stamp,
-                latest_update: true,
-                flags: WriteFlags::WAN,
-            });
+            let _ = self.put_internal(
+                PutOp {
+                    map,
+                    key,
+                    val: value,
+                    ttl_ms,
+                    stamp,
+                    latest_update: true,
+                    flags: WriteFlags::WAN,
+                },
+                LimitMode::Bypass,
+            );
         } else {
             self.remove_internal(map, key, stamp, WriteFlags::WAN);
         }
@@ -397,15 +792,18 @@ impl Store {
     ) {
         self.observe_stamp(stamp);
         if op_is_put {
-            self.put_internal(PutOp {
-                map,
-                key,
-                val: value,
-                ttl_ms,
-                stamp,
-                latest_update: true,
-                flags: WriteFlags::BACKUP,
-            });
+            let _ = self.put_internal(
+                PutOp {
+                    map,
+                    key,
+                    val: value,
+                    ttl_ms,
+                    stamp,
+                    latest_update: true,
+                    flags: WriteFlags::BACKUP,
+                },
+                LimitMode::Bypass,
+            );
         } else {
             self.remove_internal(map, key, stamp, WriteFlags::BACKUP);
         }
@@ -423,29 +821,35 @@ impl Store {
         latest_update: bool,
     ) {
         self.observe_stamp(stamp);
-        self.put_internal(PutOp {
-            map,
-            key,
-            val,
-            ttl_ms,
-            stamp,
-            latest_update,
-            flags: WriteFlags::MIGRATED,
-        });
+        let _ = self.put_internal(
+            PutOp {
+                map,
+                key,
+                val,
+                ttl_ms,
+                stamp,
+                latest_update,
+                flags: WriteFlags::MIGRATED,
+            },
+            LimitMode::Bypass,
+        );
     }
 
     /// Replay a persisted PUT record during recovery (no WAL/WAN/MapStore side effects).
     pub fn recover_put(&self, map: &str, key: &[u8], val: &[u8], ttl_ms: u64, stamp: u64) {
         self.observe_stamp(stamp);
-        self.put_internal(PutOp {
-            map,
-            key,
-            val,
-            ttl_ms,
-            stamp,
-            latest_update: true,
-            flags: WriteFlags::RECOVER,
-        });
+        let _ = self.put_internal(
+            PutOp {
+                map,
+                key,
+                val,
+                ttl_ms,
+                stamp,
+                latest_update: true,
+                flags: WriteFlags::RECOVER,
+            },
+            LimitMode::Bypass,
+        );
     }
 
     /// Replay a persisted REMOVE record during recovery with LWW tombstone check
@@ -482,10 +886,13 @@ impl Store {
     }
 
     pub fn add_index(&self, map: &str, config: query::index::IndexConfig) {
+        let schemas = self.schemas();
         for s in &self.shards {
-            s.lock()
-                .unwrap()
-                .add_index(map, config.clone(), self.schemas());
+            let mut inner = s.lock().unwrap();
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            inner.add_index(map, config.clone(), schemas);
+            self.sync_shard_after(&inner, b_before, ev_before);
         }
     }
 
@@ -497,19 +904,57 @@ impl Store {
         self.put_ttl(map, key, val, 0)
     }
 
+    pub fn try_put(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, MemoryLimitExceeded> {
+        self.try_put_ttl(map, key, val, 0)
+    }
+
     /// Put with TTL in milliseconds (0 == no expiry).
     pub fn put_ttl(&self, map: &str, key: Vec<u8>, val: Vec<u8>, ttl_ms: u64) -> Option<Vec<u8>> {
         let stamp = self.next_stamp();
-        self.put_internal(PutOp {
-            map,
-            key: &key,
-            val: &val,
-            ttl_ms,
-            stamp,
-            latest_update: false,
-            flags: WriteFlags::LOCAL,
-        })
+        self.put_internal(
+            PutOp {
+                map,
+                key: &key,
+                val: &val,
+                ttl_ms,
+                stamp,
+                latest_update: false,
+                flags: WriteFlags::LOCAL,
+            },
+            LimitMode::EvictOnly,
+        )
+        .expect("evict-only put cannot reject")
         .1
+    }
+
+    /// Fallible put with TTL in milliseconds (0 == no expiry).
+    pub fn try_put_ttl(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<Option<Vec<u8>>, MemoryLimitExceeded> {
+        let stamp = self.next_stamp();
+        Ok(self
+            .put_internal(
+                PutOp {
+                    map,
+                    key: &key,
+                    val: &val,
+                    ttl_ms,
+                    stamp,
+                    latest_update: false,
+                    flags: WriteFlags::LOCAL,
+                },
+                LimitMode::Enforce,
+            )?
+            .1)
     }
 
     /// Configure per-map eviction and idle expiry. `config.max_size` is a
@@ -537,6 +982,30 @@ impl Store {
         }
     }
 
+    /// Read node-wide unsharded `MapConfig` by summing `shard_max` across all shards.
+    pub fn get_config(&self, map: &str) -> MapConfig {
+        let mut total_max = 0usize;
+        let mut policy = EvictionPolicy::None;
+        let mut max_idle_ms = 0u64;
+        let mut found = false;
+        for shard in &self.shards {
+            let inner = shard.lock().unwrap();
+            if let Some(cfg) = inner.configs.get(map) {
+                total_max = total_max.saturating_add(cfg.max_size.unwrap_or(0));
+                if !found {
+                    policy = cfg.eviction_policy;
+                    max_idle_ms = cfg.max_idle_ms;
+                    found = true;
+                }
+            }
+        }
+        MapConfig {
+            max_size: total_max,
+            eviction_policy: policy,
+            max_idle_ms,
+        }
+    }
+
     /// Put with an explicit stamp (used when installing entries with a known
     /// stamp without WAL/WAN/MapStore re-emission).
     pub fn put_stamped(
@@ -547,15 +1016,19 @@ impl Store {
         ttl_ms: u64,
         stamp: u64,
     ) -> Option<Vec<u8>> {
-        self.put_internal(PutOp {
-            map,
-            key: &key,
-            val: &val,
-            ttl_ms,
-            stamp,
-            latest_update: false,
-            flags: WriteFlags::STAMPED_INSERT,
-        })
+        self.put_internal(
+            PutOp {
+                map,
+                key: &key,
+                val: &val,
+                ttl_ms,
+                stamp,
+                latest_update: false,
+                flags: WriteFlags::STAMPED_INSERT,
+            },
+            LimitMode::Bypass,
+        )
+        .expect("bypass put cannot reject")
         .1
     }
 
@@ -574,15 +1047,18 @@ impl Store {
         // HLC receive: observing a peer's stamp advances our clock (whether or
         // not this particular entry wins the merge).
         self.observe_stamp(stamp);
-        self.put_internal(PutOp {
-            map,
-            key,
-            val,
-            ttl_ms,
-            stamp,
-            latest_update,
-            flags: WriteFlags::MIGRATED,
-        });
+        let _ = self.put_internal(
+            PutOp {
+                map,
+                key,
+                val,
+                ttl_ms,
+                stamp,
+                latest_update,
+                flags: WriteFlags::MIGRATED,
+            },
+            LimitMode::Bypass,
+        );
     }
 
     /// LWW-checked remove for replication/recovery.
@@ -614,24 +1090,33 @@ impl Store {
 
     pub fn get(&self, map: &str, key: &[u8]) -> Option<Vec<u8>> {
         let schemas = self.schemas();
-        let val = self.shard(map, key).lock().unwrap().get(map, key, schemas);
-        if val.is_none() {
-            if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
-                if let Ok(Some(loaded_val)) = store.load(key) {
-                    let stamp = self.next_stamp();
-                    self.shard(map, key).lock().unwrap().put(
-                        map,
-                        key,
-                        &loaded_val,
-                        0,
-                        stamp,
-                        schemas,
-                    );
-                    return Some(loaded_val);
-                }
+        let val = {
+            let mut inner = self.shard(map, key).lock().unwrap();
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            let v = inner.get(map, key, schemas);
+            self.sync_shard_after(&inner, b_before, ev_before);
+            v
+        };
+        if val.is_some() {
+            self.hits_total.fetch_add(1, Ordering::Relaxed);
+            return val;
+        }
+        if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
+            if let Ok(Some(loaded_val)) = store.load(key) {
+                let stamp = self.next_stamp();
+                let mut inner = self.shard(map, key).lock().unwrap();
+                let b_before = inner.bytes;
+                let ev_before = inner.evictions;
+                inner.put(map, key, &loaded_val, 0, stamp, schemas);
+                self.sync_shard_after(&inner, b_before, ev_before);
+                drop(inner);
+                self.hits_total.fetch_add(1, Ordering::Relaxed);
+                return Some(loaded_val);
             }
         }
-        val
+        self.misses_total.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     /// Zero-copy read: runs `f` with the value slice (or None) while holding the
@@ -639,8 +1124,14 @@ impl Store {
     pub fn get_with<R>(&self, map: &str, key: &[u8], f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         let schemas = self.schemas();
         let mut inner = self.shard(map, key).lock().unwrap();
-        match inner.find(map, key, schemas) {
+        let b_before = inner.bytes;
+        let found = inner.find(map, key, schemas);
+        if inner.bytes != b_before {
+            self.apply_bytes_delta(inner.bytes as isize - b_before as isize);
+        }
+        match found {
             Some(i) => {
+                self.hits_total.fetch_add(1, Ordering::Relaxed);
                 let e = inner.table[i];
                 let total = e.key_len as usize + e.val_len as usize;
                 let val = &inner.slab.get(e.handle, total)[e.key_len as usize..];
@@ -651,17 +1142,17 @@ impl Store {
                 if let Some(store) = self.map_stores.lock().unwrap().get(map).cloned() {
                     if let Ok(Some(loaded_val)) = store.load(key) {
                         let stamp = self.next_stamp();
-                        self.shard(map, key).lock().unwrap().put(
-                            map,
-                            key,
-                            &loaded_val,
-                            0,
-                            stamp,
-                            schemas,
-                        );
+                        let mut inner = self.shard(map, key).lock().unwrap();
+                        let b_before = inner.bytes;
+                        let ev_before = inner.evictions;
+                        inner.put(map, key, &loaded_val, 0, stamp, schemas);
+                        self.sync_shard_after(&inner, b_before, ev_before);
+                        drop(inner);
+                        self.hits_total.fetch_add(1, Ordering::Relaxed);
                         return f(Some(&loaded_val));
                     }
                 }
+                self.misses_total.fetch_add(1, Ordering::Relaxed);
                 f(None)
             }
         }
@@ -709,7 +1200,11 @@ impl Store {
             other => {
                 let mut out = Vec::new();
                 for s in &self.shards {
-                    s.lock().unwrap().query(map, other, schemas, &mut out);
+                    let mut inner = s.lock().unwrap();
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
+                    inner.query(map, other, schemas, &mut out);
+                    self.sync_shard_after(&inner, b_before, ev_before);
                 }
                 out
             }
@@ -729,35 +1224,101 @@ impl Store {
         val: Vec<u8>,
         ttl_ms: u64,
     ) -> Option<Vec<u8>> {
-        self.execute_on_key_internal(map, &key, WriteFlags::LOCAL, |cur| match cur {
+        self.execute_on_key_internal(map, &key, WriteFlags::LOCAL, LimitMode::EvictOnly, |cur| {
+            match cur {
+                Some(existing) => (McAction::Keep, Some(existing.to_vec())),
+                None => (McAction::Store(val, ttl_ms), None),
+            }
+        })
+        .expect("evict-only put_if_absent cannot reject")
+    }
+
+    /// Fallible insert only if absent; returns the existing value if present.
+    pub fn try_put_if_absent(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<Option<Vec<u8>>, MemoryLimitExceeded> {
+        self.try_execute_on_key(map, &key, |cur| match cur {
             Some(existing) => (McAction::Keep, Some(existing.to_vec())),
             None => (McAction::Store(val, ttl_ms), None),
         })
     }
 
-    /// Replace only if present; returns the old value, or None if absent.
-    pub fn replace(&self, map: &str, key: Vec<u8>, val: Vec<u8>) -> Option<Vec<u8>> {
+    fn replace_internal(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+        mode: LimitMode,
+    ) -> Result<Option<Vec<u8>>, MemoryLimitExceeded> {
         let stamp = self.next_stamp();
         let schemas = self.schemas();
-        let res = self
-            .shard(map, &key)
-            .lock()
-            .unwrap()
-            .replace(map, &key, &val, stamp, schemas);
+        let s_idx = shard_of(map, &key, self.shards.len());
+        let res = {
+            let mut inner = self.shards[s_idx].lock().unwrap();
+            if mode != LimitMode::Bypass {
+                let (has_limit, _, policy) = self.memory_policy();
+                if has_limit && policy != GlobalEvictionPolicy::None {
+                    let b_before = inner.bytes;
+                    let ev_before = inner.evictions;
+                    let Some((delta, slot)) =
+                        inner.estimate_replace_delta(map, &key, val.len(), schemas)
+                    else {
+                        self.sync_shard_after(&inner, b_before, ev_before);
+                        return Ok(None);
+                    };
+                    self.sync_shard_after(&inner, b_before, ev_before);
+                    self.ensure_capacity_on_shard(
+                        s_idx,
+                        &mut inner,
+                        delta,
+                        Some(slot),
+                        mode,
+                        schemas,
+                    )?;
+                }
+            }
+            let b_before = inner.bytes;
+            let ev_before = inner.evictions;
+            let out = inner.replace(map, &key, &val, stamp, schemas);
+            self.sync_shard_after(&inner, b_before, ev_before);
+            out
+        };
         if let Some((old, ttl_ms)) = res {
             self.emit_map_put(WriteFlags::LOCAL, stamp, ttl_ms, map, &key, &val);
-            Some(old)
+            Ok(Some(old))
         } else {
-            None
+            Ok(None)
         }
+    }
+
+    /// Replace only if present; returns the old value, or None if absent.
+    pub fn replace(&self, map: &str, key: Vec<u8>, val: Vec<u8>) -> Option<Vec<u8>> {
+        self.replace_internal(map, key, val, LimitMode::EvictOnly)
+            .expect("evict-only replace cannot reject")
+    }
+
+    /// Fallible replace only if present; returns the old value, or None if absent.
+    pub fn try_replace(
+        &self,
+        map: &str,
+        key: Vec<u8>,
+        val: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, MemoryLimitExceeded> {
+        self.replace_internal(map, key, val, LimitMode::Enforce)
     }
 
     pub fn contains_key(&self, map: &str, key: &[u8]) -> bool {
         let schemas = self.schemas();
-        self.shard(map, key)
-            .lock()
-            .unwrap()
-            .contains_key(map, key, schemas)
+        let mut inner = self.shard(map, key).lock().unwrap();
+        let b_before = inner.bytes;
+        let ev_before = inner.evictions;
+        let has = inner.contains_key(map, key, schemas);
+        self.sync_shard_after(&inner, b_before, ev_before);
+        has
     }
 
     pub fn size(&self, map: &str) -> usize {
@@ -782,7 +1343,21 @@ impl Store {
     where
         F: FnOnce(Option<&[u8]>) -> (McAction, R),
     {
-        self.execute_on_key_internal(map, key, WriteFlags::LOCAL, f)
+        self.execute_on_key_internal(map, key, WriteFlags::LOCAL, LimitMode::EvictOnly, f)
+            .expect("evict-only execute_on_key cannot reject")
+    }
+
+    /// Fallible atomic read-modify-write on one key.
+    pub fn try_execute_on_key<F, R>(
+        &self,
+        map: &str,
+        key: &[u8],
+        f: F,
+    ) -> Result<R, MemoryLimitExceeded>
+    where
+        F: FnOnce(Option<&[u8]>) -> (McAction, R),
+    {
+        self.execute_on_key_internal(map, key, WriteFlags::LOCAL, LimitMode::Enforce, f)
     }
 
     /// Atomic read-modify-write for memcached conditional/RMW ops.
@@ -791,6 +1366,14 @@ impl Store {
         F: FnOnce(Option<&[u8]>) -> (McAction, R),
     {
         self.execute_on_key(map, key, f)
+    }
+
+    /// Fallible atomic read-modify-write for memcached conditional/RMW ops.
+    pub fn try_mc_update<F, R>(&self, map: &str, key: &[u8], f: F) -> Result<R, MemoryLimitExceeded>
+    where
+        F: FnOnce(Option<&[u8]>) -> (McAction, R),
+    {
+        self.try_execute_on_key(map, key, f)
     }
 
     pub fn contains_value(&self, map: &str, val: &[u8]) -> bool {
@@ -820,5 +1403,17 @@ impl Store {
         for (k, v) in entries {
             self.put(map, k, v);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_total_bytes(&self) -> u64 {
+        let mut shard_bytes = 0u64;
+        for s in &self.shards {
+            let inner = s.lock().unwrap();
+            let recomputed = inner.recompute_bytes();
+            assert_eq!(inner.bytes, recomputed, "shard inner.bytes drifted");
+            shard_bytes += recomputed as u64;
+        }
+        shard_bytes + self.recompute_aux_and_lock_bytes() as u64
     }
 }
